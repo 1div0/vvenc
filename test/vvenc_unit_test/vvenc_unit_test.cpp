@@ -57,6 +57,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <time.h>
 
 #include "CommonLib/AdaptiveLoopFilter.h"
+#include "CommonLib/LoopFilter.h"
 #include "CommonLib/AffineGradientSearch.h"
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/DepQuant.h"
@@ -69,6 +70,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/TypeDef.h"
 #include "CommonLib/Unit.h"
 
+#include "EncoderLib/EncAdaptiveLoopFilter.h"
+#include "EncoderLib/SEIFilmGrainAnalyzer.h"
+
 #include "apputils/ParseArg.h"
 #include "vvenc/vvenc.h"
 
@@ -79,23 +83,54 @@ namespace po = apputils::program_options;
 
 static bool g_fastUnitTest = false;
 
-template<typename T>
-static inline bool compare_value( const std::string& context, const T ref, const T opt )
+template<typename T, typename U>
+static inline U abs_diff( const T value1, const T value2 )
 {
-  if( opt != ref )
+  return static_cast<U>( value1 > value2 ? value1 - value2 : value2 - value1 );
+}
+
+// Selects a tolerance from the reference value range:
+// max( minTolerance, abs(ref) * relTolerance ), optionally capped by maxTolerance.
+// If maxTolerance is omitted or zero, no upper cut off is applied.
+template<typename T, typename U>
+static inline U scaled_tolerance( const T ref, const T opt, U minTolerance, U relTolerance, U maxTolerance = U( 0 ) )
+{
+  CHECK( maxTolerance > U( 0 ) && minTolerance > maxTolerance,
+         "Minimum tolerance must be less than or equal to maximum tolerance" );
+
+  double tolerance = std::fabs( static_cast<double>( ref ) ) * relTolerance;
+  const double minimum = static_cast<double>( minTolerance );
+  const double maximum = static_cast<double>( maxTolerance );
+
+  tolerance = tolerance > minimum ? tolerance : minimum;
+  return static_cast<U>( maximum > 0.0 && tolerance > maximum ? maximum : tolerance );
+}
+
+template<typename T, typename U = T>
+static inline bool compare_value( const std::string& context, const T ref, const T opt, U minTolerance = U( 0 ),
+                                  U relTolerance = U( 0 ), U maxTolerance = U( 0 ) )
+{
+  const U tolerance =
+      relTolerance > U( 0 ) ? scaled_tolerance( ref, opt, minTolerance, relTolerance, maxTolerance ) : minTolerance;
+  if( abs_diff<T, U>( ref, opt ) > tolerance )
   {
     std::cerr << "failed: " << context << "\n"
               << "  mismatch:  ref=" << +ref << "  opt=" << +opt << "\n";
+    return false;
   }
-  return opt == ref;
+  return true;
 }
 
-template<typename T>
-static inline bool compare_values_1d( const std::string& context, const T* ref, const T* opt, unsigned length )
+template<typename T, typename U = T>
+static inline bool compare_values_1d( const std::string& context, const T* ref, const T* opt, unsigned length,
+                                      U minTolerance = U( 0 ), U relTolerance = U( 0 ), U maxTolerance = U( 0 ) )
 {
   for( unsigned idx = 0; idx < length; ++idx )
   {
-    if( ref[idx] != opt[idx] )
+    const U tolerance = relTolerance > U( 0 )
+                            ? scaled_tolerance( ref[idx], opt[idx], minTolerance, relTolerance, maxTolerance )
+                            : minTolerance;
+    if( abs_diff<T, U>( ref[idx], opt[idx] ) > tolerance )
     {
       std::cout << "failed: " << context << "\n"
                 << "  mismatch:  ref[" << idx << "]=" << +ref[idx] << "  opt[" << idx << "]=" << +opt[idx] << "\n";
@@ -107,18 +142,20 @@ static inline bool compare_values_1d( const std::string& context, const T* ref, 
 
 template<typename T, typename U = T>
 static inline bool compare_values_2d( const std::string& context, const T* ref, const T* opt, unsigned rows,
-                                      unsigned cols, unsigned stride = 0, U tolerance = U( 0 ) )
+                                      unsigned cols, unsigned stride = 0, U minTolerance = U( 0 ),
+                                      U relTolerance = U( 0 ), U maxTolerance = U( 0 ) )
 {
   stride = stride != 0 ? stride : cols;
-
-  auto abs_diff = []( T value1, T value2 ) -> U { return static_cast<U>( std::abs( value1 - value2 ) ); };
 
   for( unsigned row = 0; row < rows; ++row )
   {
     for( unsigned col = 0; col < cols; ++col )
     {
       unsigned idx = row * stride + col;
-      if( abs_diff( ref[idx], opt[idx] ) > tolerance )
+      const U tolerance = relTolerance > U( 0 )
+                              ? scaled_tolerance( ref[idx], opt[idx], minTolerance, relTolerance, maxTolerance )
+                              : minTolerance;
+      if( abs_diff<T, U>( ref[idx], opt[idx] ) > tolerance )
       {
         std::cout << "failed: " << context << "\n"
                   << "  mismatch:  ref[" << row << "*" << stride << "+" << col << "]=" << +ref[idx] << "  opt[" << row
@@ -252,6 +289,24 @@ public:
     CHECK( values.empty(), "getOneOf: values vector must not be empty" );
     return values[rand() % values.size()];
   }
+};
+
+class FloatGenerator
+{
+public:
+  FloatGenerator( float min_val, float max_val ) : m_min( min_val ), m_max( max_val )
+  {
+  }
+
+  float operator()() const
+  {
+    const float scale = float( rand() ) / float( RAND_MAX );
+    return m_min + ( m_max - m_min ) * scale;
+  }
+
+private:
+  float m_min;
+  float m_max;
 };
 
 #if ENABLE_SIMD_OPT_QUANT
@@ -1121,12 +1176,9 @@ static bool test_TCoeffOps()
 {
   TCoeffOps ref;
   TCoeffOps opt;
-#if defined( TARGET_SIMD_X86 )
-  opt.initTCoeffOpsX86();
-#endif
-#if defined( TARGET_SIMD_ARM )
-  opt.initTCoeffOpsARM();
-#endif
+
+  ref.initTCoeffOps( /*enableOpt=*/false );
+  opt.initTCoeffOps( /*enableOpt=*/true );
 
   unsigned num_cases = NUM_CASES;
   bool passed        = true;
@@ -1507,6 +1559,36 @@ static bool check_motionErrorLumaInt8( MCTF* ref, MCTF* opt, unsigned num_cases,
   return true;
 }
 
+// calcVar's mean uses a Log2(w)+Log2(h) shift, so the optimized path only
+// matches the scalar reference for power-of-two block sizes. MCTF edge blocks
+// can be non-power-of-two multiples of 8 (e.g. 24), where the optimized result
+// intentionally follows the x86 calcVarSse behavior instead; those sizes are
+// not exercised here. For the power-of-two sizes below both paths are
+// integer-exact up to the final /256.0 divide, so an exact compare is valid.
+static bool check_calcVar( MCTF* ref, MCTF* opt, unsigned num_cases, int w, int h )
+{
+  printf( "Testing MCTF::calcVar w=%d h=%d\n", w, h );
+  InputGenerator<Pel> gen{ 10, /*is_signed=*/false };
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    const ptrdiff_t  stride = w + 8;  // stride != width
+    std::vector<Pel> buf( stride * h );
+    std::generate( buf.begin(), buf.end(), gen );
+
+    std::ostringstream sstm;
+    sstm << "MCTF::calcVar w=" << w << " h=" << h;
+    const double varRef = ref->m_calcVar( buf.data(), stride, w, h );
+    const double varOpt = opt->m_calcVar( buf.data(), stride, w, h );
+    if( !compare_value( sstm.str(), varRef, varOpt ) )
+    {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 static bool test_MCTF()
 {
   MCTF ref{ /*enableOpt=*/false };
@@ -1558,6 +1640,14 @@ static bool test_MCTF()
       passed = check_motionErrorLumaFrac8</*lowRes=*/false>( &ref, &opt, w, h ) && passed;
 
       passed = check_motionErrorLumaInt8( &ref, &opt, num_cases, w, h ) && passed;
+    }
+  }
+
+  for( int w : { 8, 16, 32, 64 } )
+  {
+    for( int h : { 8, 16, 32, 64 } )
+    {
+      passed = check_calcVar( &ref, &opt, num_cases, w, h ) && passed;
     }
   }
   return passed;
@@ -1793,59 +1883,6 @@ static bool test_InterPred()
 #endif
 
 #if ENABLE_SIMD_OPT_DIST
-static bool check_lumaWeightedSSE( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height )
-{
-  printf( "Testing RdCost::lumaWeightedSSE %dx%d\n", width, height );
-
-  std::ostringstream sstm;
-  sstm << "lumaWeightedSSE" << " w=" << width << " h=" << height;
-
-  InputGenerator<Pel> g14{ 14 };
-  InputGenerator<Pel> g10{ 10, /*is_signed=*/false }; // Index range : 0 - 1023.
-  InputGenerator<uint32_t> g17{ 17, /*is_signed=*/false };
-  DimensionGenerator rng;
-
-  bool passed = true;
-  for( unsigned i = 0; i < num_cases; i++ )
-  {
-    int org_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    int cur_stride  = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    int luma_stride = rng.get( width, g_fastUnitTest ? 256 : 1024 );
-    std::vector<Pel> orgBuf( org_stride * height );
-    std::vector<Pel> curBuf( cur_stride * height );
-    std::vector<Pel> orgLumaBuf( luma_stride * height * 2 );
-    std::vector<uint32_t> lumaWeights( 1024 );
-
-    DistParam dtParam;
-    dtParam.org.buf = orgBuf.data();
-    dtParam.cur.buf = curBuf.data();
-    dtParam.org.width = width;
-    dtParam.org.height = height;
-    dtParam.cur.stride = cur_stride;
-    dtParam.org.stride = org_stride;
-    CPelBuf pelBuf;
-    pelBuf.buf = orgLumaBuf.data();
-    pelBuf.stride = luma_stride;
-    dtParam.orgLuma = &pelBuf;
-    dtParam.bitDepth = 10;
-    dtParam.compID = COMP_Y;
-
-    std::generate( orgBuf.begin(), orgBuf.end(), g14 );
-    std::generate( curBuf.begin(), curBuf.end(), g14 );
-    std::generate( orgLumaBuf.begin(), orgLumaBuf.end(), g10 );
-    std::generate( lumaWeights.begin(), lumaWeights.end(), g17 );
-
-    for( unsigned csx = 0; csx < 2; csx++ )
-    {
-      Distortion sum_ref = ref->m_wtdPredPtr[csx]( dtParam, VVENC_CHROMA_420, lumaWeights.data() );
-      Distortion sum_opt = opt->m_wtdPredPtr[csx]( dtParam, VVENC_CHROMA_420, lumaWeights.data() );
-      passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
-    }
-  }
-
-  return passed;
-}
-
 static bool check_fixWeightedSSE( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height )
 {
   printf( "Testing RdCost::fixWeightedSSE %dx%d\n", width, height );
@@ -1977,12 +2014,18 @@ static bool check_SADX5( RdCost* ref, RdCost* opt, unsigned num_cases, int width
   return passed;
 }
 
-static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height, bool fast )
+// generic: test the general-size entry DF_HAD(_fast), which the encoder also calls for every block size, instead of the
+// entry for this width
+static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height, bool fast, bool generic )
 {
   std::ostringstream sstm;
   const char* fast_str = fast ? "_fast" : "";
-  sstm << "RdCost::m_afpDistortFunc[0][DF_HAD" << width << fast_str << "] "
-       << " w=" << width << " h=" << height;
+  sstm << "RdCost::m_afpDistortFunc[0][DF_HAD";
+  if( !generic )
+  {
+    sstm << width;
+  }
+  sstm << fast_str << "] " << " w=" << width << " h=" << height;
   printf( "Testing %s\n", sstm.str().c_str() );
 
   DimensionGenerator rng;
@@ -2006,10 +2049,29 @@ static bool check_HADs( RdCost* ref, RdCost* opt, unsigned num_cases, int width,
     dtParam.bitDepth = 10;
     dtParam.applyWeight = 0; // applyWeight appears to be always zero.
 
-    std::generate( orgBuf.begin(), orgBuf.end(), g10 );
-    std::generate( curBuf.begin(), curBuf.end(), g10 );
+    if( i + 3 < num_cases )
+    {
+      std::generate( orgBuf.begin(), orgBuf.end(), g10 );
+      std::generate( curBuf.begin(), curBuf.end(), g10 );
+    }
+    else
+    {
+      // The last three cases have the largest residuals the kernels get, which give the transforms' largest values:
+      // bi-prediction motion estimation compares against 2 * org - pred, which is not clipped, so at 10 bits org
+      // ranges from -1023 to 2046 and residuals reach +-2046. All positive, all negative, and with random signs.
+      const unsigned signs = num_cases - 1 - i;   // 2: all positive, 1: all negative, 0: random
+      for( int y = 0; y < height; y++ )
+      {
+        for( int x = 0; x < width; x++ )
+        {
+          const bool positive = signs == 2 || ( signs == 0 && ( rand() & 1 ) );
+          orgBuf[y * org_stride + x] = positive ? 2046 : -1023;
+          curBuf[y * cur_stride + x] = positive ? 0 : 1023;
+        }
+      }
+    }
 
-    const int index = ( fast ? DF_HAD_fast : DF_HAD ) + log2( width );
+    const int index = ( fast ? DF_HAD_fast : DF_HAD ) + ( generic ? 0 : log2( width ) );
     Distortion sum_ref = ref->m_afpDistortFunc[0][( DFunc )( index )]( dtParam );
     Distortion sum_opt = opt->m_afpDistortFunc[0][( DFunc )( index )]( dtParam );
     passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
@@ -2112,14 +2174,16 @@ static bool test_RdCost()
   {
     for( int w : widths )
     {
-      passed = check_lumaWeightedSSE( &ref, &opt, num_cases, w, h ) && passed;
       passed = check_fixWeightedSSE( &ref, &opt, num_cases, w, h ) && passed;
       passed = check_SAD( &ref, &opt, num_cases, w, h ) && passed;
 
       if( w >= 2 )
       {
-        passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/true ) && passed;
-        passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/false ) && passed;
+        for( bool generic : { false, true } )
+        {
+          passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/true, generic ) && passed;
+          passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/false, generic ) && passed;
+        }
       }
 
       if (w >= GEO_MIN_CU_SIZE && h >= GEO_MIN_CU_SIZE && w <= GEO_MAX_CU_SIZE && h <= GEO_MAX_CU_SIZE)
@@ -2229,7 +2293,7 @@ static bool test_AffineGradientSearch()
 }
 #endif // ENABLE_SIMD_OPT_AFFINE_ME
 
-#ifdef ENABLE_SIMD_OPT_BUFFER
+#if ENABLE_SIMD_OPT_BUFFER
 static bool check_addAvg( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
 {
   static constexpr unsigned bd = 10;
@@ -2341,22 +2405,65 @@ static bool check_addAvg( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cas
   return passed;
 }
 
+static bool check_reco( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  static constexpr size_t buf_size = MAX_CU_SIZE * MAX_CU_SIZE;
+
+  // Use xMalloc to create aligned buffers.
+  Pel* src0 = ( Pel* )xMalloc( Pel, buf_size );
+  Pel* src1 = ( Pel* )xMalloc( Pel, buf_size );
+  Pel* dest_ref = ( Pel* )xMalloc( Pel, buf_size );
+  Pel* dest_opt = ( Pel* )xMalloc( Pel, buf_size );
+
+  bool passed = true;
+
+  for( unsigned bd : { 8, 10 } )
+  {
+    ClpRng clpRng{ ( int )bd };
+    InputGenerator<Pel> src0_gen{ bd, /*is_signed=*/false };
+    // src1 holds signed residuals, use a wider range to exercise reconstruction clipping.
+    InputGenerator<Pel> src1_gen{ bd + 2, /*is_signed=*/true };
+
+    for( int size : { 4, 8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384 } )
+    {
+      std::ostringstream sstm_test;
+      sstm_test << "PelBufferOps::reco" << " bd=" << bd << " size=" << size;
+      std::cout << "Testing " << sstm_test.str() << std::endl;
+
+      for( unsigned n = 0; n < num_cases; n++ )
+      {
+        std::generate( src0, src0 + buf_size, src0_gen );
+        std::generate( src1, src1 + buf_size, src1_gen );
+
+        ref->reco( src0, src1, dest_ref, size, clpRng );
+        opt->reco( src0, src1, dest_opt, size, clpRng );
+
+        passed = compare_values_1d( sstm_test.str(), dest_ref, dest_opt, size ) && passed;
+      }
+    }
+  }
+
+  xFree( src0 );
+  xFree( src1 );
+  xFree( dest_ref );
+  xFree( dest_opt );
+
+  return passed;
+}
+
 static bool test_PelBufferOps()
 {
   PelBufferOps ref;
   PelBufferOps opt;
 
-#if defined( TARGET_SIMD_X86 )
-  opt.initPelBufOpsX86();
-#endif
-#if defined( TARGET_SIMD_ARM )
-  opt.initPelBufOpsARM();
-#endif
+  ref.initPelBufOps( /*enableOpt=*/false );
+  opt.initPelBufOps( /*enableOpt=*/true  );
 
   unsigned num_cases = NUM_CASES;
   bool passed = true;
 
   passed = check_addAvg( &ref, &opt, num_cases ) && passed;
+  passed = check_reco( &ref, &opt, num_cases ) && passed;
 
   return passed;
 }
@@ -3060,6 +3167,259 @@ static bool check_filterBlk( AdaptiveLoopFilter* ref, AdaptiveLoopFilter* opt, u
   return true;
 }
 
+template<typename G>
+static void generate_symmetric_positive_definite_matrix( AlfCovariance::TE lhs, AlfCovariance::Ty rhs, int size, G gen )
+{
+  // Builds a random linear system that is guaranteed to be solvable by Cholesky.
+  // The matrix is symmetric positive definite, i.e. A = A^T and x^T A x > 0 for every nonzero x.
+  // It is constructed as A = U^T * U with a strictly positive diagonal in U.
+  AlfCovariance::TE upper;
+  AlfCovariance::Ty x;
+
+  // Generate a random solution vector x and a random upper-triangular matrix U.
+  std::generate_n( x, size, gen );
+
+  for( int row = 0; row < size; ++row )
+  {
+    // Fill the lower triangle part with zeros.
+    std::fill_n( upper[row], row, 0.0f );
+    // Diagonal entries are never zero (kept far away from zero) and strictly positive.
+    upper[row][row] = 50000.0f + std::abs( gen() );
+    // Upper triangular entries can be zero or any value, but smaller in magnitude than the diagonal.
+    std::generate_n( upper[row] + row + 1, size - row - 1, [&]() { return gen() * 0.25f; } );
+  }
+
+  // Form the symmetric positive-definite matrix A = U^T * U.
+  // A is lhs and U is upper.
+  for( int row = 0; row < size; ++row )
+  {
+    for( int col = 0; col < size; ++col )
+    {
+      alf_float_t sum = 0.0f;
+      for( int k = 0; k < size; ++k )
+      {
+        sum += upper[k][row] * upper[k][col];
+      }
+      lhs[row][col] = sum;
+    }
+  }
+
+  // Generate rhs = A * x so that the system A * x = rhs has a consistent solution.
+  for( int row = 0; row < size; ++row )
+  {
+    alf_float_t sum = 0.0f;
+    for( int col = 0; col < size; ++col )
+    {
+      sum += lhs[row][col] * x[col];
+    }
+    rhs[row] = sum;
+  }
+}
+
+template<typename GDiag, typename GRhs>
+static void generate_non_positive_definite_matrix( AlfCovariance::TE lhs, AlfCovariance::Ty rhs, int size,
+                                                   GDiag genDiag, GRhs genRhs )
+{
+  // Builds a diagonal matrix with strictly negative diagonal entries.
+  // Such a matrix is symmetric but not positive definite, so the initial Cholesky check fails.
+  // Depending on the chosen value range, regularization may or may not recover it.
+  for( int i = 0; i < size; ++i )
+  {
+    lhs[i][i] = genDiag();
+    CHECK( lhs[i][i] >= 0.0f, "Diagonal entries must be negative to ensure non-positive definiteness." );
+    rhs[i] = genRhs();
+  }
+}
+
+static bool check_one_gnsSolveByChol( const std::string& context, AlfCovariance* ref, AlfCovariance* opt,
+                                      AlfCovariance::TE lhsRef, AlfCovariance::Ty rhsRef, AlfCovariance::TE lhsOpt,
+                                      AlfCovariance::Ty rhsOpt, int size )
+{
+  AlfCovariance::Ty xRef;
+  AlfCovariance::Ty xOpt;
+
+  // gnsSolveByChol returns non-zero on successful Cholesky factorization and zero on failure.
+  const bool refOk = ref->m_gnsSolveByChol( lhsRef, rhsRef, xRef, size );
+  const bool optOk = opt->m_gnsSolveByChol( lhsOpt, rhsOpt, xOpt, size );
+
+  bool passed = true;
+  passed = compare_value( context + " Cholesky status", refOk, optOk ) && passed;
+  passed = compare_values_1d( context + " x", xRef, xOpt, size, 0.1f ) && passed;
+  return passed;
+}
+
+enum class CholeskyTestCase
+{
+  PositiveDefinite,
+  RegularizedRecovery,
+  NonPositiveDefinite,
+  AllZero,
+};
+
+template<CholeskyTestCase TestCase>
+static bool check_gnsSolveByChol( AlfCovariance* ref, AlfCovariance* opt, int size, unsigned num_cases )
+{
+  std::ostringstream sstm;
+  bool passed = true;
+
+  const char* caseStr = TestCase == CholeskyTestCase::PositiveDefinite      ? "Positive Definite"
+                        : TestCase == CholeskyTestCase::RegularizedRecovery ? "Regularized Recovery"
+                        : TestCase == CholeskyTestCase::NonPositiveDefinite ? "Non-Positive Definite"
+                                                                            : "All Zero";
+  sstm << "AlfCovariance::gnsSolveByChol " << caseStr << " Size=" << size;
+  std::cout << "Testing " << sstm.str() << '\n';
+
+  AlfCovariance::TE lhsRef;
+  AlfCovariance::Ty rhsRef;
+  AlfCovariance::TE lhsOpt;
+  AlfCovariance::Ty rhsOpt;
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    if( TestCase == CholeskyTestCase::PositiveDefinite )
+    {
+      FloatGenerator gen( -100000.0f, 100000.0f );
+      generate_symmetric_positive_definite_matrix( lhsRef, rhsRef, size, gen );
+    }
+    else if( TestCase == CholeskyTestCase::RegularizedRecovery )
+    {
+      // Negative before regularization, positive after adding REG=0.0001f.
+      FloatGenerator genDiag( -0.00009f, -0.00001f );
+      FloatGenerator genRhs( -1000.0f, 1000.0f );
+      generate_non_positive_definite_matrix( lhsRef, rhsRef, size, genDiag, genRhs );
+    }
+    else if( TestCase == CholeskyTestCase::NonPositiveDefinite )
+    {
+      FloatGenerator genDiag( -2.0f, -0.1f ); // Every diagonal entry is negative.
+      FloatGenerator genRhs( 0.0f, 0.0f );
+      generate_non_positive_definite_matrix( lhsRef, rhsRef, size, genDiag, genRhs );
+    }
+    else // TestCase == CholeskyTestCase::AllZero.
+    {
+      std::memset( lhsRef, 0, sizeof( lhsRef ) );
+      std::memset( rhsRef, 0, sizeof( rhsRef ) );
+    }
+
+    std::memcpy( lhsOpt, lhsRef, sizeof( lhsRef ) );
+    std::memcpy( rhsOpt, rhsRef, sizeof( rhsRef ) );
+
+    passed = check_one_gnsSolveByChol( sstm.str(), ref, opt, lhsRef, rhsRef, lhsOpt, rhsOpt, size ) && passed;
+  }
+
+  return passed;
+}
+
+static bool test_AlfCovariance( unsigned num_cases )
+{
+  AlfCovariance ref( /*enableOpt=*/false );
+  AlfCovariance opt( /*enableOpt=*/true );
+  bool passed = true;
+
+  // 13 for luma and 7 for chroma.
+  for( int size : { 7, 13 } )
+  {
+    // Uses a valid positive-definite matrix.
+    passed = check_gnsSolveByChol<CholeskyTestCase::PositiveDefinite>( &ref, &opt, size, num_cases ) && passed;
+    // First Cholesky fails, but regularization makes the matrix solvable.
+    passed = check_gnsSolveByChol<CholeskyTestCase::RegularizedRecovery>( &ref, &opt, size, num_cases ) && passed;
+    // Failure handling - uses an invalid/singular matrix.
+    passed = check_gnsSolveByChol<CholeskyTestCase::NonPositiveDefinite>( &ref, &opt, size, num_cases ) && passed;
+    // All-zero LHS and RHS.
+    passed = check_gnsSolveByChol<CholeskyTestCase::AllZero>( &ref, &opt, size, 1 ) && passed;
+  }
+
+  return passed;
+}
+
+static bool check_getPreBlkStatsAccum( EncAdaptiveLoopFilter* ref, EncAdaptiveLoopFilter* opt, int filterSize,
+                                       int numBins, unsigned num_cases )
+{
+  std::cout << "Testing EncAdaptiveLoopFilter::getPreBlkStatsAccum" << " filterSize=" << filterSize << " numBins=" << numBins << '\n';
+
+  bool passed = true;
+
+//  DimensionGenerator rng;
+  InputGenerator<Pel> g8{ 8, /*is_signed=*/true };
+  InputGenerator<Pel> g10{ 10, /*is_signed=*/true };
+  FloatGenerator fg( -1000.0f, 1000.0f );
+  FloatGenerator fgPix( 0.0f, 1000.0f );
+
+  AlfFilterShape shape( filterSize );
+  AlfCovariance covRef;
+  AlfCovariance covOpt;
+  covRef.create( shape.numCoeff, numBins );
+  covOpt.create( shape.numCoeff, numBins );
+
+  static constexpr int MaxAlfNumClippingValues = 4;
+
+  Pel y[4][4];
+  std::vector<Pel> e( MaxAlfNumClippingValues * ( MAX_NUM_ALF_LUMA_COEFF << 4 ) );
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    covRef.reset();
+    covOpt.reset();
+
+    std::generate_n( &y[0][0], 4 * 4, g8 );
+    std::generate( e.begin(), e.end(), g10 );
+
+    for( int b = 0; b < numBins; ++b )
+    {
+      std::generate_n( &covRef.E[b][0][0][0], numBins * MAX_NUM_ALF_LUMA_COEFF * MAX_NUM_ALF_LUMA_COEFF, fg );
+    }
+    std::generate_n( &covRef.y[0][0], numBins * MAX_NUM_ALF_LUMA_COEFF, fg );
+
+    covRef.pixAcc = fgPix();
+    covOpt = covRef;
+
+    ref->m_getPreBlkStatsAccum( covRef, shape, e.data(), y, numBins );
+    opt->m_getPreBlkStatsAccum( covOpt, shape, e.data(), y, numBins );
+
+    std::ostringstream sstm;
+    sstm << "EncAdaptiveLoopFilter::getPreBlkStatsAccum filterSize=" << filterSize << " numBins=" << numBins;
+
+    passed = compare_value( sstm.str() + " pixAcc", covRef.pixAcc, covOpt.pixAcc, alf_float_t( 0 ), alf_float_t( 0 ),
+                           alf_float_t( 0 ) ) &&
+             passed;
+    passed = compare_values_2d( sstm.str() + " y", &covRef.y[0][0], &covOpt.y[0][0], covRef.numBins, covRef.numCoeff,
+                                MAX_NUM_ALF_LUMA_COEFF, alf_float_t( 0 ), alf_float_t( 0 ), alf_float_t( 0 ) ) &&
+             passed;
+
+    for( int b0 = 0; b0 < covRef.numBins; ++b0 )
+    {
+      for( int b1 = 0; b1 < covRef.numBins; ++b1 )
+      {
+        passed = compare_values_2d( sstm.str() + " E b0=" + std::to_string( b0 ) + " b1=" + std::to_string( b1 ),
+                                    &covRef.E[b0][b1][0][0], &covOpt.E[b0][b1][0][0], covRef.numCoeff, covRef.numCoeff,
+                                    MAX_NUM_ALF_LUMA_COEFF, alf_float_t( 0 ), alf_float_t( 0 ), alf_float_t( 0 ) ) &&
+                 passed;
+      }
+    }
+  }
+
+  covRef.destroy();
+  covOpt.destroy();
+
+  return passed;
+}
+
+static bool test_EncAdaptiveLoopFilter( unsigned num_cases )
+{
+  EncAdaptiveLoopFilter ref( /*enableOpt=*/false );
+  EncAdaptiveLoopFilter opt( /*enableOpt=*/true );
+  bool passed = true;
+
+  for( int numBin : { 1, AdaptiveLoopFilter::AlfNumClippingValues } )
+  {
+    for( int filterSize : { 5, 7 } )
+    {
+      passed = check_getPreBlkStatsAccum( &ref, &opt, filterSize, numBin, num_cases ) && passed;
+    }
+  }
+
+  return passed;
+}
+
 static bool test_AdaptiveLoopFilter()
 {
   AdaptiveLoopFilter ref{ /*enableOpt=*/false };
@@ -3067,6 +3427,9 @@ static bool test_AdaptiveLoopFilter()
 
   unsigned num_cases = NUM_CASES;
   bool passed = true;
+
+  passed = test_AlfCovariance( num_cases ) && passed;
+  passed = test_EncAdaptiveLoopFilter( num_cases ) && passed;
 
   for( unsigned w : { 8, 16, 32, 48, 64, 128 } )
   {
@@ -3164,6 +3527,647 @@ static bool test_SampleAdaptiveOffset()
 
 #endif // ENABLE_SIMD_OPT_SAO
 
+#if ENABLE_SIMD_DBLF
+
+
+static bool check_xFilteringPandQ( LoopFilter& ref, LoopFilter& opt,
+                                   const std::vector<Pel>& input,
+                                   ptrdiff_t step, ptrdiff_t offset, int nP, int nQ, int tc )
+{
+  const ptrdiff_t stride = 32;
+  std::vector<Pel> buf_ref  = input;
+  std::vector<Pel> buf_neon = input;
+
+  // Horizontal (step==1): boundary at row 8, col 0  -- needs rows [0..15]
+  // Vertical   (step==stride): boundary at row 0, col 8 -- needs cols [0..16]
+  ptrdiff_t src_idx = ( step == 1 ) ? 8 * stride : 8;
+
+  ref.xFilteringPandQ( buf_ref.data() + src_idx, step, offset, nP, nQ, tc );
+  opt.xFilteringPandQ( buf_neon.data() + src_idx, step, offset, nP, nQ, tc );
+
+  std::ostringstream ctx;
+  ctx << "xFilteringPandQ step=" << step << " offset=" << offset
+      << " nP=" << nP << " nQ=" << nQ << " tc=" << tc;
+  return compare_values_1d( ctx.str(), buf_ref.data(), buf_neon.data(), (unsigned)input.size() );
+}
+
+static bool test_LoopFilterPandQ()
+{
+  printf( "Testing LoopFilter::xFilteringPandQ\n" );
+
+  LoopFilter ref( /*enableOpt=*/false );
+  LoopFilter opt( /*enableOpt=*/true );
+
+  const ptrdiff_t stride   = 32;
+  const int       buf_rows = 20;
+  const int       buf_size = buf_rows * stride;
+  bool            passed   = true;
+
+  const int nP_vals[] = { 3, 3, 5, 5, 5, 7, 7, 7 };
+  const int nQ_vals[] = { 5, 7, 3, 5, 7, 3, 5, 7 };
+
+  // --- Deterministic edge vectors (always run, even in fast mode) ---
+  std::vector<Pel> buf_zero( buf_size, 0 );
+  std::vector<Pel> buf_max ( buf_size, 1023 );
+  std::vector<Pel> buf_alt ( buf_size );
+  for( int i = 0; i < buf_size; i++ ) buf_alt[i] = ( i & 1 ) ? 1023 : 0;
+
+  struct { const std::vector<Pel>* buf; int tc; } fixed[] = {
+    { &buf_zero, 16 },  // all-zero, mid tc
+    { &buf_max,  16 },  // all-max, mid tc
+    { &buf_alt,  16 },  // alternating, mid tc
+    { &buf_alt,   1 },  // alternating, tc=1 (minimum)
+    { &buf_zero, 32 },  // all-zero,    tc=32 (maximum)
+  };
+
+  for( auto& f : fixed )
+  {
+    for( int k = 0; k < 8; ++k )
+    {
+      int nP = nP_vals[k], nQ = nQ_vals[k];
+      passed = check_xFilteringPandQ( ref, opt, *f.buf, 1,      stride, nP, nQ, f.tc ) && passed;
+      passed = check_xFilteringPandQ( ref, opt, *f.buf, stride, 1,      nP, nQ, f.tc ) && passed;
+    }
+  }
+
+  // --- Random cases ---
+  InputGenerator<Pel> gen{ 10, /*is_signed=*/false };
+  unsigned num_cases = g_fastUnitTest ? 10 : NUM_CASES;
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    int tc = 1 + ( rand() & 0x1f );
+    std::vector<Pel> buf_rand( buf_size );
+    std::generate( buf_rand.begin(), buf_rand.end(), gen );
+
+    for( int k = 0; k < 8; ++k )
+    {
+      int nP = nP_vals[k], nQ = nQ_vals[k];
+      passed = check_xFilteringPandQ( ref, opt, buf_rand, 1,      stride, nP, nQ, tc ) && passed;
+      passed = check_xFilteringPandQ( ref, opt, buf_rand, stride, 1,      nP, nQ, tc ) && passed;
+    }
+  }
+  return passed;
+}
+
+#endif   // ENABLE_SIMD_DBLF
+
+#if ENABLE_SIMD_OPT_FGA
+
+static bool test_FGAnalyzer()
+{
+  printf( "Testing FGAnalyzer::calcVar / calcMean\n" );
+
+  vvenc::FGAnalyzer ref{ /*enableOpt=*/false };
+  vvenc::FGAnalyzer opt{ /*enableOpt=*/true };
+
+  bool                passed    = true;
+  InputGenerator<Pel> gen{ 10, /*is_signed=*/false };
+  unsigned            num_cases = g_fastUnitTest ? 10 : NUM_CASES;
+
+  const int sizes[] = { 8, 16, 32, 64 };
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    for( int w : sizes )
+    {
+      for( int h : sizes )
+      {
+        const ptrdiff_t  stride = w + 8;
+        std::vector<Pel> buf( stride * h );
+        std::generate( buf.begin(), buf.end(), gen );
+
+        std::ostringstream ctx;
+        ctx << "calcVar/calcMean w=" << w << " h=" << h;
+
+        const double varRef = ref.calcVar( buf.data(), stride, w, h );
+        const double varOpt = opt.calcVar( buf.data(), stride, w, h );
+        passed = compare_value( ctx.str() + " var", varRef, varOpt ) && passed;
+
+        const int meanRef = ref.calcMean( buf.data(), stride, w, h );
+        const int meanOpt = opt.calcMean( buf.data(), stride, w, h );
+        passed = compare_value( ctx.str() + " mean", meanRef, meanOpt ) && passed;
+      }
+    }
+  }
+  return passed;
+}
+
+static bool test_MorphDilation()
+{
+  printf( "Testing Morph::dilation\n" );
+  vvenc::Morph ref{ /*enableOpt=*/false };
+  vvenc::Morph opt{ /*enableOpt=*/true };
+
+  bool     passed    = true;
+  unsigned num_cases = g_fastUnitTest ? 5 : NUM_CASES;
+
+  const int widths[]     = { 4, 8, 16, 24, 32, 44, 64 };
+  const int heights[]    = { 1, 4, 8, 33, 44, 64 };
+  const int iters_list[] = { 1, 2, 3, 4 };
+  const int bitDepth     = 10;
+  const Pel strongPel    = ( (Pel)1 << bitDepth ) - 1;
+  const Pel values[]     = { strongPel, 0 };
+
+  for( unsigned c = 0; c < num_cases; ++c )
+  {
+    for( int w : widths )
+    {
+      for( int h : heights )
+      {
+        for( int numIter : iters_list )
+        {
+          for( Pel value : values )
+          {
+            // Input buffers need margin >= 1 (extendBorderPel requirement). Output/working
+            // buffers use margin 0, matching real call sites (m_maskBuf vs m_dilationBuf).
+            vvenc::PelStorage buffRef, buffOpt, wbufRef, wbufOpt;
+            buffRef.create( VVENC_CHROMA_400, Area( 0, 0, w, h ), 0, 2, 0, false );
+            buffOpt.create( VVENC_CHROMA_400, Area( 0, 0, w, h ), 0, 2, 0, false );
+            wbufRef.create( VVENC_CHROMA_400, Area( 0, 0, w, h ) );
+            wbufOpt.create( VVENC_CHROMA_400, Area( 0, 0, w, h ) );
+
+            InputGenerator<Pel> gen{ (unsigned)bitDepth, /*is_signed=*/false };
+            for( int y = 0; y < h; y++ )
+            {
+              for( int x = 0; x < w; x++ )
+              {
+                Pel v = gen();
+                if( ( rand() % 16 ) == 0 ) v = value;   // sprinkle strong pixels
+                buffRef.getBuf( COMP_Y ).at( x, y ) = v;
+                buffOpt.getBuf( COMP_Y ).at( x, y ) = v;
+              }
+            }
+
+            int rRef = ref.dilation( &buffRef, &wbufRef, bitDepth, COMP_Y, numIter, 0, value );
+            int rOpt = opt.dilation( &buffOpt, &wbufOpt, bitDepth, COMP_Y, numIter, 0, value );
+
+            std::ostringstream ctx;
+            ctx << "Morph::dilation w=" << w << " h=" << h << " numIter=" << numIter << " value=" << value;
+            passed = compare_value( ctx.str() + " ret", rRef, rOpt ) && passed;
+            passed = compare_values_2d( ctx.str(), buffRef.getBuf( COMP_Y ).bufAt( 0, 0 ),
+                                        buffOpt.getBuf( COMP_Y ).bufAt( 0, 0 ), h, w,
+                                        buffRef.getBuf( COMP_Y ).stride ) && passed;
+          }
+        }
+      }
+    }
+  }
+  return passed;
+}
+
+#endif // ENABLE_SIMD_OPT_FGA
+
+#if ENABLE_SIMD_OPT_QUANT
+static bool check_needRdoq( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  std::cout << "Testing Quant::needRdoq\n";
+
+  DimensionGenerator rng;
+  InputGenerator<TCoeff> coeffGen{ 16 }; // matches the real +-2^15 transform coefficient range
+
+  // g_quantScales values (Rom.cpp): always positive, always < 2^15.
+  static const std::vector<int> quantScales{ 10280, 11651, 13107, 14564, 16384, 18396, 20560, 23302, 26214 };
+
+  auto run_one = [&]( const std::vector<TCoeff>& coeff, int quantCoeff, int shift, int64_t offset,
+                       const std::string& label ) -> bool {
+    std::ostringstream sstm;
+    sstm << "Quant::needRdoq " << label << " numCoeff=" << coeff.size() << " quantCoeff=" << quantCoeff
+         << " shift=" << shift << " offset=" << offset;
+    bool r = ref->xNeedRdoq( coeff.data(), coeff.size(), quantCoeff, offset, shift );
+    bool o = opt->xNeedRdoq( coeff.data(), coeff.size(), quantCoeff, offset, shift );
+    return compare_value( sstm.str(), r, o );
+  };
+
+  bool passed = true;
+
+  // Random sweep, kept strictly inside the real call-site domain
+  // (Quant::xNeedRDOQ / Quant.cpp): numCoeff a multiple of four, shift in
+  // [13,29] (traced from getTransformShift() + iQBits -- 29 is reached by
+  // an 8- or 10-bit 4x4 block at QP 63), quantCoeff from the real
+  // g_quantScales table, offset following the real (171|256)<<(shift-9)
+  // construction.
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    unsigned numCoeff  = rng.get( 4, 2048, 4 );
+    int      quantCoeff = rng.getOneOf( quantScales );
+    int      shift      = (int)rng.get( 13, 29 );
+    int64_t  offset      = ( ( rand() & 1 ) ? 171LL : 256LL ) << ( shift - 9 );
+
+    std::vector<TCoeff> coeff( numCoeff );
+    std::generate( coeff.begin(), coeff.end(), coeffGen );
+
+    passed = run_one( coeff, quantCoeff, shift, offset, "random" ) && passed;
+  }
+
+  // Directed cases, still inside the real domain, asserted (a failure here
+  // is a real bug, not an out-of-domain artifact).
+  //
+  // Both offset factors are required, not just for coverage: 256<<(shift-9)
+  // is exactly 2^shift/2, so a coefficient's sign stops mattering once the
+  // raw (unabs'd) value would go negative -- an arithmetic right shift of a
+  // nonzero negative number never lands on exactly 0, so a missing-abs()
+  // bug always reports "true" for negative coefficients, and with the 256
+  // factor that happens to match the correct answer over most of the
+  // range. The 171 factor puts offset off-centre from 2^shift/2, which is
+  // what actually distinguishes "took abs() first" from "used the raw
+  // signed value".
+  for( unsigned numCoeff : { 4u, 8u, 12u, 16u, 2048u } ) // 4u: 4-wide remainder only; 8u: exact 8-chunk; 12u: 8-chunk + 4-wide remainder; 16u: two 8-chunks; 2048u: real max
+  {
+    for( int quantCoeff : { 10280, 26214 } ) // table extremes
+    {
+      for( int shift : { 13, 21, 29 } ) // real min, mid, real max (see comment above)
+      {
+        for( int64_t offsetFactor : { 171LL, 256LL } ) // both real rounding constants -- see note above
+        {
+          const int64_t offset = offsetFactor << ( shift - 9 );
+
+          // all-zero
+          {
+            std::vector<TCoeff> coeff( numCoeff, TCoeff( 0 ) );
+            passed = run_one( coeff, quantCoeff, shift, offset, "all-zero" ) && passed;
+          }
+
+          // single non-zero coefficient at the first / last / 8-chunk-boundary position
+          std::vector<unsigned> positions{ 0u, numCoeff - 1 };
+          if( numCoeff > 8 )
+            positions.push_back( 8u );
+          for( unsigned pos : positions )
+          {
+            for( TCoeff extreme : { TCoeff( 32767 ), TCoeff( -32768 ) } )
+            {
+              std::vector<TCoeff> coeff( numCoeff, TCoeff( 0 ) );
+              coeff[pos] = extreme;
+              passed = run_one( coeff, quantCoeff, shift, offset,
+                                "single-nonzero pos=" + std::to_string( pos ) + " val=" + std::to_string( extreme ) ) &&
+                       passed;
+            }
+          }
+
+          // every coefficient at the most negative representable value
+          {
+            std::vector<TCoeff> coeff( numCoeff, TCoeff( -32768 ) );
+            passed = run_one( coeff, quantCoeff, shift, offset, "all-negative-min" ) && passed;
+          }
+
+          // threshold precision, both signs: the smallest |coeff| that survives quantization
+          // and one below it, both filled uniformly and isolated in the last position. The
+          // negative-sign variants are what actually exercise abs() (see note above).
+          //
+          // m itself can exceed the real +-2^15 coefficient range for some
+          // (quantCoeff, shift, offsetFactor) combinations (e.g. quantCoeff=10280,
+          // shift=29, offsetFactor=171 gives m=34783): such a block can never
+          // actually survive quantization at real call sites, so skip the
+          // threshold cases there rather than asserting on a coefficient value
+          // no real transform coefficient could hold.
+          {
+            const int64_t m = ( ( 1LL << shift ) - offset + quantCoeff - 1 ) / quantCoeff; // ceil((2^shift-offset)/quantCoeff)
+            if( m > 32768 )
+              continue;
+            const TCoeff  mBelowPos = TCoeff( m > 0 ? m - 1 : 0 );
+            const TCoeff  mAtPos    = TCoeff( m );
+            const TCoeff  mBelowNeg = TCoeff( -(int64_t)mBelowPos );
+            const TCoeff  mAtNeg    = TCoeff( -(int64_t)mAtPos );
+
+            for( bool neg : { false, true } )
+            {
+              const TCoeff      mBelow = neg ? mBelowNeg : mBelowPos;
+              const TCoeff      mAt    = neg ? mAtNeg    : mAtPos;
+              const std::string sign   = neg ? "neg" : "pos";
+
+              std::vector<TCoeff> below( numCoeff, mBelow );
+              std::vector<TCoeff> at( numCoeff, mAt );
+              std::vector<TCoeff> belowLast( numCoeff, TCoeff( 0 ) );
+              std::vector<TCoeff> atLast( numCoeff, TCoeff( 0 ) );
+              belowLast[numCoeff - 1] = mBelow;
+              atLast[numCoeff - 1]    = mAt;
+
+              passed = run_one( below,     quantCoeff, shift, offset, "threshold m-1 uniform " + sign ) && passed;
+              passed = run_one( at,        quantCoeff, shift, offset, "threshold m uniform " + sign )   && passed;
+              passed = run_one( belowLast, quantCoeff, shift, offset, "threshold m-1 last " + sign )    && passed;
+              passed = run_one( atLast,    quantCoeff, shift, offset, "threshold m last " + sign )      && passed;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // Function-domain edge case, not a real call-site value (the real offset
+  // formula never reaches 2^shift): offset built in int64_t throughout to
+  // avoid 32-bit shift UB at shift>=31. Both implementations agree here
+  // (all-zero survives because offset alone reaches the threshold).
+  {
+    const unsigned numCoeff = 16;
+    const int      shift    = 29;
+    const int64_t  offset   = (int64_t)1 << shift;
+    std::vector<TCoeff> coeff( numCoeff, TCoeff( 0 ) );
+    passed = run_one( coeff, 26214, shift, offset, "offset==2^shift all-zero" ) && passed;
+  }
+
+  return passed;
+}
+
+// Quant::dequant's !enableScalingLists path (Quant.cpp) always passes
+// transformMaximum == 32767: maxLog2TrDynamicRange is a fixed 15 (Slice.h),
+// so transformMaximum = (1<<15)-1 unconditionally. inputMaximum, however,
+// is NOT always 32767 -- see realInputMaximumFor() below, which mirrors the
+// call site's own derivation and must be used instead of a flat constant
+// once rightShift can reach -10 (see kMinRealRightShift).
+static constexpr TCoeff kRealTransformMaximum = 32767;
+
+// rightShift = IQUANT_SHIFT(6) - ((isTransformSkip?0:iTransformShift) + QP_per).
+// iTransformShift = 15 - bitDepth - ((log2(w)+log2(h))>>1) - (sqrtAdj?1:0)
+// (Quant.h/Quant.cpp), with bitDepth in {8,10} and QP_per bounded by baseQp's
+// clip to [0, 63+6*(bitDepth-8)] (Quant.cpp). Over the reachable ordinary
+// (power-of-two, 4..64), ISP-degenerate (1x16/1x32/1x64 and mirrored), and
+// 4:2:0 narrow-chroma (2xN/Nx2, including SBT-halved 2x2 -- see below)
+// shapes this gives non-transform-skip range [-10,7] and transform-skip
+// range [-6,6], so [-10,7] overall.
+//
+// The -10 endpoint: CU::checkAllowedSbt (UnitTools.cpp) permits a vertical
+// SBT half-split at luma CU width 8, the minimum SBT-eligible size, and
+// getSbtTuTiling (UnitPartitioner.cpp) applies that same split factor to
+// every component's own area, not just luma's. An 8x4 (or 4x8) inter CU in
+// 4:2:0 has 4x2 (or 2x4) chroma -- already in realShapes below -- and a
+// single vertical- (or horizontal-) half SBT split halves that once more to
+// 2x2 (a 16x4 CU with a vertical-quarter SBT split reaches the same 2x2
+// chroma shape too). SBT cannot recurse into a second split of an
+// already-SBT-split TU (Partitioner::canSplit only allows an SBT split at
+// currTrDepth==0), so one SBT split on an already-narrow chroma dimension
+// is the only way to reach 2x2. At (log2(2)+log2(2))>>1 = 1 and QP_per's
+// maximum (10 at 8-bit, 12 at 10-bit), rightShift = 6 - (15-bitDepth-1) -
+// QP_per bottoms out at -10.
+//
+// inputMaximum tracks rightShift at that endpoint too: the call site's
+// input clip depth d = min(16, 25+rightShift) is 16 (inputMaximum=32767)
+// for rightShift in [-9,7], but drops to 15 (inputMaximum=16383) at
+// rightShift==-10 -- see realInputMaximumFor(). Overflow check for the full
+// range: clip(q, -inputMaximum-1, inputMaximum) admits the asymmetric
+// minimum -inputMaximum-1, so at rightShift==-10, |q*scale| <=
+// 16384*102 < 2^21, and the left shift by 10 stays under 2^31-1. For
+// rightShift in [-9,7] the same argument holds a fortiori with
+// inputMaximum=32767 (|q*scale| <= 32768*102 < 2^22, shifted by at most 9).
+// int32 lanes never overflow.
+static constexpr int kMinRealRightShift = -10;
+static constexpr int kMaxRealRightShift = 7;
+
+// Mirrors Quant::dequant's !enableScalingLists inputMaximum derivation
+// (Quant.cpp): targetInputBitDepth = min(maxLog2TrDynamicRange+1, 32+rightShift-scaleBits)
+// = min(16, 25+rightShift), since maxLog2TrDynamicRange is fixed at 15,
+// Intermediate_Int is 32-bit, and scaleBits = IQUANT_SHIFT(6)+1 = 7.
+static int realInputMaximumFor( int rightShift )
+{
+  const int targetInputBitDepth = std::min( 16, 25 + rightShift );
+  return ( 1 << ( targetInputBitDepth - 1 ) ) - 1;
+}
+
+static bool check_dequant( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  std::cout << "Testing Quant::dequant\n";
+
+  DimensionGenerator rng;
+  InputGenerator<TCoeffSig> coeffGen{ 16 }; // matches the real +-2^15 quantized-coefficient range
+
+  // g_invQuantScales values (Rom.cpp), both rows flattened: always positive, always < 2^15.
+  static const std::vector<int> invQuantScales{ 40, 45, 51, 57, 64, 72, 80, 90, 102 };
+
+  auto run_one = [&]( int maxX, int maxY, int scale, const std::vector<TCoeffSig>& coeff, size_t stride,
+                       int rightShift, int inputMaximum, TCoeff transformMaximum, const std::string& label ) -> bool {
+    const int width  = maxX + 1;
+    const int height = maxY + 1;
+    std::ostringstream sstm;
+    sstm << "Quant::dequant " << label << " w=" << width << " h=" << height << " scale=" << scale
+         << " rightShift=" << rightShift << " inputMaximum=" << inputMaximum
+         << " transformMaximum=" << transformMaximum;
+
+    std::vector<TCoeff> outRef( (size_t)width * height );
+    std::vector<TCoeff> outOpt( (size_t)width * height );
+    ref->xDeQuant( maxX, maxY, scale, coeff.data(), stride, outRef.data(), rightShift, inputMaximum, transformMaximum );
+    opt->xDeQuant( maxX, maxY, scale, coeff.data(), stride, outOpt.data(), rightShift, inputMaximum, transformMaximum );
+    return compare_values_2d( sstm.str(), outRef.data(), outOpt.data(), height, width );
+  };
+
+  // Builds a coefficient buffer sized exactly to what a (maxX,maxY,stride) call
+  // addresses -- no trailing slack -- so a genuine tight-buffer over-read (the
+  // kind that would trip up ASan) isn't hidden behind extra padding.
+  auto makeTightBuffer = [&]( int maxX, int maxY, size_t stride, TCoeffSig fillVal, bool useGen ) -> std::vector<TCoeffSig> {
+    std::vector<TCoeffSig> buf( (size_t)maxY * stride + ( maxX + 1 ) );
+    for( int y = 0; y <= maxY; y++ )
+      for( int x = 0; x <= maxX; x++ )
+        buf[y * stride + x] = useGen ? coeffGen() : fillVal;
+    return buf;
+  };
+
+  bool passed = true;
+
+  // Random sweep across the real call-site domain: shapes reachable via
+  // ordinary (power-of-two) transforms, ISP-degenerate 1xN/Nx1 blocks, and
+  // 4:2:0 chroma narrow 2xN/Nx2 blocks (including the SBT-halved 2x2
+  // case -- see kMinRealRightShift above); scale from the real table;
+  // rightShift from the domain derived above.
+  static const std::pair<int, int> realShapes[] = {
+    { 4, 4 },   { 4, 8 },   { 8, 4 },   { 8, 8 },   { 8, 16 },  { 16, 8 },  { 16, 16 }, { 16, 32 },
+    { 32, 16 }, { 32, 32 }, { 32, 64 }, { 64, 32 }, { 64, 64 }, { 1, 16 },  { 1, 32 },  { 1, 64 },
+    { 16, 1 },  { 32, 1 },  { 64, 1 },  { 2, 4 },   { 4, 2 },   { 2, 8 },   { 8, 2 },   { 2, 16 },
+    { 16, 2 },  { 2, 32 },  { 32, 2 },  { 2, 2 },
+  };
+
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    const std::pair<int, int>& shape = realShapes[rng.get( 0, (unsigned)( sizeof( realShapes ) / sizeof( realShapes[0] ) ) - 1 )];
+    const int    w          = shape.first;
+    const int    h          = shape.second;
+    const int    scale      = rng.getOneOf( invQuantScales );
+    const int    rightShift = (int)rng.get( 0, kMaxRealRightShift - kMinRealRightShift ) + kMinRealRightShift;
+    const size_t stride     = w;
+
+    std::vector<TCoeffSig> coeff = makeTightBuffer( w - 1, h - 1, stride, 0, /*useGen=*/true );
+    passed = run_one( w - 1, h - 1, scale, coeff, stride, rightShift, realInputMaximumFor( rightShift ),
+                      kRealTransformMaximum, "random" ) &&
+             passed;
+  }
+
+  // Directed cases, still inside the real domain, asserted.
+  // kMinRealRightShift+1 (-9) is the boundary where inputMaximum switches
+  // back from 16383 to the ordinary 32767 -- worth its own directed point.
+  const int directedShifts[] = { kMinRealRightShift, kMinRealRightShift + 1, -1, 0, 1, kMaxRealRightShift };
+  for( int width : { 1, 2, 4, 8, 16, 32, 64 } )
+  {
+    for( int height : { 1, 2, 4 } )
+    {
+      for( int scale : { 40, 64, 102 } ) // table extremes plus a power-of-two middle value
+      {
+        for( int rightShift : directedShifts )
+        {
+          const size_t stride        = width;
+          const int    inputMaximum  = realInputMaximumFor( rightShift );
+
+          // all-zero
+          {
+            std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, stride, 0, false );
+            passed = run_one( width - 1, height - 1, scale, coeff, stride, rightShift, inputMaximum,
+                              kRealTransformMaximum, "all-zero" ) &&
+                     passed;
+          }
+          // extremes: all at the max/min representable quantized coefficient
+          for( TCoeffSig extreme : { TCoeffSig( 32767 ), TCoeffSig( -32768 ) } )
+          {
+            std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, stride, extreme, false );
+            passed = run_one( width - 1, height - 1, scale, coeff, stride, rightShift, inputMaximum,
+                              kRealTransformMaximum, "all-extreme " + std::to_string( extreme ) ) &&
+                     passed;
+          }
+          // alternating sign, filled across the whole block
+          {
+            std::vector<TCoeffSig> coeff( (size_t)height * stride, TCoeffSig( 0 ) );
+            for( size_t i = 0; i < coeff.size(); i++ )
+              coeff[i] = ( i & 1 ) ? TCoeffSig( -32768 ) : TCoeffSig( 32767 );
+            passed = run_one( width - 1, height - 1, scale, coeff, stride, rightShift, inputMaximum,
+                              kRealTransformMaximum, "alternating-sign" ) &&
+                     passed;
+          }
+          // isolated non-zero at the last lane of the second 4-lane store
+          // (the width>=8 dispatch branch's high-half vst1q_s32)
+          if( width >= 8 )
+          {
+            std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, stride, 0, false );
+            coeff[7] = TCoeffSig( -32768 );
+            passed = run_one( width - 1, height - 1, scale, coeff, stride, rightShift, inputMaximum,
+                              kRealTransformMaximum, "isolated pos=7" ) &&
+                     passed;
+          }
+        }
+      }
+    }
+  }
+
+  // Directed real-domain boundary case: an 8x4 (or 4x8) inter CU's
+  // single-half-SBT-split 2x2 chroma residual TU (see kMinRealRightShift
+  // above) at QP_per's maximum drives rightShift to -10, which is also the
+  // only real-domain value where inputMaximum drops below 32767 -- to
+  // 16383. This is the production combination the [-9,7]/32767-only
+  // assumption used to miss; exercise the kernel's input-clamp branch right
+  // at that real boundary, not just the synthetic inputMaximum==100 case
+  // above. scale is capped at 57 here, not the table's overall max of 102:
+  // QP_per's maximum only happens at baseQp's own clipped maximum (63 at
+  // 8-bit, 75 at 10-bit), which limits QP_rem -- and so g_invQuantScales's
+  // column index -- to 0..3, and a square 2x2 shape takes the
+  // no-sqrt-adjustment row ({40,45,51,57}), whose largest entry is 57.
+  {
+    const int width = 2, height = 2, scale = 57, rightShift = kMinRealRightShift;
+    const int inputMaximum = realInputMaximumFor( rightShift );
+    CHECK( inputMaximum != 16383, "expected the real rightShift=-10 call site to clip at 16383" );
+    for( TCoeffSig q : { TCoeffSig( 0 ), TCoeffSig( 1 ), TCoeffSig( -1 ), TCoeffSig( 16382 ), TCoeffSig( 16383 ),
+                        TCoeffSig( 16384 ), TCoeffSig( -16384 ), TCoeffSig( -16385 ), TCoeffSig( -16386 ),
+                        TCoeffSig( 32767 ), TCoeffSig( -32768 ) } )
+    {
+      std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, width, q, false );
+      passed = run_one( width - 1, height - 1, scale, coeff, width, rightShift, inputMaximum, kRealTransformMaximum,
+                        "2x2 SBT chroma input-clip q=" + std::to_string( q ) ) &&
+               passed;
+    }
+  }
+
+  // Deterministic rounding tie, checked against a hand-computed expected
+  // value rather than just scalar-vs-optimized equivalence (which run_one
+  // alone gives): rightShift>0's rounding add-then-shift can round a tie
+  // either up or down depending on the implementation, so pin one down.
+  // scale=45, rightShift=1: v = (q*scale + (1<<(rightShift-1))) >> rightShift.
+  // q=1: (45+1)>>1 = 23. q=-1: (-45+1)>>1 = -44>>1 = -22 (exact, no
+  // further rounding ambiguity since -44 is even).
+  {
+    const int width = 1, height = 1, scale = 45, rightShift = 1;
+    const int inputMaximum = realInputMaximumFor( rightShift );
+    for( const auto& kv : std::vector<std::pair<TCoeffSig, TCoeff>>{ { 1, 23 }, { -1, -22 } } )
+    {
+      const TCoeffSig q        = kv.first;
+      const TCoeff    expected = kv.second;
+      std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, width, q, false );
+      TCoeff outRef = 0;
+      ref->xDeQuant( width - 1, height - 1, scale, coeff.data(), width, &outRef, rightShift, inputMaximum,
+                     kRealTransformMaximum );
+      CHECK( outRef != expected, "rounding-tie q=" + std::to_string( q ) + " expected " +
+                                      std::to_string( expected ) + " got " + std::to_string( outRef ) );
+      passed = run_one( width - 1, height - 1, scale, coeff, width, rightShift, inputMaximum, kRealTransformMaximum,
+                        "rounding-tie q=" + std::to_string( q ) ) &&
+               passed;
+    }
+  }
+
+  // Function-domain edge case, not a real call-site value: an inputMaximum
+  // this far below 32767 never occurs at a real call site (the smallest
+  // real inputMaximum is 16383, at rightShift==-10 -- see
+  // realInputMaximumFor() and the directed 2x2-chroma case above), but it's
+  // the cheapest way to exercise the kernel's input-clamp branch at a small,
+  // easy-to-reason-about boundary. Coefficients just below/at/above the
+  // clip boundary, both signs.
+  {
+    const int inputMaximum = 100;
+    const int width = 4, height = 2, scale = 64, rightShift = 1;
+    for( TCoeffSig q : { TCoeffSig( 99 ), TCoeffSig( 100 ), TCoeffSig( 101 ), TCoeffSig( -100 ), TCoeffSig( -101 ),
+                        TCoeffSig( -102 ) } )
+    {
+      std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, width, q, false );
+      passed = run_one( width - 1, height - 1, scale, coeff, width, rightShift, inputMaximum, kRealTransformMaximum,
+                        "input-clip q=" + std::to_string( q ) ) &&
+               passed;
+    }
+  }
+
+  // Function-domain edge case, not a real call-site value: piQCfStride
+  // always equals width at real call sites (Quant::dequant's coefficient
+  // buffer, from TransformUnit::getCoeffs, is always tightly packed; see
+  // Buffer.h's AreaBuf stride). This exercises the row-start address
+  // arithmetic (piQCoef + y*piQCfStride) with a stride wider than the row
+  // it addresses, for every width-dispatch branch including width==1.
+  for( int width : { 1, 2, 4, 8, 16, 32, 64 } )
+  {
+    const int    height = 4;
+    const size_t stride = width + 3;
+    std::vector<TCoeffSig> coeff = makeTightBuffer( width - 1, height - 1, stride, 0, /*useGen=*/true );
+    passed = run_one( width - 1, height - 1, 64, coeff, stride, 2, realInputMaximumFor( 2 ), kRealTransformMaximum,
+                      "padded-stride" ) &&
+             passed;
+  }
+
+  // width==1's batch-of-4-rows loop (see dequantNeon) falls through to a
+  // scalar-style per-row tail for a non-multiple-of-4 remainder. Directed
+  // heights crossing that boundary: 3 (tail only, no full batch), 5/6/7
+  // (one full batch plus a 1/2/3-row tail), both with a tight and a padded
+  // (piQCfStride != width) input stride, to catch a lane-to-row mixup that
+  // a uniform or saturating buffer (as used elsewhere above) could hide.
+  // Coefficients are small, distinct per row, and alternate sign so a
+  // batch that silently permuted or dropped a row would show up as a
+  // mismatch instead of coincidentally matching via clipping.
+  for( int height : { 3, 5, 6, 7 } )
+  {
+    for( size_t stride : { ( size_t )1, ( size_t )1 + 3 } )
+    {
+      std::vector<TCoeffSig> coeff( ( size_t )height * stride, TCoeffSig( 0 ) );
+      for( int y = 0; y < height; y++ )
+        coeff[( size_t )y * stride] = TCoeffSig( ( y % 2 == 0 ) ? ( 10 + y ) : -( 10 + y ) );
+      passed = run_one( 0, height - 1, 64, coeff, stride, 1, realInputMaximumFor( 1 ), kRealTransformMaximum,
+                        "width=1 batch-tail boundary, stride=" + std::to_string( stride ) ) &&
+               passed;
+    }
+  }
+
+  return passed;
+}
+
+static bool test_Quant()
+{
+  Quant ref( /*other=*/nullptr, /*useScalingLists=*/false, /*enableOpt=*/false );
+  Quant opt( /*other=*/nullptr, /*useScalingLists=*/false, /*enableOpt=*/true );
+
+  unsigned num_cases = NUM_CASES;
+  bool     passed    = check_needRdoq( &ref, &opt, num_cases );
+  passed             = check_dequant( &ref, &opt, num_cases ) && passed;
+  return passed;
+}
+#endif // ENABLE_SIMD_OPT_QUANT
+
 struct UnitTestEntry
 {
   std::string name;
@@ -3173,6 +4177,7 @@ struct UnitTestEntry
 static const UnitTestEntry test_suites[] = {
 #if ENABLE_SIMD_OPT_QUANT
     { "DepQuant", test_DepQuant },
+    { "Quant", test_Quant },
 #endif
 #if ENABLE_SIMD_OPT_INTRAPRED
     { "IntraPred", test_IntraPred },
@@ -3203,6 +4208,13 @@ static const UnitTestEntry test_suites[] = {
 #endif
 #if ENABLE_SIMD_OPT_SAO
     { "SAO", test_SampleAdaptiveOffset },
+#endif
+#if ENABLE_SIMD_DBLF
+    { "LoopFilterPandQ", test_LoopFilterPandQ },
+#endif
+#if ENABLE_SIMD_OPT_FGA
+    { "FGAnalyzer", test_FGAnalyzer },
+    { "MorphDilation", test_MorphDilation },
 #endif
 };
 

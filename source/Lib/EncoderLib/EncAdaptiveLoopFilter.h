@@ -79,8 +79,28 @@ public:
   alf_float_t pixAcc;
   bool all0;
 
-  AlfCovariance() : numBins( -1 ), _numBinsAlloc( -1 ), y( nullptr ), E( nullptr ), all0( true ) {}
+  int ( *m_gnsSolveByChol )( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t* x, int numEq );
+
+  AlfCovariance( bool enableOpt = true ) : numBins( -1 ), _numBinsAlloc( -1 ), y( nullptr ), E( nullptr ), all0( true )
+  {
+    m_gnsSolveByChol = &AlfCovariance::gnsSolveByChol;
+
+    if( enableOpt )
+    {
+#if ENABLE_SIMD_OPT_ALF
+#ifdef TARGET_SIMD_ARM
+      initAlfCovarianceARM();
+#endif
+#endif
+    }
+  }
   ~AlfCovariance() { }
+
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_ALF
+  void initAlfCovarianceARM();
+  template<ARM_VEXT vext>
+  void _initAlfCovarianceARM();
+#endif
 
   void create( int size, int num_bins )
   {
@@ -303,15 +323,12 @@ public:
 
   void getClipMax          ( const AlfFilterShape& alfShape, int *clip_max) const;
   void reduceClipCost      ( const AlfFilterShape& alfShape, int *clip) const;
-  int  gnsSolveByChol              ( TE LHS, alf_float_t* rhs, alf_float_t*x, int numEq ) const;
+  static int gnsSolveByChol( TE LHS, alf_float_t* rhs, alf_float_t* x, int numEq );
 
 private:
   // Cholesky decomposition
 
   int  gnsSolveByChol              ( const int *clip, alf_float_t*x, int numEq ) const;
-  void gnsBacksubstitution         ( TE R, alf_float_t* z, int size, alf_float_t* A ) const;
-  void gnsTransposeBacksubstitution( TE U, alf_float_t* rhs, alf_float_t* x, int order ) const;
-  int  gnsCholeskyDec              ( TE inpMatr, TE outMatr, int numEq ) const;
 };
 
 struct EncAlfRsrc
@@ -322,14 +339,7 @@ struct EncAlfRsrc
 
 class EncAdaptiveLoopFilter : public AdaptiveLoopFilter
 {
-public:
-  inline void            setAlfWSSD(int alfWSSD) { m_alfWSSD = alfWSSD; }
-  inline std::vector<double>&
-                         getLumaLevelWeightTable() { return m_lumaLevelToWeightPLUT; }
-
 private:
-  std::vector<double>    m_lumaLevelToWeightPLUT;
-  int                    m_alfWSSD;
   const VVEncCfg*        m_encCfg;
   AlfCovariance**        m_alfCovariance[MAX_NUM_COMP];          // [compIdx][ctbAddr][classIdx]
   AlfCovariance*         m_alfCovarianceFrame[MAX_NUM_CH];       // [CHANNEL][lumaClassIdx/chromaAltIdx]
@@ -396,7 +406,7 @@ private:
   bool                   m_alfFilterStatEnabled[MAX_NUM_COMP];
 
 public:
-  EncAdaptiveLoopFilter();
+  EncAdaptiveLoopFilter( bool enableOpt = true );
   virtual ~EncAdaptiveLoopFilter() { destroy(); }
   void init                         ( const VVEncCfg& encCfg, const PPS& pps, CABACWriter& cabacEstimator, CtxCache& ctxCache, NoMallocThreadPool* threadpool );
   void destroy                      ();
@@ -424,7 +434,24 @@ public:
   void resetFrameStats              ( bool ccAlfEnabled );
   bool isSkipAlfForFrame            ( const Picture& pic ) const;
   int  getAsuHeightInCtus           () { return m_numCtusInAsuHeight; }
-private:
+
+  void ( *m_getPreBlkStatsAccum )( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
+                                   const Pel yLocal[4][4], const int numBins );
+  void ( *m_getPreBlkStatsWeightedAccum )( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
+                                           const Pel yLocal[4][4], const alf_float_t weight[4][4], const int numBins );
+
+                                           private:
+#if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
+  void initEncAdaptiveLoopFilter_X86();
+  template<X86_VEXT vext>
+  void _initEncAdaptiveLoopFilter_X86();
+#endif
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_ALF
+  void initEncAdaptiveLoopFilterARM();
+  template<ARM_VEXT vext>
+  void _initEncAdaptiveLoopFilterARM();
+#endif
+
   void   xStoreAlfAsuEnabledFlag    ( CodingStructure& cs, int ctuX, int ctuY, int ctuIdx, const int compIdx, bool flag );
   void   xStoreAlfAsuAlternative    ( CodingStructure& cs, int ctuX, int ctuY, int ctuIdx, const int compIdx, const uint8_t alt );
   void   xStoreAlfAsuFilterIdx      ( CodingStructure& cs, int ctuX, int ctuY, int ctuIdx, const short fltIdx, short* alfCtbFilterSetIndex );

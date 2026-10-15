@@ -60,6 +60,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/AffineGradientSearch.h"
 #include "CommonLib/AdaptiveLoopFilter.h"
 #include "CommonLib/SampleAdaptiveOffset.h"
+#include "EncoderLib/EncAdaptiveLoopFilter.h"
+#include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
 namespace vvenc
 {
@@ -74,6 +76,30 @@ void AdaptiveLoopFilter::initAdaptiveLoopFilterARM()
   {
     _initAdaptiveLoopFilterARM<NEON>();
   }
+}
+
+void AlfCovariance::initAlfCovarianceARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initAlfCovarianceARM<NEON>();
+  }
+}
+
+void EncAdaptiveLoopFilter::initEncAdaptiveLoopFilterARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initEncAdaptiveLoopFilterARM<NEON>();
+  }
+#if TARGET_SIMD_ARM_SVE
+  if( vext >= SVE )
+  {
+    _initEncAdaptiveLoopFilterARM<SVE>();
+  }
+#endif
 }
 #endif
 
@@ -95,6 +121,15 @@ void DepQuant::initDepQuantARM()
   if( vext >= NEON )
   {
     _initDepQuantARM<NEON>();
+  }
+}
+
+void Quant::initQuantARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initQuantARM<NEON>();
   }
 }
 #endif // ENABLE_SIMD_OPT_QUANT
@@ -216,6 +251,37 @@ void IntraPrediction::initIntraPredictionARM()
   }
 }
 #endif
+
+#if ENABLE_SIMD_DBLF
+void LoopFilter::initLoopFilterARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initLoopFilterARM<NEON>();
+  }
+}
+#endif  // ENABLE_SIMD_DBLF
+
+#if ENABLE_SIMD_OPT_FGA
+void FGAnalyzer::initFGAnalyzerARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initFGAnalyzerARM<NEON>();
+  }
+}
+
+void Morph::initFGAMorphARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initFGAMorphARM<NEON>();
+  }
+}
+#endif  // ENABLE_SIMD_OPT_FGA
 
 #endif  // TARGET_SIMD_ARM
 

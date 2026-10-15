@@ -147,7 +147,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
 
   setEyFromClip( clip, kE, ky, size );
 
-  gnsSolveByChol( kE, ky, f, size );
+  m_gnsSolveByChol( kE, ky, f, size );
   err_best = calculateError( clip, f, size );
 
   int step = optimize_clip ? (numBins+1)/2 : 0;
@@ -170,7 +170,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
           kE[l][k] = E[clip[l]][clip[k]][l][k];
         }
 
-        gnsSolveByChol( kE, ky, f, size );
+        m_gnsSolveByChol( kE, ky, f, size );
         err_last = calculateError( clip, f, size );
 
         if( err_last < err_min )
@@ -191,7 +191,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
           kE[l][k] = E[clip[l]][clip[k]][l][k];
         }
 
-        gnsSolveByChol( kE, ky, f, size );
+        m_gnsSolveByChol( kE, ky, f, size );
         err_last = calculateError( clip, f, size );
 
         if( err_last < err_min )
@@ -238,7 +238,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
     Ty ky_max;
     setEyFromClip( clip_max, kE_max, ky_max, size );
 
-    gnsSolveByChol( kE_max, ky_max, f, size );
+    m_gnsSolveByChol( kE_max, ky_max, f, size );
     err_last = calculateError( clip_max, f, size );
     if( err_last < err_best )
     {
@@ -254,7 +254,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
       reduceClipCost(alfShape, clip);
 
       // update f with best solution
-      gnsSolveByChol( kE, ky, f, size );
+      m_gnsSolveByChol( kE, ky, f, size );
     }
   }
 
@@ -883,13 +883,16 @@ alf_float_t AlfCovariance::calculateError( const int *clip ) const
 #define REG_SQR          alf_float_t( 0.0000001 )
 
 //Find filter coeff related
-int AlfCovariance::gnsCholeskyDec( TE inpMatr, TE outMatr, int numEq ) const
+template<int NumEq>
+static int gnsCholeskyDec( AlfCovariance::TE inpMatr, AlfCovariance::TE outMatr )
 {
-  for( int i = 0; i < numEq; i++ )
+  static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
+
+  for( int i = 0; i < NumEq; i++ )
   {
     alf_float_t invDiag = 0.0f;
 
-    for( int j = i; j < numEq; j++ )
+    for( int j = i; j < NumEq; j++ )
     {
       /* Compute the scaling factor */
       alf_float_t scale = inpMatr[i][j];
@@ -924,8 +927,10 @@ int AlfCovariance::gnsCholeskyDec( TE inpMatr, TE outMatr, int numEq ) const
   return 1; /* Signal that Cholesky factorization is successfully performed */
 }
 
-void AlfCovariance::gnsTransposeBacksubstitution( TE U, alf_float_t* rhs, alf_float_t* x, int order ) const
+template<int NumEq>
+static void gnsTransposeBacksubstitution( AlfCovariance::TE U, alf_float_t* rhs, alf_float_t* x )
 {
+  static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
 
 #if __GNUC__ == 7
   _Pragma( "GCC diagnostic push" );
@@ -933,7 +938,7 @@ void AlfCovariance::gnsTransposeBacksubstitution( TE U, alf_float_t* rhs, alf_fl
 #endif
   /* Backsubstitution starts */
   x[0] = rhs[0] / U[0][0];               /* First row of U'                   */
-  for( int i = 1; i < order; i++ )
+  for( int i = 1; i < NumEq; i++ )
   {         /* For the rows 1..order-1           */
 
     alf_float_t sum = 0; //Holds backsubstitution from already handled rows
@@ -950,9 +955,12 @@ void AlfCovariance::gnsTransposeBacksubstitution( TE U, alf_float_t* rhs, alf_fl
 #endif
 }
 
-void AlfCovariance::gnsBacksubstitution( TE R, alf_float_t* z, int size, alf_float_t* A ) const
+template<int NumEq>
+static void gnsBacksubstitution( AlfCovariance::TE R, alf_float_t* z, alf_float_t* A )
 {
-  size--;
+  static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
+
+  const int size = NumEq - 1;
   A[size] = z[size] / R[size][size];
 
   for( int i = size - 1; i >= 0; i-- )
@@ -974,28 +982,31 @@ int AlfCovariance::gnsSolveByChol( const int *clip, alf_float_t*x, int numEq ) c
   Ty rhs;
 
   setEyFromClip( clip, LHS, rhs, numEq );
-  return gnsSolveByChol( LHS, rhs, x, numEq );
+  return m_gnsSolveByChol( LHS, rhs, x, numEq );
 }
 
-int AlfCovariance::gnsSolveByChol( TE LHS, alf_float_t* rhs, alf_float_t*x, int numEq ) const
+template<int NumEq>
+static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
 {
-  Ty aux;     /* Auxiliary vector */
-  TE U;    /* Upper triangular Cholesky factor of LHS */
+  static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
+
+  AlfCovariance::Ty aux;     /* Auxiliary vector */
+  AlfCovariance::TE U;    /* Upper triangular Cholesky factor of LHS */
 
   int res = 1;  // Signal that Cholesky factorization is successfully performed
 
                 /* The equation to be solved is LHSx = rhs */
 
                 /* Compute upper triangular U such that U'*U = LHS */
-  if( gnsCholeskyDec( LHS, U, numEq ) ) /* If Cholesky decomposition has been successful */
+  if( gnsCholeskyDec<NumEq>( LHS, U ) ) /* If Cholesky decomposition has been successful */
   {
     /* Now, the equation is  U'*U*x = rhs, where U is upper triangular
     * Solve U'*aux = rhs for aux
     */
-    gnsTransposeBacksubstitution( U, rhs, aux, numEq );
+    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux );
 
     /* The equation is now U*x = aux, solve it for x (new motion coefficients) */
-    gnsBacksubstitution( U, aux, numEq, x );
+    gnsBacksubstitution<NumEq>( U, aux, x );
 
   }
   else /* LHS was singular */
@@ -1003,31 +1014,50 @@ int AlfCovariance::gnsSolveByChol( TE LHS, alf_float_t* rhs, alf_float_t*x, int 
     res = 0;
 
     /* Regularize LHS */
-    for( int i = 0; i < numEq; i++ )
+    for( int i = 0; i < NumEq; i++ )
     {
       LHS[i][i] += REG;
     }
 
     /* Compute upper triangular U such that U'*U = regularized LHS */
-    res = gnsCholeskyDec( LHS, U, numEq );
+    res = gnsCholeskyDec<NumEq>( LHS, U );
 
     if( !res )
     {
-      std::memset( x, 0, sizeof( alf_float_t )*numEq );
+      std::memset( x, 0, sizeof( alf_float_t )*NumEq );
       return 0;
     }
 
     /* Solve  U'*aux = rhs for aux */
-    gnsTransposeBacksubstitution( U, rhs, aux, numEq );
+    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux );
 
     /* Solve U*x = aux for x */
-    gnsBacksubstitution( U, aux, numEq, x );
+    gnsBacksubstitution<NumEq>( U, aux, x );
   }
   return res;
 }
+
+int AlfCovariance::gnsSolveByChol( TE LHS, alf_float_t* rhs, alf_float_t*x, int numEq )
+{
+  if( numEq == 7 )
+  {
+    return solveByChol<7>( LHS, rhs, x );
+  }
+  else if( numEq == 13 )
+  {
+    return solveByChol<13>( LHS, rhs, x );
+  }
+  CHECK( true, "Unsupported ALF Cholesky order" );
+  return 0;
+}
 //////////////////////////////////////////////////////////////////////////////////////////
 
-EncAdaptiveLoopFilter::EncAdaptiveLoopFilter()
+static void getPreBlkStatsAccum( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
+                                 const Pel yLocal[4][4], const int numBins );
+static void getPreBlkStatsWeightedAccum( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
+                                         const Pel yLocal[4][4], const alf_float_t weight[4][4], const int numBins );
+
+EncAdaptiveLoopFilter::EncAdaptiveLoopFilter( bool enableOpt )
   : m_encCfg         ( nullptr )
   , m_apsMap         ( nullptr )
   , m_CABACEstimator ( nullptr )
@@ -1048,8 +1078,6 @@ EncAdaptiveLoopFilter::EncAdaptiveLoopFilter()
   m_filterClippSet = nullptr;
   m_diffFilterCoeff = nullptr;
 
-  m_alfWSSD = 0;
-
   m_alfCovarianceCcAlf[0] = nullptr;
   m_alfCovarianceCcAlf[1] = nullptr;
   m_alfCovarianceFrameCcAlf[0] = nullptr;
@@ -1065,6 +1093,19 @@ EncAdaptiveLoopFilter::EncAdaptiveLoopFilter()
   for( int i = 0; i < MAX_NUM_COMP; i++ )
   {
     m_alfFilterStatEnabled[i] = false;
+  }
+
+  m_getPreBlkStatsAccum = getPreBlkStatsAccum;
+  m_getPreBlkStatsWeightedAccum = getPreBlkStatsWeightedAccum;
+
+  if( enableOpt )
+  {
+#if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
+    initEncAdaptiveLoopFilter_X86();
+#endif
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_ALF
+    initEncAdaptiveLoopFilterARM();
+#endif
   }
 }
 
@@ -3222,6 +3263,116 @@ void EncAdaptiveLoopFilter::getFrameStat( AlfCovariance* frameCov, AlfCovariance
 #define GET_ALF_COVAR( elocal, b, k, x ) elocal[( b ) * NL_COVAR_bstride + ( k ) * NL_COVAR_kstride + ( x ) * NL_COVAR_xstride]
 #define SET_ALF_COVAR( elocal, b, k, x, v ) GET_ALF_COVAR( elocal, b, k, x ) = ( v )
 
+static void getPreBlkStatsAccum( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
+                                 const Pel yLocal[4][4], const int numBins )
+{
+  for( int b0 = 0; b0 < numBins; b0++ )
+  {
+    for( int k = 0; k < shape.numCoeff; k++ )
+    {
+      const Pel* Elocalk = &GET_ALF_COVAR( ELocal, b0, k, 0 );
+
+      for( int b1 = 0; b1 < numBins; b1++ )
+      {
+        alf_float_t* cov = &alfCovariance.E[b0][b1][k][k];
+
+        for( int l = k; l < shape.numCoeff; l++ )
+        {
+          const Pel* Elocall = &GET_ALF_COVAR( ELocal, b1, l, 0 );
+
+          int64_t sum = 0;
+          for( int ii = 0; ii < 4; ii++ )
+          {
+            for( int jj = 0; jj < 4; jj++ )
+            {
+              sum += int( Elocall[( ii << 2 ) + jj] ) * Elocalk[( ii << 2 ) + jj];
+            }
+          }
+
+          *cov++ += sum;
+        }
+      }
+
+      int64_t sum = 0;
+      for( int ii = 0; ii < 4; ii++ )
+      {
+        for( int jj = 0; jj < 4; jj++ )
+        {
+          sum += int( Elocalk[( ii << 2 ) + jj] ) * yLocal[ii][jj];
+        }
+      }
+
+      alfCovariance.y[b0][k] += sum;
+    }
+  }
+
+  int64_t sum = 0;
+  for( int ii = 0; ii < 4; ii++ )
+  {
+    for( int jj = 0; jj < 4; jj++ )
+    {
+      sum += int( yLocal[ii][jj] ) * yLocal[ii][jj];
+    }
+  }
+
+  alfCovariance.pixAcc += sum;
+}
+
+static void getPreBlkStatsWeightedAccum( AlfCovariance& alfCovariance, const AlfFilterShape& shape, const Pel* ELocal,
+                                         const Pel yLocal[4][4], const alf_float_t weight[4][4], const int numBins )
+{
+  for( int b0 = 0; b0 < numBins; b0++ )
+  {
+    for( int k = 0; k < shape.numCoeff; k++ )
+    {
+      const Pel* Elocalk = &GET_ALF_COVAR( ELocal, b0, k, 0 );
+
+      for( int b1 = 0; b1 < numBins; b1++ )
+      {
+        alf_float_t* cov = &alfCovariance.E[b0][b1][k][k];
+
+        for( int l = k; l < shape.numCoeff; l++ )
+        {
+          const Pel* Elocall = &GET_ALF_COVAR( ELocal, b1, l, 0 );
+
+          alf_float_t sum = 0.0;
+          for( int ii = 0; ii < 4; ii++ )
+          {
+            for( int jj = 0; jj < 4; jj++ )
+            {
+              sum += weight[ii][jj] * Elocall[( ii << 2 ) + jj] * Elocalk[( ii << 2 ) + jj];
+            }
+          }
+
+          *cov++ += sum;
+        }
+      }
+
+      alf_float_t sum = 0.0;
+      for( int ii = 0; ii < 4; ii++ )
+      {
+        for( int jj = 0; jj < 4; jj++ )
+        {
+          sum += weight[ii][jj] * Elocalk[( ii << 2 ) + jj] * yLocal[ii][jj];
+        }
+      }
+
+      alfCovariance.y[b0][k] += sum;
+    }
+  }
+
+  alf_float_t sum = 0.0;
+  for( int ii = 0; ii < 4; ii++ )
+  {
+    for( int jj = 0; jj < 4; jj++ )
+    {
+      sum += weight[ii][jj] * yLocal[ii][jj] * yLocal[ii][jj];
+    }
+  }
+
+  alfCovariance.pixAcc += sum;
+}
+
 void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const AlfFilterShape& shape, AlfClassifier* classifier, Pel* org, const int orgStride, Pel* rec, const int recStride, const CompArea& areaDst, const ChannelType channel, int vbCTUHeight, int vbPos)
 {
   const int numBins = ( isLuma( channel ) ? m_encCfg->m_useNonLinearAlfLuma : m_encCfg->m_useNonLinearAlfChroma ) ? AlfNumClippingValues : 1;
@@ -3329,293 +3480,7 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
         }
       }
 
-      if( m_alfWSSD )
-      {
-        alf_float_t weight[4][4];
-        for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-        {
-          weight[ii][jj] = m_lumaLevelToWeightPLUT[org[j + jj + ii * orgStride]];
-        }
-
-#if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
-        if( useSimd )
-        {
-          for( int b0 = 0; b0 < numBins; b0++ )
-          {
-            for( int k = 0; k < shape.numCoeff; k++ )
-            {
-              const Pel* Elocalk  = &GET_ALF_COVAR( ELocal, b0, k, 0 );
-
-              __m128 xprodwk[4];
-              for( int ii = 0; ii < 4; ii++ )
-              {
-                const __m128i xlockx32 = _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &Elocalk[(ii << 2)] ) );
-
-                __m128 xlocd  = _mm_cvtepi32_ps( xlockx32 );
-                __m128 xwght  = _mm_loadu_ps   ( &weight[ii][0] );
-                __m128 xprdct = _mm_mul_ps     ( xwght, xlocd );
-                xprodwk[ii] = xprdct;
-              }
-
-              for( int b1 = 0; b1 < numBins; b1++ )
-              {
-                alf_float_t* cov    = &alfCovariance[classIdx].E[b0][b1][k][k];
-
-                for( int l = k; l < shape.numCoeff; l++ )
-                {
-                  const Pel* Elocall = &GET_ALF_COVAR( ELocal, b1, l, 0 );
-
-                  //double sum = 0.0;
-                  __m128 xacc = _mm_setzero_ps();
-
-                  for( int ii = 0; ii < 4; ii++ )
-                  {
-                    const __m128i xloclx32 = _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &Elocall[(ii << 2)] ) );
-                  
-                    __m128 xlockd = _mm_cvtepi32_ps( xloclx32 );
-                    xacc = _mm_add_ps( xacc, _mm_mul_ps( xprodwk[ii], xlockd ) );
-
-                    //for( int jj = 0; jj < 4; jj++ ) sum += weight[ii][jj] * Elocall[(ii << 2) + jj] * Elocalk[(ii << 2) + jj];
-                  }
-
-                  xacc = _mm_hadd_ps( xacc, xacc );
-                  xacc = _mm_hadd_ps( xacc, xacc );
-
-                  *cov++ += _mm_cvtss_f32( xacc );
-                  //*cov++ += sum;
-                }
-              }
-
-              //double sum = 0.0;
-              __m128 xacc = _mm_setzero_ps();
-
-              for( int ii = 0; ii < 4; ii++ )
-              {
-                const __m128i yloc32   = _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &yLocal [ii][0] ) );
-                
-                __m128 ylocd  = _mm_cvtepi32_ps( yloc32 );
-                __m128 xprdct = _mm_mul_ps( ylocd, xprodwk[ii] );
-                
-                xacc    = _mm_add_ps      ( xacc, xprdct );
-                //for( int jj = 0; jj < 4; jj++ ) sum += weight[ii][jj] * Elocalk[(ii << 2) + jj] * yLocal[ii][jj];
-              }
-
-              xacc = _mm_hadd_ps( xacc, xacc );
-              xacc = _mm_hadd_ps( xacc, xacc );
-
-              alfCovariance[classIdx].y[b0][k] += _mm_cvtss_f32( xacc );
-              //alfCovariance[classIdx].y[b0][k] += sum;
-            }
-          }
-
-          //double sum = 0.0;
-          __m128 xacc = _mm_setzero_ps();
-
-          for( int ii = 0; ii < 4; ii++ )
-          {
-            const __m128i yloc32   = _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &yLocal[ii][0] ) );
-              
-            __m128 ylocd  = _mm_cvtepi32_ps( yloc32 );
-            __m128 xwght  = _mm_loadu_ps   ( &weight[ii][0] );
-            __m128 xprdct = _mm_mul_ps     ( xwght, _mm_mul_ps( ylocd, ylocd ) );
-              
-            xacc    = _mm_add_ps      ( xacc, xprdct );
-            //for( int jj = 0; jj < 4; jj++ ) sum += weight[ii][jj] * yLocal[ii][jj] * yLocal[ii][jj];
-          }
-
-          xacc = _mm_hadd_ps( xacc, xacc );
-          xacc = _mm_hadd_ps( xacc, xacc );
-
-          alfCovariance[classIdx].pixAcc += _mm_cvtss_f32( xacc );
-          //alfCovariance[classIdx].pixAcc += sum;
-        }
-        else
-#endif
-        {
-          for( int b0 = 0; b0 < numBins; b0++ )
-          {
-            for( int k = 0; k < shape.numCoeff; k++ )
-            {
-              const Pel *Elocalk = &GET_ALF_COVAR( ELocal, b0, k, 0 );
-
-              for( int b1 = 0; b1 < numBins; b1++ )
-              {
-                alf_float_t *cov = &alfCovariance[classIdx].E[b0][b1][k][k];
-
-                for( int l = k; l < shape.numCoeff; l++ )
-                {
-                  const Pel *Elocall = &GET_ALF_COVAR( ELocal, b1, l, 0 );
-
-                  alf_float_t sum = 0.0;
-                  for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-                  {
-                    sum += weight[ii][jj] * Elocall[( ii << 2 ) + jj] * Elocalk[( ii << 2 ) + jj];
-                  }
-
-                  *cov++ += sum;
-                }
-              }
-
-              alf_float_t sum = 0.0;
-              for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-              {
-                sum += weight[ii][jj] * Elocalk[(ii << 2) + jj] * yLocal[ii][jj];
-              }
-
-              alfCovariance[classIdx].y[b0][k] += sum;
-            }
-          }
-
-          alf_float_t sum = 0.0;
-          for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-          {
-            sum += weight[ii][jj] * yLocal[ii][jj] * yLocal[ii][jj];
-          }
-
-          alfCovariance[classIdx].pixAcc += sum;
-        }
-      }
-      else
-      {
-#if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
-        if( useSimd )
-        {
-          const __m128i mylocal0 = _mm_loadu_si128( ( const __m128i* ) &yLocal[0][0] );
-          const __m128i mylocal8 = _mm_loadu_si128( ( const __m128i* ) &yLocal[2][0] );
-
-          for( int b0 = 0; b0 < numBins; b0++ )
-          {
-            for( int k = 0; k < shape.numCoeff; k++ )
-            {
-              const Pel *Elocalk = &GET_ALF_COVAR( ELocal, b0, k, 0 );
-
-              const __m128i melocalk0 = _mm_loadu_si128( ( const __m128i* ) &Elocalk[0] );
-              const __m128i melocalk8 = _mm_loadu_si128( ( const __m128i* ) &Elocalk[8] );
-
-              for( int b1 = 0; b1 < numBins; b1++ )
-              {
-                alf_float_t* cov = &alfCovariance[classIdx].E[b0][b1][k][k];
-
-                int l = k;
-              
-                for( ; l < ( shape.numCoeff - 3 ); l += 4 )
-                {
-                  __m128i vmacc[4];
-
-                  for( int ll = 0; ll < 4; ll++ )
-                  {
-                    const Pel *Elocall = &GET_ALF_COVAR( ELocal, b1, l + ll, 0 );
-
-                    __m128i melocall0 = _mm_loadu_si128( ( const __m128i * ) &Elocall[0] );
-                    __m128i melocall8 = _mm_loadu_si128( ( const __m128i * ) &Elocall[8] );
-
-                    __m128i mmacc0 = _mm_madd_epi16( melocalk0, melocall0 );
-                    __m128i mmacc8 = _mm_madd_epi16( melocalk8, melocall8 );
-
-                    __m128i mmacc = _mm_add_epi32( mmacc0, mmacc8 );
-
-                    vmacc[ll] = mmacc;
-                  }
-
-                  __m128i
-                  mmacc = _mm_hadd_epi32( _mm_hadd_epi32( vmacc[0], vmacc[1] ),
-                                          _mm_hadd_epi32( vmacc[2], vmacc[3] ) );
-                
-                  __m128 mmaccf = _mm_cvtepi32_ps( mmacc );
-
-                  __m128 mcov = _mm_loadu_ps( cov );
-                  mcov = _mm_add_ps( mcov, mmaccf );
-                  _mm_storeu_ps( cov, mcov );
-
-                  cov += 4;
-                }
-              
-                for( ; l < shape.numCoeff; l++ )
-                {
-                  const Pel *Elocall = &GET_ALF_COVAR( ELocal, b1, l, 0 );
-                
-                  __m128i melocall0 = _mm_loadu_si128( ( const __m128i* ) &Elocall[0] );
-                  __m128i melocall8 = _mm_loadu_si128( ( const __m128i* ) &Elocall[8] );
-
-                  __m128i mmacc0 = _mm_madd_epi16( melocalk0, melocall0 );
-                  __m128i mmacc8 = _mm_madd_epi16( melocalk8, melocall8 );
-                
-                  __m128i mmacc = _mm_add_epi32( mmacc0, mmacc8 );
-                  mmacc = _mm_hadd_epi32( mmacc, mmacc );
-                  mmacc = _mm_hadd_epi32( mmacc, mmacc );
-                
-                  __m128 mmaccf = _mm_cvtepi32_ps( mmacc );
-
-                  *cov++ += _mm_cvtss_f32( mmaccf );
-                }
-              }
-
-              const __m128i mmacc0 = _mm_madd_epi16( melocalk0, mylocal0 );
-              const __m128i mmacc8 = _mm_madd_epi16( melocalk8, mylocal8 );
-
-              __m128i mmacc = _mm_add_epi32( mmacc0, mmacc8 );
-              mmacc = _mm_hadd_epi32( mmacc, mmacc );
-              mmacc = _mm_hadd_epi32( mmacc, mmacc );
-
-              alfCovariance[classIdx].y[b0][k] += _mm_cvtsi128_si32( mmacc );
-            }
-          }
-
-          const __m128i mmacc0 = _mm_madd_epi16( mylocal0, mylocal0 );
-          const __m128i mmacc8 = _mm_madd_epi16( mylocal8, mylocal8 );
-
-          __m128i mmacc = _mm_add_epi32( mmacc0, mmacc8 );
-          mmacc = _mm_hadd_epi32( mmacc, mmacc );
-          mmacc = _mm_hadd_epi32( mmacc, mmacc );
-
-          alfCovariance[classIdx].pixAcc += _mm_cvtsi128_si32( mmacc );
-        }
-        else
-#endif
-        {
-          for( int b0 = 0; b0 < numBins; b0++ )
-          {
-            for( int k = 0; k < shape.numCoeff; k++ )
-            {
-              const Pel *Elocalk = &GET_ALF_COVAR( ELocal, b0, k, 0 );
-
-              for( int b1 = 0; b1 < numBins; b1++ )
-              {
-                alf_float_t* cov    = &alfCovariance[classIdx].E[b0][b1][k][k];
-
-                for( int l = k; l < shape.numCoeff; l++ )
-                {
-                  const Pel *Elocall = &GET_ALF_COVAR( ELocal, b1, l, 0 );
-
-                  int64_t sum = 0;
-                  for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-                  {
-                    sum += int( Elocall[(ii << 2) + jj] ) * Elocalk[(ii << 2) + jj];
-                  }
-
-                  *cov++ += sum;
-                }
-              }
-
-              int64_t sum = 0;
-              for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-              {
-                sum += int( Elocalk[(ii << 2) + jj] ) * yLocal[ii][jj];
-              }
-
-              alfCovariance[classIdx].y[b0][k] += sum;
-            }
-          }
-
-          int64_t sum = 0;
-          for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-          {
-            sum += int( yLocal[ii][jj] ) * yLocal[ii][jj];
-          }
-
-          alfCovariance[classIdx].pixAcc += sum;
-        }
-      }
+      m_getPreBlkStatsAccum( alfCovariance[classIdx], shape, ELocal, yLocal, numBins );
 
       alfCovariance[classIdx].all0 = false;
     }
@@ -5396,7 +5261,7 @@ void EncAdaptiveLoopFilter::deriveCcAlfFilterCoeff( ComponentID compID, short fi
     }
   }
 
-  m_alfCovarianceFrameCcAlf[compID - 1][filterIdx].gnsSolveByChol(kE, ky, filterCoeffDbl, size);
+  m_alfCovarianceFrameCcAlf[compID - 1][filterIdx].m_gnsSolveByChol( kE, ky, filterCoeffDbl, size );
   roundFiltCoeffCCALF(filterCoeffInt, filterCoeffDbl, size, (1 << m_scaleBits));
 
   for (int k = 0; k < size; k++)
@@ -6229,7 +6094,6 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
 
   Pel ELocal[MAX_NUM_CC_ALF_CHROMA_COEFF][16];
   Pel yLocal[4][4];
-  alf_float_t weight[4][4];
 
   for (int i = 0; i < compArea.height; i += 4)
   {
@@ -6393,105 +6257,6 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
         calcCovariance4CcAlf( ELocal, 12, recLine[3] + ( j << getChannelTypeScaleX( CH_C, m_chromaFormat ) ), recStride, shape, vbDistance3 );
       }
 
-      if( m_alfWSSD )
-      {
-        for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
-        {
-          weight[ii][jj] = m_lumaLevelToWeightPLUT[orgLine[ii][j + jj]];
-        }
-
-#if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
-        if( useSimd )
-        {
-          for( int k = 0; k < ( shape.numCoeff - 1 ); k++ )
-          {
-            __m128 xprodkw[4];
-            for( int ii = 0; ii < 4; ii++ )
-            {
-              __m128 xw = _mm_loadu_ps( &weight[ii][0] );
-              __m128 xk = _mm_cvtepi32_ps( _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &ELocal[k][ii << 2] ) ) );
-              xk = _mm_mul_ps( xk, xw );
-              xprodkw[ii] = xk;
-            }
-
-            for( int l = k; l < ( shape.numCoeff - 1 ); l++ )
-            {
-              __m128 xsum = _mm_setzero_ps();
-
-              for (int ii = 0; ii < 4; ii++)
-              {
-                __m128 xl = _mm_cvtepi32_ps( _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &ELocal[l][ii << 2] ) ) );
-
-                //sum += weight[ii][jj] * int( ELocal[k][(ii << 2) + jj] ) * ELocal[l][(ii << 2) + jj];
-
-                __m128 xs = _mm_mul_ps( xl, xprodkw[ii] );
-                xsum = _mm_add_ps( xsum, xs );
-              }
-
-              xsum = _mm_hadd_ps( xsum, xsum );
-              xsum = _mm_hadd_ps( xsum, xsum );
-
-              alfCovariance.E[0][0][k][l] += _mm_cvtss_f32( xsum );
-            }
-
-            __m128 xsum = _mm_setzero_ps();
-
-            for (int ii = 0; ii < 4; ii++)
-            {
-              __m128 xy = _mm_cvtepi32_ps( _mm_cvtepi16_epi32( _vv_loadl_epi64( ( const __m128i* ) &yLocal[ii][0] ) ) );
-
-              //sum += weight[ii][jj] * int( ELocal[k][(ii << 2) + jj] ) * yLocal[ii][jj];
-
-              xsum = _mm_add_ps( xsum, _mm_mul_ps( xy, xprodkw[ii] ) );
-            }
-
-            xsum = _mm_hadd_ps( xsum, xsum );
-            xsum = _mm_hadd_ps( xsum, xsum );
-
-            alfCovariance.y[0][k] += _mm_cvtss_f32( xsum );
-          } 
-
-
-          double sum = 0;
-          for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
-          {
-            sum += weight[ii][jj] * int( yLocal[ii][jj] ) * yLocal[ii][jj];
-          }
-          alfCovariance.pixAcc += sum;
-        }
-        else
-#endif
-        {
-          for( int k = 0; k < ( shape.numCoeff - 1 ); k++ )
-          {
-            for( int l = k; l < ( shape.numCoeff - 1 ); l++ )
-            {
-              double sum = 0;
-              for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
-              {
-                sum += weight[ii][jj] * int( ELocal[k][(ii << 2) + jj] ) * ELocal[l][(ii << 2) + jj];
-              }
-              alfCovariance.E[0][0][k][l] += sum;
-            }
-
-            double sum = 0;
-            for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
-            {
-              sum += weight[ii][jj] * int( ELocal[k][(ii << 2) + jj] ) * yLocal[ii][jj];
-            }
-            alfCovariance.y[0][k] += sum;
-          } 
-
-
-          double sum = 0;
-          for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
-          {
-            sum += weight[ii][jj] * int( yLocal[ii][jj] ) * yLocal[ii][jj];
-          }
-          alfCovariance.pixAcc += sum;
-        }
-      }
-      else
       {
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
         if( useSimd )

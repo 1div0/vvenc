@@ -150,9 +150,7 @@ namespace vvenc {
 #else
 #define NVM_ONARCH    "[on 32-bit] "
 #endif
-#endif
-
-#ifdef __INTEL_COMPILER
+#elif __INTEL_COMPILER
 #define NVM_COMPILEDBY  "[ICC %d]", __INTEL_COMPILER
 #elif  _MSC_VER
 #define NVM_COMPILEDBY  "[VS %d]", _MSC_VER
@@ -516,7 +514,6 @@ static constexpr int MVD_MIN =                               -(1 << 17);
 
 static constexpr int PIC_ANALYZE_CW_BINS =                           32;
 static constexpr int PIC_CODE_CW_BINS =                              16;
-static constexpr int LMCS_SEG_NUM =                                  32;
 static constexpr int FP_PREC =                                       11;
 static constexpr int CSCALE_FP_PREC =                                11;
 
@@ -535,6 +532,7 @@ static constexpr uint8_t MAX_TMP_BUFS = 2 + 2 * GEO_MAX_NUM_UNI_CANDS;
 
 static constexpr int QPA_MAX_NOISE_LEVELS = 8;
 
+static constexpr int LUMA_LEVEL_TO_DQP_LUT_MAXSIZE = 1024; ///< max LUT size for QP offset based on lumavv
 
 
 // ====================================================================================================================
@@ -685,7 +683,7 @@ static inline unsigned int bit_scan_reverse( int a )
 // {
 //   return _bit_scan_reverse( a );
 // }
-#elif defined( __GNUC__ )
+#elif defined( __GNUC__ ) || defined( __clang__ )
 static inline unsigned int bit_scan_reverse( int a )
 {
   return __builtin_clz( a ) ^ ( 8 * sizeof( a ) - 1 );

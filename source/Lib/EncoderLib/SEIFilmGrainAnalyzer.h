@@ -146,7 +146,7 @@ private:
 class Morph
 {
 public:
-  Morph();
+  Morph( bool enableOpt = true );
   ~Morph();
 
   void init ( uint32_t width,
@@ -167,6 +167,11 @@ public:
   template <X86_VEXT vext>
   void _initFGAMorphX86();
 #endif
+#if ENABLE_SIMD_OPT_FGA && defined( TARGET_SIMD_ARM )
+  void initFGAMorphARM();
+  template <ARM_VEXT vext>
+  void _initFGAMorphARM();
+#endif
 
   PelStorage* m_dilationBuf = nullptr;
   PelStorage* m_dilationBuf2 = nullptr;
@@ -177,7 +182,7 @@ public:
 class FGAnalyzer
 {
 public:
-  FGAnalyzer();
+  FGAnalyzer( bool enableOpt = true );
   ~FGAnalyzer();
 
   int                             prevAnalysisPoc                = -1;
@@ -194,6 +199,23 @@ public:
   int getLog2scaleFactor()  { return m_log2ScaleFactor; };
 
   SeiFgc::CompModel  getCompModel( int idx ) { return m_compModel[idx];  };
+
+  double (*calcVar) ( const Pel* org,
+                      const ptrdiff_t origStride,
+                      const int w,
+                      const int h );
+
+  int (*calcMean) ( const Pel* org,
+                    const ptrdiff_t origStride,
+                    const int w,
+                    const int h );
+
+  void (*fastDCT2_64) ( const TCoeff* src,
+                        TCoeff* dst,
+                        int shift,
+                        int line,
+                        int iSkipLine,
+                        int iSkipLine2 );
 
 private:
   int                             *m_bitDepths;
@@ -314,31 +336,27 @@ private:
                               uint32_t bitDepth,
                               ComponentID compId );
 
-  double (*calcVar) ( const Pel* org,
-                      const ptrdiff_t origStride,
-                      const int w,
-                      const int h );
-
-  int (*calcMean) ( const Pel* org,
-                    const ptrdiff_t origStride,
-                    const int w,
-                    const int h );
-
-  void (*fastDCT2_64) ( const TCoeff* src,
-                        TCoeff* dst,
-                        int shift,
-                        int line,
-                        int iSkipLine,
-                        int iSkipLine2 );
-
 #if ENABLE_SIMD_OPT_FGA && defined( TARGET_SIMD_X86 )
   void initFGAnalyzerX86();
   template <X86_VEXT vext>
   void _initFGAnalyzerX86();
 #endif
+#if ENABLE_SIMD_OPT_FGA && defined( TARGET_SIMD_ARM )
+  void initFGAnalyzerARM();
+  template <ARM_VEXT vext>
+  void _initFGAnalyzerARM();
+#endif
 };
 
 } // namespace vvenc
+
+// Scalar reference for Morph::dilation. Global (not vvenc::) because this
+// header's .cpp only does "using namespace vvenc;" rather than wrapping its
+// definitions in the namespace. SIMD dilation implementations that need a
+// fallback for widths their vectorized path can't handle delegate to it
+// directly instead of duplicating the 3x3 test.
+int dilation_core( vvenc::PelStorage* buff, vvenc::PelStorage* Wbuf, uint32_t bitDepth, vvenc::ComponentID compID,
+                   int numIter, int iter, vvenc::Pel Value );
 
 #endif // __SEIFILMGRAINANALYZER__
 

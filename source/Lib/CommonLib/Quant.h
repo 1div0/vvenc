@@ -105,7 +105,7 @@ public:
 class Quant
 {
 public:
-  Quant( const Quant* other, bool useScalingLists );
+  Quant( const Quant* other, bool useScalingLists, bool enableOpt = true );
   virtual ~Quant();
 
   // initialize class
@@ -140,7 +140,6 @@ private:
   void    xDestroyScalingList     ();
   void    xSetFlatScalingList     ( uint32_t list, uint32_t sizeX, uint32_t sizeY, int qp );
   void    xSignBitHidingHDQ       ( TCoeffSig* pQCoef, const TCoeff* pCoef, TCoeff* deltaU, const CoeffCodingContext& cctx, int &lastPos, const int maxLog2TrDynamicRange);
-  void    ( *xDeQuant)            (const int maxX,const int maxY,const int scale,const TCoeffSig*const piQCoef,const size_t piQCfStride,TCoeff   *const piCoef,const int rightShift,const int inputMaximum,const TCoeff transformMaximum);
   void    ( *xQuant )             ( const TransformUnit tu, const ComponentID compID,
                                     const CCoeffBuf& piCoef, CoeffSigBuf piQCoef,
                                     TCoeff& uiAbsSum, int& lastScanPos, TCoeff* deltaU,
@@ -148,13 +147,21 @@ private:
                                     const TCoeff entropyCodingMinimum, const TCoeff entropyCodingMaximum,
                                     const bool signHiding,
                                     const TCoeff m_thrVal );
-  bool    ( *xNeedRdoq )          ( const TCoeff* pCoeff, size_t numCoeff, int quantCoeff, int64_t offset, int shift );
 
 #if defined(TARGET_SIMD_X86)  && ENABLE_SIMD_OPT_QUANT
   void initQuantX86();
   template <X86_VEXT vext>
   void _initQuantX86();
 #endif
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_OPT_QUANT
+  void initQuantARM();
+  template <ARM_VEXT vext>
+  void _initQuantARM();
+#endif
+
+public:
+  bool    ( *xNeedRdoq )          ( const TCoeff* pCoeff, size_t numCoeff, int quantCoeff, int64_t offset, int shift );
+  void    ( *xDeQuant )           ( const int maxX, const int maxY, const int scale, const TCoeffSig* const piQCoef, const size_t piQCfStride, TCoeff* const piCoef, const int rightShift, const int inputMaximum, const TCoeff transformMaximum );
 
 protected:
   int      m_RDOQ;
