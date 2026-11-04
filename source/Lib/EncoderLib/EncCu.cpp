@@ -237,7 +237,47 @@ EncCu::EncCu()
   , m_globalCtuQpVector ( nullptr )
   , m_wppMutex          ( nullptr )
   , m_CABACEstimator    ( nullptr )
+  , m_syncPicCtx        ( nullptr )
+  , m_boundPicId        ( 0 )
 {
+}
+
+void EncCu::bindToPicture( const PicEncState& picState )
+{
+  if( m_boundPicId == picState.id )
+  {
+    return;
+  }
+
+  // The picture lambda sets the chroma distortion weights and the unadjusted lambda. initSlice then
+  // sets the RD and quantizer lambdas from the slice lambdas, which the slice encoder derived from
+  // the same picture lambda when it started the picture.
+  m_boundPicId = picState.id;
+  m_syncPicCtx = picState.syncPicCtx;
+  Slice& slice = *picState.pic->cs->slice;
+  setUpLambda( slice, picState.lambda, picState.qp, false, true );
+  initPic    ( picState.pic );
+  initSlice  ( &slice );
+}
+
+void EncCu::deriveComponentLambdas( const VVEncCfg& encCfg, const Slice& slice, const double lambda, const int qp,
+                                    double lambdas[MAX_NUM_COMP], double weights[MAX_NUM_COMP] )
+{
+  lambdas[COMP_Y] = lambda;
+  weights[COMP_Y] = 1.0;
+  for( uint32_t compIdx = 1; compIdx < MAX_NUM_COMP; compIdx++ )
+  {
+    const ComponentID compID = ComponentID( compIdx );
+    int chromaQPOffset       = slice.pps->chromaQpOffset[compID] + slice.sliceChromaQpDelta[ compID ];
+    int qpc = slice.sps->chromaQpMappingTable.getMappedChromaQpValue(compID, qp) + chromaQPOffset;
+    double tmpWeight         = pow( 2.0, ( qp - qpc ) / 3.0 );  // takes into account of the chroma qp mapping and chroma qp Offset
+    if( encCfg.m_DepQuantEnabled/* && !( m_pcEncCfg->getLFNST() ) */)
+    {
+      tmpWeight *= ( encCfg.m_GOPSize >= 8 ? pow( 2.0, 0.1/3.0 ) : pow( 2.0, 0.2/3.0 ) );  // increase chroma weight for dependent quantization (in order to reduce bit rate shift from chroma to luma)
+    }
+    weights[compIdx] = tmpWeight;
+    lambdas[compIdx] = lambda / tmpWeight;
+  }
 }
 
 void EncCu::initPic( Picture* pic )
@@ -268,19 +308,12 @@ void EncCu::setUpLambda (Slice& slice, const double dLambda, const int iQP, cons
 
   // for RDO
   // in RdCost there is only one lambda because the luma and chroma bits are not separated, instead we weight the distortion of chroma.
-  double dLambdas[MAX_NUM_COMP] = { dLambda };
+  double dLambdas[MAX_NUM_COMP];
+  double weights [MAX_NUM_COMP];
+  deriveComponentLambdas( *m_pcEncCfg, slice, dLambda, iQP, dLambdas, weights );
   for( uint32_t compIdx = 1; compIdx < MAX_NUM_COMP; compIdx++ )
   {
-    const ComponentID compID = ComponentID( compIdx );
-    int chromaQPOffset       = slice.pps->chromaQpOffset[compID] + slice.sliceChromaQpDelta[ compID ];
-    int qpc = slice.sps->chromaQpMappingTable.getMappedChromaQpValue(compID, iQP) + chromaQPOffset;
-    double tmpWeight         = pow( 2.0, ( iQP - qpc ) / 3.0 );  // takes into account of the chroma qp mapping and chroma qp Offset
-    if( m_pcEncCfg->m_DepQuantEnabled/* && !( m_pcEncCfg->getLFNST() ) */)
-    {
-      tmpWeight *= ( m_pcEncCfg->m_GOPSize >= 8 ? pow( 2.0, 0.1/3.0 ) : pow( 2.0, 0.2/3.0 ) );  // increase chroma weight for dependent quantization (in order to reduce bit rate shift from chroma to luma)
-    }
-    m_cRdCost.setDistortionWeight( compID, tmpWeight );
-    dLambdas[compIdx] = dLambda / tmpWeight;
+    m_cRdCost.setDistortionWeight( ComponentID( compIdx ), weights[compIdx] );
   }
 
   // for RDOQ
@@ -302,19 +335,12 @@ void EncCu::updateLambda(const Slice& slice, const double ctuLambda, const int c
   const double  corrFactor = pow (2.0, double (newQP - ctuQP) / 3.0);
   const double  newLambda  = ctuLambda * corrFactor;
   
-  double newLambdas[MAX_NUM_COMP] = { newLambda };
+  double newLambdas[MAX_NUM_COMP];
+  double weights   [MAX_NUM_COMP];
+  deriveComponentLambdas( *m_pcEncCfg, slice, newLambda, newQP, newLambdas, weights );
   for( uint32_t compIdx = 1; compIdx < MAX_NUM_COMP; compIdx++ )
   {
-    const ComponentID compID = ComponentID( compIdx );
-    int chromaQPOffset       = slice.pps->chromaQpOffset[compID] + slice.sliceChromaQpDelta[ compID ];
-    int qpc = slice.sps->chromaQpMappingTable.getMappedChromaQpValue(compID, newQP) + chromaQPOffset;
-    double tmpWeight         = pow( 2.0, ( newQP - qpc ) / 3.0 );  // takes into account of the chroma qp mapping and chroma qp Offset
-    if( m_pcEncCfg->m_DepQuantEnabled/* && !( m_pcEncCfg->getLFNST() ) */)
-    {
-      tmpWeight *= ( m_pcEncCfg->m_GOPSize >= 8 ? pow( 2.0, 0.1/3.0 ) : pow( 2.0, 0.2/3.0 ) );  // increase chroma weight for dependent quantization (in order to reduce bit rate shift from chroma to luma)
-    }
-    m_cRdCost.setDistortionWeight( compID, tmpWeight );
-    newLambdas[compIdx] = newLambda / tmpWeight;
+    m_cRdCost.setDistortionWeight( ComponentID( compIdx ), weights[compIdx] );
   }
 
   m_cTrQuant.setLambdas ( newLambdas);
@@ -326,9 +352,10 @@ void EncCu::updateLambda(const Slice& slice, const double ctuLambda, const int c
   }
 }
 
-void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* const globalCtuQpVector, Ctx* syncPicCtx, RateCtrl* pRateCtrl )
+void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* const globalCtuQpVector, RateCtrl* pRateCtrl, TrQuant* otherTrQuant )
 {
   DecCu::init( &m_cTrQuant, &m_cIntraSearch, &m_cInterSearch, encCfg.m_internChromaFormat );
+  m_geoRowPrefix.resize( MRG_MAX_NUM_CANDS * ( GEO_MAX_CU_SIZE + 1 ) * GEO_MAX_CU_SIZE );
   m_cRdCost.create     ();
   m_cRdCost.setCostMode( encCfg.m_costMode );
   if ( encCfg.m_lumaLevelToDeltaQPEnabled == 1 )
@@ -341,9 +368,8 @@ void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* cons
   m_modeCtrl.init     ( encCfg, &m_cRdCost );
   m_cIntraSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_SortedPelUnitBufs, m_unitCache );
   m_cInterSearch.init ( encCfg, &m_cTrQuant, &m_cRdCost, &m_modeCtrl, m_cIntraSearch.getSaveCSBuf() );
-  m_cTrQuant.init     ( nullptr, encCfg.m_RDOQ, encCfg.m_useRDOQTS, false, true, encCfg.m_quantThresholdVal );
+  m_cTrQuant.init     ( otherTrQuant ? otherTrQuant->getQuant() : nullptr, encCfg.m_RDOQ, encCfg.m_useRDOQTS, false, true, encCfg.m_quantThresholdVal );
 
-  m_syncPicCtx = syncPicCtx;                         ///< context storage for state of contexts at the wavefront/WPP/entropy-coding-sync second CTU of tile-row used for estimation
   m_pcRateCtrl = pRateCtrl;
 
   // Initialise scaling lists: The encoder will only use the SPS scaling lists. The PPS will never be marked present.
@@ -378,7 +404,6 @@ void EncCu::init( const VVEncCfg& encCfg, const SPS& sps, std::vector<int>* cons
     m_pBestCS[i]->createForSearch( chromaFormat, area );
 
     m_pOrgBuffer[i].create( chromaFormat, area );
-    m_pRspBuffer[i].create( CHROMA_400, area );
   }
 
   m_pTempCS2 = new CodingStructure( m_unitCache, nullptr );
@@ -430,7 +455,6 @@ void EncCu::destroy()
     }
 
     m_pOrgBuffer[i].destroy();
-    m_pRspBuffer[i].destroy();
   }
 
   m_pTempCS2->destroy();
@@ -554,11 +578,10 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
   m_CurrCtx = m_CtxBuffer.data();
 
   PelStorage* orgBuffer = &m_pOrgBuffer[0];
-  PelStorage* rspBuffer = &m_pRspBuffer[0];
   CodingStructure *tempCS =  m_pTempCS [0];
   CodingStructure *bestCS =  m_pBestCS [0];
-  cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, rspBuffer );
-  cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, rspBuffer );
+  cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
+  cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
   PROFILER_SCOPE_AND_STAGE_EXT( 1, _TPROF, P_COMPRESS_CU, tempCS, CH_L );
 
   // copy the relevant area
@@ -590,8 +613,8 @@ void EncCu::xCompressCtu( CodingStructure& cs, const UnitArea& area, const unsig
 
     partitioner->initCtu( area, CH_C, *cs.slice );
 
-    cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, rspBuffer );
-    cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer, rspBuffer );
+    cs.initSubStructure( *tempCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
+    cs.initSubStructure( *bestCS, partitioner->chType, partitioner->currArea(), false, orgBuffer );
     tempCS->currQP[CH_C] = bestCS->currQP[CH_C] =
     tempCS->baseQP       = bestCS->baseQP       = cs.slice->sliceQp;
     tempCS->prevQP[CH_C] = bestCS->prevQP[CH_C] = prevQP[CH_C];
@@ -730,7 +753,7 @@ void EncCu::xCompressCU( CodingStructure*& tempCS, CodingStructure*& bestCS, Par
   const SPS &sps      = *tempCS->sps;
   const uint32_t uiLPelX  = tempCS->area.Y().lumaPos().x;
   const uint32_t uiTPelY  = tempCS->area.Y().lumaPos().y;
-  const bool isBimEnabled = (m_pcEncCfg->m_blockImportanceMapping && !bestCS->picture->m_picShared->m_ctuBimQpOffset.empty());
+  const bool isBimEnabled = (m_pcEncCfg->hasBlockQpOffsets() && !bestCS->picture->m_picShared->m_ctuBimQpOffset.empty());
 
   m_modeCtrl.initBlk( tempCS->area, slice.pic->poc );
   m_CABACEstimator->determineNeighborCus( *tempCS, partitioner.currArea(), partitioner.chType, partitioner.treeType );
@@ -1396,14 +1419,13 @@ void EncCu::xCheckModeSplitInternal(CodingStructure *&tempCS, CodingStructure *&
     if( tempCS->picture->Y().contains( subCUArea.lumaPos() ) )
     {
       PelStorage* orgBuffer =  &m_pOrgBuffer[partitioner.currDepth];
-      PelStorage* rspBuffer =  &m_pRspBuffer[partitioner.currDepth];
       CodingStructure *tempSubCS = m_pTempCS[partitioner.currDepth];
       CodingStructure *bestSubCS = m_pBestCS[partitioner.currDepth];
 
-      tempCS->initSubStructure( *tempSubCS, partitioner.chType, subCUArea, false, orgBuffer, rspBuffer );
-      tempCS->initSubStructure( *bestSubCS, partitioner.chType, subCUArea, false, orgBuffer, rspBuffer );
+      tempCS->initSubStructure( *tempSubCS, partitioner.chType, subCUArea, false, orgBuffer );
+      tempCS->initSubStructure( *bestSubCS, partitioner.chType, subCUArea, false, orgBuffer );
 
-      // copy org buffer, need to be done after initSubStructure because of reshaping!
+      // copy org buffer, need to be done after initSubStructure, which resizes the buffer to the sub-CU
       orgBuffer->copyFrom( tempCS->getOrgBuf( subCUArea ) );
 
       tempSubCS->bestParent = bestSubCS->bestParent = bestCS;
@@ -1957,7 +1979,8 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
 
   // 1. Pass: get SATD-cost for selected candidates and reduce their count
   m_mergeItemList.resetList( numMergeSatdCand );
-  const TempCtx ctxStart   ( m_CtxCache, m_CABACEstimator->getCtx() );
+  // until the RD pass below, only xCalcPuMeBits codes, and only merge contexts: save and restore those, not the store
+  const TempCtx ctxStart   ( m_CtxCache, SubCtx( Ctx::MergeData, m_CABACEstimator->getCtx() ) );
   const DFunc   dfunc      = encTestMode.lossless ? DF_SAD : ( m_pcEncCfg->m_fastHad ? DF_HAD_fast : DF_HAD );
   DistParam     distParam  = m_cRdCost.setDistParam( tempCS->getOrgBuf().Y(), tempCS->getOrgBuf().Y(), sps.bitDepths[CH_L], dfunc );
   m_uiSadBestForQPA        = MAX_DISTORTION;
@@ -2004,7 +2027,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
     CHECK( bestCS->cost < MAX_DOUBLE, "This has to be the first test performed!" );
 
     const Picture *pic         = slice.pic;
-    const bool     isBIM       = m_pcEncCfg->m_RCNumPasses != 2 && m_pcEncCfg->m_blockImportanceMapping && !pic->m_picShared->m_ctuBimQpOffset.empty();
+    const bool     isBIM       = m_pcEncCfg->m_RCNumPasses != 2 && m_pcEncCfg->hasBlockQpOffsets() && !pic->m_picShared->m_ctuBimQpOffset.empty();
     const uint32_t rsAddr      = getCtuAddr( partitioner.currQgPos, *pic->cs->pcv );
     const int      pumpReducQP = BitAllocation::getCtuPumpingReducingQP( &slice, tempCS->getOrgBuf( COMP_Y ), m_uiSadBestForQPA, *m_globalCtuQpVector, rsAddr,
                                                                          m_pcEncCfg->m_QP, isBIM );
@@ -2034,7 +2057,7 @@ void EncCu::xCheckRDCostUnifiedMerge( CodingStructure *&tempCS, CodingStructure 
 
   // 2. Pass: RD checking 
   tempCS->initStructData( encTestMode.qp );
-  m_CABACEstimator->getCtx() = ctxStart;
+  m_CABACEstimator->getCtx() = SubCtx( Ctx::MergeData, ctxStart );
 
   double bestEndCost                            =   MAX_DOUBLE;
   bool bestIsSkip                               =   false;
@@ -2287,7 +2310,6 @@ void EncCu::addRegularCandsToPruningList( const MergeCtx &mergeCtx, const UnitAr
     pu.interDir             = mergeCtx.interDirNeighbours[uiMergeCand];
     pu.BcwIdx               = pu.interDir == 3 ? mergeCtx.BcwIdx[uiMergeCand] : BCW_DEFAULT;
     pu.imv                  = mergeCtx.useAltHpelIf[uiMergeCand] ? IMV_HPEL : IMV_OFF;
-    CU::spanMotionInfo      ( pu );
 
     MergeItem *regularMerge = m_mergeItemList.allocateNewMergeItem();
     regularMerge->importMergeInfo( mergeCtx, uiMergeCand, MergeItem::MergeItemType::REGULAR, pu );
@@ -2335,7 +2357,6 @@ void EncCu::addCiipCandsToPruningList( const MergeCtx &mergeCtx, const UnitArea 
     pu.interDir               = mergeCtx.interDirNeighbours[uiMergeCand];
     pu.BcwIdx                 = pu.interDir == 3 ? mergeCtx.BcwIdx[uiMergeCand] : BCW_DEFAULT;
     pu.imv                    = mergeCtx.useAltHpelIf[uiMergeCand] ? IMV_HPEL : IMV_OFF;
-    CU::spanMotionInfo        ( pu );
 
     MergeItem* ciipMerge      = m_mergeItemList.allocateNewMergeItem();
     ciipMerge->importMergeInfo( mergeCtx, uiMergeCand, MergeItem::MergeItemType::CIIP, pu );
@@ -2428,7 +2449,6 @@ void EncCu::addMmvdCandsToPruningList( const MergeCtx &mergeCtx, const UnitArea 
     pu.interDir               = mergeCtx.interDirNeighbours[mmvdIdx.pos.baseIdx];
     pu.BcwIdx                 = pu.interDir == 3 ? mergeCtx.BcwIdx[mmvdIdx.pos.baseIdx] : BCW_DEFAULT;
     pu.imv                    = mergeCtx.useAltHpelIf[mmvdIdx.pos.baseIdx] ? IMV_HPEL : IMV_OFF;
-    CU::spanMotionInfo        ( pu );
 
     MergeItem *mmvdMerge      = m_mergeItemList.allocateNewMergeItem();
     mmvdMerge->importMergeInfo( mergeCtx, mmvdIdx.val, MergeItem::MergeItemType::MMVD, pu );
@@ -2610,13 +2630,103 @@ void EncCu::addGpmCandsToPruningList( const MergeCtx &mergeCtx, const UnitArea &
     m_mergeItemList        . insertMergeItemToList( best2geo[1] );
 }
 
+// The GPM SAD mask of a split direction for a block, addressed as xGetSADwMask reads it: sample x of row y is
+// mask[y * rowStep + x * stepX]. It is 1 on one side of the split line.
+struct GeoSadMaskWindow
+{
+  const Pel* mask;
+  int        stepX;
+  int        rowStep;
+};
+
+static GeoSadMaskWindow geoSadMaskWindow( const int splitDir, const int hIdx, const int wIdx )
+{
+  const int16_t* masks = g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]];
+  const int      offX  = g_weightOffset[hIdx][wIdx][splitDir][0];
+  const int      offY  = g_weightOffset[hIdx][wIdx][splitDir][1];
+  switch( g_angle2mirror[g_GeoParams[splitDir][0]] )
+  {
+  case 2:  return { masks + ( GEO_WEIGHT_MASK_SIZE - 1 - offY ) * GEO_WEIGHT_MASK_SIZE + offX,  1, -GEO_WEIGHT_MASK_SIZE };
+  case 1:  return { masks + offY * GEO_WEIGHT_MASK_SIZE + ( GEO_WEIGHT_MASK_SIZE - 1 - offX ), -1,  GEO_WEIGHT_MASK_SIZE };
+  default: return { masks + offY * GEO_WEIGHT_MASK_SIZE + offX,                                  1,  GEO_WEIGHT_MASK_SIZE };
+  }
+}
+
+// The run of mask samples per row: [runStart, runEnd). A straight line splits each row once, so the samples equal to
+// the row's first one form a prefix: its end is found by binary search.
+static void geoSadMaskRowRuns( const GeoSadMaskWindow& win, const int width, const int height, int* runStart, int* runEnd )
+{
+  for( int y = 0; y < height; y++ )
+  {
+    const Pel* row   = win.mask + y * win.rowStep;
+    const Pel  first = row[0];
+    int lo = 1, hi = width;   // the first x with row[x * stepX] != first, or width
+    while( lo < hi )
+    {
+      const int mid = ( lo + hi ) >> 1;
+      if( row[mid * win.stepX] == first ) lo = mid + 1;
+      else                                hi = mid;
+    }
+    runStart[y] = first ? 0  : lo;
+    runEnd  [y] = first ? lo : width;
+  }
+}
+
+// The runs of every block size and split direction, found once (the masks are fixed; searching them per CU costs more
+// than the masked SADs it replaces). Built on first use, after the masks are initialised.
+struct GeoSadMaskRuns
+{
+  uint8_t start[GEO_NUM_CU_SIZE][GEO_NUM_CU_SIZE][GEO_NUM_PARTITION_MODE][GEO_MAX_CU_SIZE];
+  uint8_t end  [GEO_NUM_CU_SIZE][GEO_NUM_CU_SIZE][GEO_NUM_PARTITION_MODE][GEO_MAX_CU_SIZE];
+
+  GeoSadMaskRuns()
+  {
+    int runStart[GEO_MAX_CU_SIZE], runEnd[GEO_MAX_CU_SIZE];
+    for( int hIdx = 0; hIdx < GEO_NUM_CU_SIZE; hIdx++ )
+    {
+      for( int wIdx = 0; wIdx < GEO_NUM_CU_SIZE; wIdx++ )
+      {
+        const int width = 1 << ( wIdx + GEO_MIN_CU_LOG2 ), height = 1 << ( hIdx + GEO_MIN_CU_LOG2 );
+        for( int splitDir = 0; splitDir < GEO_NUM_PARTITION_MODE; splitDir++ )
+        {
+          geoSadMaskRowRuns( geoSadMaskWindow( splitDir, hIdx, wIdx ), width, height, runStart, runEnd );
+          std::copy( runStart, runStart + height, start[hIdx][wIdx][splitDir] );
+          std::copy( runEnd,   runEnd   + height, end  [hIdx][wIdx][splitDir] );
+        }
+      }
+    }
+  }
+};
+
+static const GeoSadMaskRuns& geoSadMaskRuns()
+{
+  static const GeoSadMaskRuns runs;   // thread-safe initialisation on first use
+  return runs;
+}
+
+// Per row, the prefix sums of |org - pred|: prefix[y * ( width + 1 ) + x] is the sum over the row's first x samples.
+static void geoRowPrefixSums( const CPelBuf& org, const CPelBuf& pred, uint32_t* prefix )
+{
+  for( int y = 0; y < (int) org.height; y++ )
+  {
+    const Pel* o = org.bufAt( 0, y );
+    const Pel* p = pred.bufAt( 0, y );
+    uint32_t   sum = 0;
+    *prefix++ = 0;
+    for( int x = 0; x < (int) org.width; x++ )
+    {
+      sum += abs( o[x] - p[x] );
+      *prefix++ = sum;
+    }
+  }
+}
+
 bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &localUnitArea, double sqrtLambdaForFirstPass,
                                  GeoComboCostList& comboList, MergeBufVector& geoBuffer, CodingUnit& pu )
 {
           sqrtLambdaForFirstPass /= FRAC_BITS_SCALE;
   const int bitsForPartitionIdx   = floorLog2(GEO_NUM_PARTITION_MODE);
   const int maxNumMergeCandidates = std::min( ( int ) pu.cs->sps->maxNumGeoCand, MRG_MAX_NUM_CANDS );
-  DistParam distParam;
   // the second arguments to setDistParam is dummy and will be updated before being used
   DistParam  distParamWholeBlk     = m_cRdCost.setDistParam( pu.cs->getOrgBuf().Y(), pu.cs->getOrgBuf().Y(), pu.cs->sps->bitDepths[ CH_L ], DF_SAD );
   Distortion bestWholeBlkSad       = MAX_UINT64;
@@ -2688,13 +2798,13 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
     }
 
     mergeCtx.setMergeInfo            ( pu, mergeCand );
-    CU::spanMotionInfo               ( pu );
     m_cInterSearch.motionCompensation( pu, geoBuffer[mergeCand], REF_PIC_LIST_X );
 
     g_pelBufOP.roundGeo( geoBuffer[mergeCand].Y().buf, geoTempBuf[mergeCand].Y().buf, numSamples, rshift, offset, lclpRng );
 
     distParamWholeBlk.cur  = geoTempBuf[mergeCand].Y();
     sadWholeBlk[mergeCand] = distParamWholeBlk.distFunc( distParamWholeBlk );
+    geoRowPrefixSums( pu.cs->getOrgBuf().Y(), geoTempBuf[mergeCand].Y(), m_geoRowPrefix.data() + mergeCand * ( pu.lwidth() + 1 ) * pu.lheight() );
 
     if( sadWholeBlk[mergeCand] < bestWholeBlkSad )
     {
@@ -2717,46 +2827,17 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
   const int wIdx = floorLog2( pu.lwidth() )  - GEO_MIN_CU_LOG2;
   const int hIdx = floorLog2( pu.lheight() ) - GEO_MIN_CU_LOG2;
 
+  const int      width          = pu.lwidth();
+  const int      height         = pu.lheight();
+  const uint32_t distShift      = DISTORTION_PRECISION_ADJUSTMENT( pu.cs->sps->bitDepths[CH_L] );
+  const GeoSadMaskRuns& maskRuns = geoSadMaskRuns();
+
   for( int splitDir = 0; splitDir < GEO_NUM_PARTITION_MODE; )
   {
-    int maskStride = 0, maskStride2 = 0;
-    int stepX = 1;
-    Pel *sadMask;
-    int16_t angle = g_GeoParams[splitDir][0];
-    
-    if( g_angle2mirror[angle] == 2 )
-    {
-      maskStride  = -GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -( int ) pu.lwidth();
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][1] ) * GEO_WEIGHT_MASK_SIZE
-                                                  + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-    else if( g_angle2mirror[angle] == 1 )
-    {
-      stepX       = -1;
-      maskStride2 = pu.lwidth();
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [     GEO_WEIGHT_MASK_SIZE *     g_weightOffset[hIdx][wIdx][splitDir][1]
-                        + ( GEO_WEIGHT_MASK_SIZE - 1 - g_weightOffset[hIdx][wIdx][splitDir][0] )
-                      ];
-    }
-    else
-    {
-      maskStride  = GEO_WEIGHT_MASK_SIZE;
-      maskStride2 = -( int ) pu.lwidth();
-      sadMask     = &g_globalGeoEncSADmask[g_angle2mask[g_GeoParams[splitDir][0]]]
-                      [   g_weightOffset[hIdx][wIdx][splitDir][1] * GEO_WEIGHT_MASK_SIZE
-                        + g_weightOffset[hIdx][wIdx][splitDir][0]
-                      ];
-    }
-
-    m_cRdCost.setDistParamGeo ( distParam, pu.cs->getOrgBuf().Y(),
-                                nullptr, 0,
-                                sadMask, maskStride, stepX, maskStride2,
-                                pu.cs->sps->bitDepths[CH_L], COMP_Y );
+    // The masked SAD of the larger part (xGetSADwMask's sum with subShift 0): the mask is one side of a straight line,
+    // so in every row its samples are one run, and the sum over it is one difference of the row's prefix sums.
+    const uint8_t* runStart = maskRuns.start[hIdx][wIdx][splitDir];
+    const uint8_t* runEnd   = maskRuns.end  [hIdx][wIdx][splitDir];
 
     for( uint8_t mergeCand = 0; mergeCand < maxNumMergeCandidates; mergeCand++ )
     {
@@ -2765,9 +2846,13 @@ bool EncCu::prepareGpmComboList( const MergeCtx &mergeCtx, const UnitArea &local
         continue;
       }
 
-      distParam.cur.buf         = geoTempBuf[mergeCand].Y().buf;
-      distParam.cur.stride      = geoTempBuf[mergeCand].Y().stride;
-      const Distortion sadLarge = distParam.distFunc( distParam );
+      const uint32_t* prefix = m_geoRowPrefix.data() + mergeCand * ( width + 1 ) * height;
+      Distortion sadLarge = 0;
+      for( int y = 0; y < height; y++, prefix += width + 1 )
+      {
+        sadLarge += prefix[runEnd[y]] - prefix[runStart[y]];
+      }
+      sadLarge >>= distShift;
       const Distortion sadSmall = sadWholeBlk[mergeCand] - sadLarge;
 
       const int bitsCand        = mergeCand + 1;
@@ -2859,7 +2944,7 @@ double EncCu::calcLumaCost4MergePrediction( const TempCtx &ctxStart, const PelUn
   distParam.cur = predBuf.Y();
   auto dist     = distParam.distFunc(distParam);
 
-  m_CABACEstimator->getCtx() = ctxStart;
+  m_CABACEstimator->getCtx() = SubCtx( Ctx::MergeData, ctxStart );   // ctxStart holds the merge contexts only
   auto fracBits = xCalcPuMeBits( cu );
 
   double cost   = ( double ) dist + ( double ) fracBits * lambda;
@@ -4261,7 +4346,12 @@ void MergeItem::importMergeInfo(const MergeCtx& mergeCtx, int _mergeIdx, MergeIt
     THROW( "Wrong merge item type" );
   }
 
-  getMvBuf( pu ).copyFrom( pu.getMotionBuf() );
+  // Regular, CIIP and MMVD candidates have one motion for the whole CU, which mvField holds. Only
+  // GPM candidates need the motion buffer copied; exportMergeInfo regenerates the others.
+  if( mergeItemType == MergeItemType::GPM )
+  {
+    getMvBuf( pu ).copyFrom( pu.getMotionBuf() );
+  }
 }
 
 void MergeItem::importMergeInfo( const AffineMergeCtx &mergeCtx, int _mergeIdx, MergeItemType _mergeItemType, CodingUnit& pu )
@@ -4387,7 +4477,14 @@ bool MergeItem::exportMergeInfo( CodingUnit &pu, bool forceNoResidual ) const
     THROW( "Wrong merge item type" );
   }
 
-  pu.getMotionBuf().copyFrom( getMvBuf( pu ) );
+  if( updatedType == MergeItemType::REGULAR || updatedType == MergeItemType::CIIP || updatedType == MergeItemType::MMVD )
+  {
+    CU::spanMotionInfo( pu );
+  }
+  else
+  {
+    pu.getMotionBuf().copyFrom( getMvBuf( pu ) );
+  }
 
   return resetCiip2Regular;
 }

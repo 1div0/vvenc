@@ -315,7 +315,7 @@ static constexpr int DM_CHROMA_IDX =                       NUM_INTRA_MODE; ///< 
 static constexpr int NUM_MOST_PROBABLE_MODES                          = 6;
 static constexpr int LM_SYMBOL_NUM                   = (1 + NUM_LMC_MODE);
 
-static constexpr uint32_t  NUM_TRAFO_MODES_MTS =                        6; ///< Max Intra CU size applying EMT, supported values: 8, 16, 32, 64, 128
+static constexpr uint32_t  NUM_TRAFO_MODES_MTS =                        6; ///< number of transform types (mtsIdx): DCT2, transform skip and four MTS combinations
 static constexpr uint32_t  MTS_INTRA_MAX_CU_SIZE =                     32; ///< Max Intra CU size applying EMT, supported values: 8, 16, 32, 64, 128
 static constexpr uint32_t  MTS_INTER_MAX_CU_SIZE =                     32; ///< Max Inter CU size applying EMT, supported values: 8, 16, 32, 64, 128
 
@@ -517,7 +517,11 @@ static constexpr int PIC_CODE_CW_BINS =                              16;
 static constexpr int FP_PREC =                                       11;
 static constexpr int CSCALE_FP_PREC =                                11;
 
+// Border of the subsampled frames that MCTF searches on.
 static constexpr int MCTF_PADDING         = 128;
+// Replicated border around the input frames while MCTF is enabled. It covers the filter taps of most
+// reference blocks; MCTF copies blocks that reach further out with clamped coordinates.
+static constexpr int MCTF_FRAME_MARGIN    = 16;
 
 static constexpr int SCALE_RATIO_BITS =                              14;
 static constexpr int DELTA_QP_ACT[4] =                  { -5, 1, 3, 1 };

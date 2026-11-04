@@ -69,14 +69,15 @@ void EncPicture::init( const VVEncCfg& encCfg,
                        const SPS& sps,
                        const PPS& pps,
                        RateCtrl& rateCtrl,
-                       NoMallocThreadPool* threadPool )
+                       NoMallocThreadPool* threadPool,
+                       ThreadRsrcPool& threadRsrc )
 {
   m_pcEncCfg = &encCfg;
 
   if( encCfg.m_alf || encCfg.m_ccalf )
     m_ALF       .init( encCfg, pps, m_CABACEstimator, m_CtxCache, threadPool );
 
-  m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, &m_ctuTasksDoneCounter );
+  m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, threadRsrc, &m_ctuTasksDoneCounter );
   m_pcRateCtrl = &rateCtrl;
 }
 
@@ -88,7 +89,11 @@ void EncPicture::compressPicture( Picture& pic, EncGOP& gopEncoder )
 
   pic.encTime.startTimer();
 
-  pic.createTempBuffers( pic.cs->pcv->maxCUSize );
+  pic.createEncodingBuffers();
+  // Reserve the picture-level CU and TU lists for one unit per 4x4 block, which avoids growing them
+  // while the CTU results are appended. They are only needed while the picture is encoded, and
+  // finalizePicture releases them.
+  pic.cs->allocateVectorsAtPicLevel();
   pic.cs->createCoeffs();
   pic.cs->createTempBuffers( true );
   pic.cs->initStructData( MAX_INT, false, nullptr );
@@ -165,9 +170,11 @@ void EncPicture::finalizePicture( Picture& pic )
 
   // cleanup
   pic.cs->releaseIntermediateData();
+  pic.cs->releaseVectorsAtPicLevel();
   pic.cs->destroyTempBuffers();
   pic.cs->destroyCoeffs();
-  pic.destroyTempBuffers();
+  // Later pictures read only the colocated motion field of this one.
+  pic.cs->destroyFullMotionBuf();
 
   pic.encTime.stopTimer();
 }
@@ -197,17 +204,7 @@ uint64_t findDistortionPlane( const CPelBuf& pic0, const CPelBuf& pic1, uint32_t
   }
   else
   {
-    uiTotalDiff = 0;
-    for (int y = 0; y < pic0.height; y++)
-    {
-      for (int x = 0; x < pic0.width; x++)
-      {
-        Intermediate_Int iTemp = pSrc0[x] - pSrc1[x];
-        uiTotalDiff += uint64_t(iTemp * iTemp);
-      }
-      pSrc0 += pic0.stride;
-      pSrc1 += pic1.stride;
-    }
+    uiTotalDiff = g_pelBufOP.sumSquaredError( pSrc0, pic0.stride, pSrc1, pic1.stride, pic0.width, pic0.height );
   }
 
   return uiTotalDiff;

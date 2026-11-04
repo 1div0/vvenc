@@ -140,6 +140,53 @@ Distortion RdCost::xGetSSE_SIMD( const DistParam &rcDtParam )
 }
 
 
+// four rows of two samples
+static inline __m128i _vv_load2x4( const Pel* src, const ptrdiff_t stride )
+{
+  const __m128i r01 = _mm_unpacklo_epi32( _mm_loadu_si32( src ),              _mm_loadu_si32( &src[    stride] ) );
+  const __m128i r23 = _mm_unpacklo_epi32( _mm_loadu_si32( &src[2 * stride] ), _mm_loadu_si32( &src[3 * stride] ) );
+  return _mm_unpacklo_epi64( r01, r23 );
+}
+
+// The 2-wide case of RdCost::xGetSAD: the absolute differences of four rows per vector. Like xGetSAD_NxN_SIMD for
+// blocks below 64 wide, it sums all rows instead of stopping early once maximumDistortionForEarlyExit is exceeded: the
+// checks would cost more than they save, and every caller only compares the result with that threshold, which the
+// full sum exceeds whenever the partial one does.
+template<X86_VEXT vext>
+Distortion xGetSAD2_SIMD( const DistParam& rcDtParam )
+{
+  CHECKD( rcDtParam.org.width != 2, "Invalid width" );
+  CHECKD( rcDtParam.applyWeight, "Weighted SAD is not supported" );
+
+  const Pel*      org        = rcDtParam.org.buf;
+  const Pel*      cur        = rcDtParam.cur.buf;
+  const int       subShift   = rcDtParam.subShift;
+  const ptrdiff_t orgStride  = rcDtParam.org.stride << subShift;
+  const ptrdiff_t curStride  = rcDtParam.cur.stride << subShift;
+  const int       numRows    = rcDtParam.org.height >> subShift;
+  const uint32_t  distShift  = DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
+  const __m128i   ones       = _mm_set1_epi16( 1 );
+
+  // the 32-bit lane sums cannot overflow: each adds at most 2 * 2^15 per four rows
+  __m128i acc = _mm_setzero_si128();
+  int row = 0;
+  for( ; row + 4 <= numRows; row += 4, org += 4 * orgStride, cur += 4 * curStride )
+  {
+    const __m128i absDiff = _mm_abs_epi16( _mm_sub_epi16( _vv_load2x4( org, orgStride ), _vv_load2x4( cur, curStride ) ) );
+    acc = _mm_add_epi32( acc, _mm_madd_epi16( absDiff, ones ) );
+  }
+  acc = _mm_add_epi32( acc, _mm_unpackhi_epi64( acc, acc ) );
+  acc = _mm_add_epi32( acc, _mm_shuffle_epi32( acc, 1 ) );
+  Distortion sum = Distortion( _mm_cvtsi128_si32( acc ) );
+  for( ; row < numRows; row++, org += orgStride, cur += curStride )
+  {
+    sum += abs( org[0] - cur[0] ) + abs( org[1] - cur[1] );
+  }
+
+  sum <<= subShift;
+  return sum >> distShift;
+}
+
 template<int iWidth, X86_VEXT vext >
 Distortion RdCost::xGetSSE_NxN_SIMD( const DistParam &rcDtParam )
 {
@@ -152,7 +199,30 @@ Distortion RdCost::xGetSSE_NxN_SIMD( const DistParam &rcDtParam )
   const uint32_t uiShift = DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth) << 1;
   Distortion uiRet = 0;
 
-  if( 4 == iWidth )
+  if( 2 == iWidth )
+  {
+    // four rows per vector
+    __m128i Sum = _mm_setzero_si128();
+    int iY = 0;
+    for( ; iY + 4 <= iRows; iY += 4 )
+    {
+      __m128i Diff = _mm_sub_epi16( _vv_load2x4( pSrc1, iStrideSrc1 ), _vv_load2x4( pSrc2, iStrideSrc2 ) );
+      Sum = _mm_add_epi32( Sum, _mm_madd_epi16( Diff, Diff ) );
+      pSrc1 += 4 * iStrideSrc1;
+      pSrc2 += 4 * iStrideSrc2;
+    }
+    for( ; iY < iRows; iY++ )
+    {
+      const int iDiff0 = pSrc1[0] - pSrc2[0], iDiff1 = pSrc1[1] - pSrc2[1];
+      uiRet += iDiff0 * iDiff0 + iDiff1 * iDiff1;
+      pSrc1 += iStrideSrc1;
+      pSrc2 += iStrideSrc2;
+    }
+    Sum = _mm_hadd_epi32( Sum, Sum );
+    Sum = _mm_hadd_epi32( Sum, Sum );
+    uiRet = ( uiRet + _mm_cvtsi128_si32( Sum ) ) >> uiShift;
+  }
+  else if( 4 == iWidth )
   {
     __m128i Sum = _mm_setzero_si128();
     for( int iY = 0; iY < iRows; iY++ )
@@ -1643,18 +1713,207 @@ static uint32_t xCalcHAD4x8_SSE( const Torg *piOrg, const Tcur *piCur, const int
   return sad;
 }
 
+#ifdef USE_AVX2
+// The helpers below compute SATDs of residuals of at most 12 bits (|value| <= 2047): 10-bit input gives 11 bits,
+// and bi-prediction motion estimation compares against 2 * org - pred, which is not clipped, so its residuals reach
+// +-2046. Each butterfly stage can double the values, so at most four stages run on 16-bit values
+// (16 * 2047 = 32752) and the others on 32-bit values.
+
+// The normalization ( uint32_t )( sad / sqrt( n ) * 2 ) of the n = 16 * 8 and n = 4 * 8 SATDs without the double
+// division: ( sad * M ) >> 42 with M = ceil( 2^43 / c ), c the double sqrt( n ). The result is identical for every sad
+// below 7095941 (checked exhaustively), and these SATDs stay far below: the transform is orthogonal up to sqrt( n ), so
+// the sum of absolute coefficients is at most n * sqrt( n ) * 2047 < 3 million.
+static constexpr uint32_t HAD_SCALE_MAX_SAD   = 7095940;
+static constexpr uint64_t HAD_SCALE_16x8_MULT = 777472127994ull;    // n = 128
+static constexpr uint64_t HAD_SCALE_8x4_MULT  = 1554944255988ull;   // n = 32
+
+static inline uint32_t xScaleHAD( const uint32_t sad, const uint64_t mult )
+{
+  CHECKD( sad > HAD_SCALE_MAX_SAD, "SATD outside the range of the fixed-point normalization" );
+  return uint32_t( ( uint64_t( sad ) * mult ) >> 42 );
+}
+
+// Transposes the 8x8 block of 16-bit values in each 128-bit lane: afterwards register k holds column k of both blocks.
+static inline void xTranspose8x8Lanes_AVX2( __m256i r[8] )
+{
+  __m256i t[8];
+  t[0] = _mm256_unpacklo_epi16( r[0], r[1] );
+  t[1] = _mm256_unpacklo_epi16( r[2], r[3] );
+  t[2] = _mm256_unpacklo_epi16( r[4], r[5] );
+  t[3] = _mm256_unpacklo_epi16( r[6], r[7] );
+  t[4] = _mm256_unpackhi_epi16( r[0], r[1] );
+  t[5] = _mm256_unpackhi_epi16( r[2], r[3] );
+  t[6] = _mm256_unpackhi_epi16( r[4], r[5] );
+  t[7] = _mm256_unpackhi_epi16( r[6], r[7] );
+
+  r[0] = _mm256_unpacklo_epi32( t[0], t[1] );
+  r[1] = _mm256_unpackhi_epi32( t[0], t[1] );
+  r[2] = _mm256_unpacklo_epi32( t[2], t[3] );
+  r[3] = _mm256_unpackhi_epi32( t[2], t[3] );
+  r[4] = _mm256_unpacklo_epi32( t[4], t[5] );
+  r[5] = _mm256_unpackhi_epi32( t[4], t[5] );
+  r[6] = _mm256_unpacklo_epi32( t[6], t[7] );
+  r[7] = _mm256_unpackhi_epi32( t[6], t[7] );
+
+  t[0] = _mm256_unpacklo_epi64( r[0], r[2] );
+  t[1] = _mm256_unpackhi_epi64( r[0], r[2] );
+  t[2] = _mm256_unpacklo_epi64( r[1], r[3] );
+  t[3] = _mm256_unpackhi_epi64( r[1], r[3] );
+  t[4] = _mm256_unpacklo_epi64( r[4], r[6] );
+  t[5] = _mm256_unpackhi_epi64( r[4], r[6] );
+  t[6] = _mm256_unpacklo_epi64( r[5], r[7] );
+  t[7] = _mm256_unpackhi_epi64( r[5], r[7] );
+
+  for( int k = 0; k < 8; k++ )
+  {
+    r[k] = t[k];
+  }
+}
+
+// One butterfly stage of a Hadamard transform on 16-bit values: registers k and k + distance become their sum and
+// their difference, for every k that has no bit of distance set.
+static inline void xHadamardStage16_AVX2( __m256i r[8], const int distance )
+{
+  for( int k = 0; k < 8; k++ )
+  {
+    if( k & distance )
+    {
+      continue;
+    }
+    const __m256i sum  = _mm256_add_epi16( r[k], r[k + distance] );
+    const __m256i diff = _mm256_sub_epi16( r[k], r[k + distance] );
+    r[k]               = sum;
+    r[k + distance]    = diff;
+  }
+}
+
+// The same butterfly stage on 32-bit values.
+static inline void xHadamardStage32_AVX2( __m256i r[8], const int distance )
+{
+  for( int k = 0; k < 8; k++ )
+  {
+    if( k & distance )
+    {
+      continue;
+    }
+    const __m256i sum  = _mm256_add_epi32( r[k], r[k + distance] );
+    const __m256i diff = _mm256_sub_epi32( r[k], r[k + distance] );
+    r[k]               = sum;
+    r[k + distance]    = diff;
+  }
+}
+
+// Adds max( |a|, |b| ) of the 32-bit values of registers 0 and 1, 2 and 3, 4 and 5, 6 and 7 to sum. Twice that is the
+// sum of absolute values after a last butterfly stage between these registers, so that stage is never computed:
+// |a + b| + |a - b| = 2 * max( |a|, |b| ).
+static inline void xAddMaxAbsOfPairs32_AVX2( const __m256i r[8], __m256i& sum )
+{
+  for( int k = 0; k < 8; k += 2 )
+  {
+    sum = _mm256_add_epi32( sum, _mm256_max_epi32( _mm256_abs_epi32( r[k] ), _mm256_abs_epi32( r[k + 1] ) ) );
+  }
+}
+
+// The SATDs of two 8x8 blocks of residuals, one per 128-bit lane (register k holds row k of both), added up as the
+// 16x16 and 32x32 kernels do: ( SATD + 2 ) >> 2 per block.
+static inline uint32_t xCalcHAD8x8Pair_AVX2( __m256i rows[8] )
+{
+  // the vertical transform and the first horizontal stage on 16-bit values
+  xHadamardStage16_AVX2( rows, 4 );
+  xHadamardStage16_AVX2( rows, 2 );
+  xHadamardStage16_AVX2( rows, 1 );
+  xTranspose8x8Lanes_AVX2( rows );
+  xHadamardStage16_AVX2( rows, 4 );
+
+  // the rest on 32-bit values, each block staying in its lane: low[k] holds values 0 to 3 of both lanes of rows[k],
+  // high[k] values 4 to 7
+  __m256i low[8], high[8];
+  for( int k = 0; k < 8; k++ )
+  {
+    const __m256i sign = _mm256_srai_epi16( rows[k], 15 );
+    low[k]  = _mm256_unpacklo_epi16( rows[k], sign );
+    high[k] = _mm256_unpackhi_epi16( rows[k], sign );
+  }
+  xHadamardStage32_AVX2( low, 2 );
+  xHadamardStage32_AVX2( high, 2 );
+
+  // the DC coefficient of each block is the lane's first value of low[0] + low[1]
+  const __m256i dc       = _mm256_add_epi32( low[0], low[1] );
+  const uint32_t absDc[2] = { (uint32_t) abs( _mm256_extract_epi32( dc, 0 ) ), (uint32_t) abs( _mm256_extract_epi32( dc, 4 ) ) };
+
+  __m256i iSum = _mm256_setzero_si256();
+  xAddMaxAbsOfPairs32_AVX2( low, iSum );
+  xAddMaxAbsOfPairs32_AVX2( high, iSum );
+  iSum = _mm256_slli_epi32( iSum, 1 );      // the sum of absolute values after the last horizontal stage
+  iSum = _mm256_hadd_epi32( iSum, iSum );
+  iSum = _mm256_hadd_epi32( iSum, iSum );   // the sum of each block in the first value of its lane
+
+  uint32_t sad = 0;
+  for( int lane = 0; lane < 2; lane++ )
+  {
+    uint32_t tmp = lane ? _mm256_extract_epi32( iSum, 4 ) : _mm256_extract_epi32( iSum, 0 );
+    tmp -= absDc[lane];
+    tmp += absDc[lane] >> 2;
+    sad += ( tmp + 2 ) >> 2;
+  }
+  return sad;
+}
+
+// The SATD of a 16x8 or an 8x16 block. rows[] holds its residuals as two 8x8 blocks, one per 128-bit lane: for 16x8,
+// register k is row k, columns 0 to 7 in the low lane and 8 to 15 in the high lane; for 8x16, register k is row k in
+// the low lane and row k + 8 in the high lane. Either way the block's Hadamard transform is the 8x8 transform of each
+// lane plus one stage between the lanes, and the stages may run in any order.
+static inline uint32_t xCalcHAD16x8Lanes_AVX2( __m256i rows[8] )
+{
+  // the vertical transform of both lanes and the first horizontal stage on 16-bit values
+  xHadamardStage16_AVX2( rows, 4 );
+  xHadamardStage16_AVX2( rows, 2 );
+  xHadamardStage16_AVX2( rows, 1 );
+  xTranspose8x8Lanes_AVX2( rows );
+  xHadamardStage16_AVX2( rows, 4 );
+
+  // the rest on 32-bit values, starting with the stage between the lanes: their sum and their difference
+  __m256i sum[8], dif[8];
+  for( int k = 0; k < 8; k++ )
+  {
+    const __m256i low  = _mm256_cvtepi16_epi32( _mm256_castsi256_si128   ( rows[k] ) );
+    const __m256i high = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( rows[k], 1 ) );
+    sum[k] = _mm256_add_epi32( low, high );
+    dif[k] = _mm256_sub_epi32( low, high );
+  }
+  xHadamardStage32_AVX2( sum, 2 );
+  xHadamardStage32_AVX2( dif, 2 );
+
+  // the DC coefficient is the first value of sum[0] + sum[1]
+  const uint32_t absDc = abs( _mm256_extract_epi32( sum[0], 0 ) + _mm256_extract_epi32( sum[1], 0 ) );
+
+  __m256i iSum = _mm256_setzero_si256();
+  xAddMaxAbsOfPairs32_AVX2( sum, iSum );
+  xAddMaxAbsOfPairs32_AVX2( dif, iSum );
+  iSum = _mm256_slli_epi32( iSum, 1 );      // the sum of absolute values after the last horizontal stage
+  iSum = _mm256_hadd_epi32( iSum, iSum );
+  iSum = _mm256_hadd_epi32( iSum, iSum );
+  iSum = _mm256_add_epi32( iSum, _mm256_permute2x128_si256( iSum, iSum, 0x11 ) );
+
+  uint32_t sad = _mm_cvtsi128_si32( _mm256_castsi256_si128( iSum ) );
+  sad -= absDc;
+  sad += absDc >> 2;
+  return xScaleHAD( sad, HAD_SCALE_16x8_MULT );
+}
+#endif //USE_AVX2
+
 static uint32_t xCalcHAD32x32_fast_AVX2( const Torg *piOrg, const Tcur *piCur, const int iStrideOrg, const int iStrideCur, const int iBitDepth )
 {
   uint32_t sad = 0;
 
 #ifdef USE_AVX2
-  const int iLoops = 2;
-  __m256i m1[2][8], m2[2][8];
-
   CHECK( iBitDepth > 10, "Only bitdepths up to 10 supported!" );
 
-  for( int l = 0; l < iLoops; l++ )
+  // The 32x32 block is subsampled to 16x16 by averaging 2x2 samples, and the SATD of the 16x16 block is the sum of
+  // its four 8x8 SATDs, two rows of two blocks.
+  for( int l = 0; l < 2; l++ )
   {
+    __m256i rows[8];
     for( int k = 0; k < 8; k++ )
     {
       __m256i r0 = _mm256_loadu_si256( ( __m256i* ) piOrg );
@@ -1682,153 +1941,11 @@ static uint32_t xCalcHAD32x32_fast_AVX2( const Torg *piOrg, const Tcur *piCur, c
       r0 = _mm256_srai_epi16( r0, 2 );
       r1 = _mm256_srai_epi16( r1, 2 );
 
-      m2[0][k] = _mm256_permute4x64_epi64( _mm256_sub_epi16( r0, r1 ), 0 + ( 2 << 2 ) + ( 1 << 4 ) + ( 3 << 6 ) ); // 11 bit
-      //m2[1][k] = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( m2[0][k], 1 ) );
-      //m2[0][k] = _mm256_cvtepi16_epi32( _mm256_castsi256_si128( m2[0][k] ) );
+      rows[k] = _mm256_permute4x64_epi64( _mm256_sub_epi16( r0, r1 ), 0 + ( 2 << 2 ) + ( 1 << 4 ) + ( 3 << 6 ) );
       piCur += iStrideCur * 2;
       piOrg += iStrideOrg * 2;
     }
-
-    m1[0][0] = _mm256_add_epi16( m2[0][0], m2[0][4] );
-    m1[0][1] = _mm256_add_epi16( m2[0][1], m2[0][5] );
-    m1[0][2] = _mm256_add_epi16( m2[0][2], m2[0][6] );
-    m1[0][3] = _mm256_add_epi16( m2[0][3], m2[0][7] );
-    m1[0][4] = _mm256_sub_epi16( m2[0][0], m2[0][4] );
-    m1[0][5] = _mm256_sub_epi16( m2[0][1], m2[0][5] );
-    m1[0][6] = _mm256_sub_epi16( m2[0][2], m2[0][6] );
-    m1[0][7] = _mm256_sub_epi16( m2[0][3], m2[0][7] ); // 12 bit
-
-    m2[0][0] = _mm256_add_epi16( m1[0][0], m1[0][2] );
-    m2[0][1] = _mm256_add_epi16( m1[0][1], m1[0][3] );
-    m2[0][2] = _mm256_sub_epi16( m1[0][0], m1[0][2] );
-    m2[0][3] = _mm256_sub_epi16( m1[0][1], m1[0][3] );
-    m2[0][4] = _mm256_add_epi16( m1[0][4], m1[0][6] );
-    m2[0][5] = _mm256_add_epi16( m1[0][5], m1[0][7] );
-    m2[0][6] = _mm256_sub_epi16( m1[0][4], m1[0][6] );
-    m2[0][7] = _mm256_sub_epi16( m1[0][5], m1[0][7] ); // 13 bit
-
-    m1[0][0] = _mm256_add_epi16( m2[0][0], m2[0][1] );
-    m1[0][1] = _mm256_sub_epi16( m2[0][0], m2[0][1] );
-    m1[0][2] = _mm256_add_epi16( m2[0][2], m2[0][3] );
-    m1[0][3] = _mm256_sub_epi16( m2[0][2], m2[0][3] );
-    m1[0][4] = _mm256_add_epi16( m2[0][4], m2[0][5] );
-    m1[0][5] = _mm256_sub_epi16( m2[0][4], m2[0][5] );
-    m1[0][6] = _mm256_add_epi16( m2[0][6], m2[0][7] );
-    m1[0][7] = _mm256_sub_epi16( m2[0][6], m2[0][7] ); // 14 bit
-
-    // transpose
-    // 8x8
-    m2[0][0] = _mm256_unpacklo_epi16( m1[0][0], m1[0][1] );
-    m2[0][1] = _mm256_unpacklo_epi16( m1[0][2], m1[0][3] );
-    m2[0][2] = _mm256_unpacklo_epi16( m1[0][4], m1[0][5] );
-    m2[0][3] = _mm256_unpacklo_epi16( m1[0][6], m1[0][7] );
-    m2[0][4] = _mm256_unpackhi_epi16( m1[0][0], m1[0][1] );
-    m2[0][5] = _mm256_unpackhi_epi16( m1[0][2], m1[0][3] );
-    m2[0][6] = _mm256_unpackhi_epi16( m1[0][4], m1[0][5] );
-    m2[0][7] = _mm256_unpackhi_epi16( m1[0][6], m1[0][7] );
-
-    m1[0][0] = _mm256_unpacklo_epi32( m2[0][0], m2[0][1] );
-    m1[0][1] = _mm256_unpackhi_epi32( m2[0][0], m2[0][1] );
-    m1[0][2] = _mm256_unpacklo_epi32( m2[0][2], m2[0][3] );
-    m1[0][3] = _mm256_unpackhi_epi32( m2[0][2], m2[0][3] );
-    m1[0][4] = _mm256_unpacklo_epi32( m2[0][4], m2[0][5] );
-    m1[0][5] = _mm256_unpackhi_epi32( m2[0][4], m2[0][5] );
-    m1[0][6] = _mm256_unpacklo_epi32( m2[0][6], m2[0][7] );
-    m1[0][7] = _mm256_unpackhi_epi32( m2[0][6], m2[0][7] );
-
-    m2[0][0] = _mm256_unpacklo_epi64( m1[0][0], m1[0][2] );
-    m2[0][1] = _mm256_unpackhi_epi64( m1[0][0], m1[0][2] );
-    m2[0][2] = _mm256_unpacklo_epi64( m1[0][1], m1[0][3] );
-    m2[0][3] = _mm256_unpackhi_epi64( m1[0][1], m1[0][3] );
-    m2[0][4] = _mm256_unpacklo_epi64( m1[0][4], m1[0][6] );
-    m2[0][5] = _mm256_unpackhi_epi64( m1[0][4], m1[0][6] );
-    m2[0][6] = _mm256_unpacklo_epi64( m1[0][5], m1[0][7] );
-    m2[0][7] = _mm256_unpackhi_epi64( m1[0][5], m1[0][7] );
-
-    __m256i vzero = _mm256_setzero_si256();
-    __m256i vtmp;
-
-#define UNPACKX(x)                                        \
-    vtmp = _mm256_cmpgt_epi16( vzero, m2[0][x] );         \
-    m1[0][x] = _mm256_unpacklo_epi16( m2[0][x], vtmp );   \
-    m1[1][x] = _mm256_unpackhi_epi16( m2[0][x], vtmp );
-
-    UNPACKX( 0 );
-    UNPACKX( 1 );
-    UNPACKX( 2 );
-    UNPACKX( 3 );
-    UNPACKX( 4 );
-    UNPACKX( 5 );
-    UNPACKX( 6 );
-    UNPACKX( 7 );
-
-#undef UNPACKX
-
-    for( int i = 0; i < 2; i++ )
-    {
-      m2[i][0] = _mm256_add_epi32( m1[i][0], m1[i][4] );
-      m2[i][1] = _mm256_add_epi32( m1[i][1], m1[i][5] );
-      m2[i][2] = _mm256_add_epi32( m1[i][2], m1[i][6] );
-      m2[i][3] = _mm256_add_epi32( m1[i][3], m1[i][7] );
-      m2[i][4] = _mm256_sub_epi32( m1[i][0], m1[i][4] );
-      m2[i][5] = _mm256_sub_epi32( m1[i][1], m1[i][5] );
-      m2[i][6] = _mm256_sub_epi32( m1[i][2], m1[i][6] );
-      m2[i][7] = _mm256_sub_epi32( m1[i][3], m1[i][7] );
-
-      m1[i][0] = _mm256_add_epi32( m2[i][0], m2[i][2] );
-      m1[i][1] = _mm256_add_epi32( m2[i][1], m2[i][3] );
-      m1[i][2] = _mm256_sub_epi32( m2[i][0], m2[i][2] );
-      m1[i][3] = _mm256_sub_epi32( m2[i][1], m2[i][3] );
-      m1[i][4] = _mm256_add_epi32( m2[i][4], m2[i][6] );
-      m1[i][5] = _mm256_add_epi32( m2[i][5], m2[i][7] );
-      m1[i][6] = _mm256_sub_epi32( m2[i][4], m2[i][6] );
-      m1[i][7] = _mm256_sub_epi32( m2[i][5], m2[i][7] );
-
-      m2[i][0] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][0], m1[i][1] ) );
-      m2[i][1] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][0], m1[i][1] ) );
-      m2[i][2] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][2], m1[i][3] ) );
-      m2[i][3] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][2], m1[i][3] ) );
-      m2[i][4] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][4], m1[i][5] ) );
-      m2[i][5] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][4], m1[i][5] ) );
-      m2[i][6] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][6], m1[i][7] ) );
-      m2[i][7] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][6], m1[i][7] ) );
-    }
-
-    uint32_t absDc0 = _mm_cvtsi128_si32( _mm256_castsi256_si128( m2[0][0] ) );
-    uint32_t absDc1 = _mm_cvtsi128_si32( _mm256_castsi256_si128( _mm256_permute2x128_si256( m2[0][0], m2[0][0], 0x11 ) ) );
-
-    for( int i = 0; i < 8; i++ )
-    {
-      m1[0][i] = _mm256_add_epi32( m2[0][i], m2[1][i] );
-    }
-
-    m1[0][0] = _mm256_add_epi32( m1[0][0], m1[0][1] );
-    m1[0][2] = _mm256_add_epi32( m1[0][2], m1[0][3] );
-    m1[0][4] = _mm256_add_epi32( m1[0][4], m1[0][5] );
-    m1[0][6] = _mm256_add_epi32( m1[0][6], m1[0][7] );
-
-    m1[0][0] = _mm256_add_epi32( m1[0][0], m1[0][2] );
-    m1[0][4] = _mm256_add_epi32( m1[0][4], m1[0][6] );
-
-    __m256i iSum = _mm256_add_epi32( m1[0][0], m1[0][4] );
-
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-
-    uint32_t tmp;
-    tmp = _mm_cvtsi128_si32( _mm256_castsi256_si128( iSum ) );
-    // 16x16 block is done by adding together 4 8x8 SATDs
-    tmp -= absDc0;
-    tmp += absDc0 >> 2;
-    tmp = ( ( tmp + 2 ) >> 2 );
-    sad += tmp;
-
-    tmp = _mm_cvtsi128_si32( _mm256_castsi256_si128( _mm256_permute2x128_si256( iSum, iSum, 0x11 ) ) );
-    // 16x16 block is done by adding together 4 8x8 SATDs
-    tmp -= absDc1;
-    tmp += absDc1 >> 2;
-    tmp = ( ( tmp + 2 ) >> 2 );
-    sad += tmp;
+    sad += xCalcHAD8x8Pair_AVX2( rows );
   }
 
 #endif
@@ -1840,164 +1957,19 @@ static uint32_t xCalcHAD16x16_AVX2( const Torg *piOrg, const Tcur *piCur, const 
   uint32_t sad = 0;
 
 #ifdef USE_AVX2
-  const int iLoops = 2;
-  __m256i m1[2][8], m2[2][8];
-
   CHECK( iBitDepth > 10, "Only bitdepths up to 10 supported!" );
 
-  for( int l = 0; l < iLoops; l++ )
+  // the SATD of a 16x16 block is the sum of its four 8x8 SATDs, two rows of two blocks
+  for( int l = 0; l < 2; l++ )
   {
+    __m256i rows[8];
     for( int k = 0; k < 8; k++ )
     {
-      __m256i r0 = _mm256_loadu_si256( ( __m256i* ) piOrg );
-      __m256i r1 = _mm256_loadu_si256( ( __m256i* ) piCur );
-      m2[0][k] = _mm256_sub_epi16( r0, r1 ); // 11 bit
-      //m2[1][k] = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( m2[0][k], 1 ) );
-      //m2[0][k] = _mm256_cvtepi16_epi32( _mm256_castsi256_si128( m2[0][k] ) );
+      rows[k] = _mm256_sub_epi16( _mm256_loadu_si256( ( const __m256i* ) piOrg ), _mm256_loadu_si256( ( const __m256i* ) piCur ) );
       piCur += iStrideCur;
       piOrg += iStrideOrg;
     }
-
-    m1[0][0] = _mm256_add_epi16( m2[0][0], m2[0][4] );
-    m1[0][1] = _mm256_add_epi16( m2[0][1], m2[0][5] );
-    m1[0][2] = _mm256_add_epi16( m2[0][2], m2[0][6] );
-    m1[0][3] = _mm256_add_epi16( m2[0][3], m2[0][7] );
-    m1[0][4] = _mm256_sub_epi16( m2[0][0], m2[0][4] );
-    m1[0][5] = _mm256_sub_epi16( m2[0][1], m2[0][5] );
-    m1[0][6] = _mm256_sub_epi16( m2[0][2], m2[0][6] );
-    m1[0][7] = _mm256_sub_epi16( m2[0][3], m2[0][7] ); // 12 bit
-
-    m2[0][0] = _mm256_add_epi16( m1[0][0], m1[0][2] );
-    m2[0][1] = _mm256_add_epi16( m1[0][1], m1[0][3] );
-    m2[0][2] = _mm256_sub_epi16( m1[0][0], m1[0][2] );
-    m2[0][3] = _mm256_sub_epi16( m1[0][1], m1[0][3] );
-    m2[0][4] = _mm256_add_epi16( m1[0][4], m1[0][6] );
-    m2[0][5] = _mm256_add_epi16( m1[0][5], m1[0][7] );
-    m2[0][6] = _mm256_sub_epi16( m1[0][4], m1[0][6] );
-    m2[0][7] = _mm256_sub_epi16( m1[0][5], m1[0][7] ); // 13 bit
-
-    m1[0][0] = _mm256_add_epi16( m2[0][0], m2[0][1] );
-    m1[0][1] = _mm256_sub_epi16( m2[0][0], m2[0][1] );
-    m1[0][2] = _mm256_add_epi16( m2[0][2], m2[0][3] );
-    m1[0][3] = _mm256_sub_epi16( m2[0][2], m2[0][3] );
-    m1[0][4] = _mm256_add_epi16( m2[0][4], m2[0][5] );
-    m1[0][5] = _mm256_sub_epi16( m2[0][4], m2[0][5] );
-    m1[0][6] = _mm256_add_epi16( m2[0][6], m2[0][7] );
-    m1[0][7] = _mm256_sub_epi16( m2[0][6], m2[0][7] ); // 14 bit
-
-    // transpose
-    // 8x8
-    m2[0][0] = _mm256_unpacklo_epi16( m1[0][0], m1[0][1] );
-    m2[0][1] = _mm256_unpacklo_epi16( m1[0][2], m1[0][3] );
-    m2[0][2] = _mm256_unpacklo_epi16( m1[0][4], m1[0][5] );
-    m2[0][3] = _mm256_unpacklo_epi16( m1[0][6], m1[0][7] );
-    m2[0][4] = _mm256_unpackhi_epi16( m1[0][0], m1[0][1] );
-    m2[0][5] = _mm256_unpackhi_epi16( m1[0][2], m1[0][3] );
-    m2[0][6] = _mm256_unpackhi_epi16( m1[0][4], m1[0][5] );
-    m2[0][7] = _mm256_unpackhi_epi16( m1[0][6], m1[0][7] );
-
-    m1[0][0] = _mm256_unpacklo_epi32( m2[0][0], m2[0][1] );
-    m1[0][1] = _mm256_unpackhi_epi32( m2[0][0], m2[0][1] );
-    m1[0][2] = _mm256_unpacklo_epi32( m2[0][2], m2[0][3] );
-    m1[0][3] = _mm256_unpackhi_epi32( m2[0][2], m2[0][3] );
-    m1[0][4] = _mm256_unpacklo_epi32( m2[0][4], m2[0][5] );
-    m1[0][5] = _mm256_unpackhi_epi32( m2[0][4], m2[0][5] );
-    m1[0][6] = _mm256_unpacklo_epi32( m2[0][6], m2[0][7] );
-    m1[0][7] = _mm256_unpackhi_epi32( m2[0][6], m2[0][7] );
-
-    m2[0][0] = _mm256_unpacklo_epi64( m1[0][0], m1[0][2] );
-    m2[0][1] = _mm256_unpackhi_epi64( m1[0][0], m1[0][2] );
-    m2[0][2] = _mm256_unpacklo_epi64( m1[0][1], m1[0][3] );
-    m2[0][3] = _mm256_unpackhi_epi64( m1[0][1], m1[0][3] );
-    m2[0][4] = _mm256_unpacklo_epi64( m1[0][4], m1[0][6] );
-    m2[0][5] = _mm256_unpackhi_epi64( m1[0][4], m1[0][6] );
-    m2[0][6] = _mm256_unpacklo_epi64( m1[0][5], m1[0][7] );
-    m2[0][7] = _mm256_unpackhi_epi64( m1[0][5], m1[0][7] );
-
-    __m256i vzero = _mm256_setzero_si256();
-    __m256i vtmp;
-
-#define UNPACKX(x)                                        \
-    vtmp = _mm256_cmpgt_epi16( vzero, m2[0][x] );         \
-    m1[0][x] = _mm256_unpacklo_epi16( m2[0][x], vtmp );   \
-    m1[1][x] = _mm256_unpackhi_epi16( m2[0][x], vtmp );
-
-    UNPACKX( 0 );
-    UNPACKX( 1 );
-    UNPACKX( 2 );
-    UNPACKX( 3 );
-    UNPACKX( 4 );
-    UNPACKX( 5 );
-    UNPACKX( 6 );
-    UNPACKX( 7 );
-
-#undef UNPACKX
-
-    for( int i = 0; i < 2; i++ )
-    {
-      m2[i][0] = _mm256_add_epi32( m1[i][0], m1[i][4] );
-      m2[i][1] = _mm256_add_epi32( m1[i][1], m1[i][5] );
-      m2[i][2] = _mm256_add_epi32( m1[i][2], m1[i][6] );
-      m2[i][3] = _mm256_add_epi32( m1[i][3], m1[i][7] );
-      m2[i][4] = _mm256_sub_epi32( m1[i][0], m1[i][4] );
-      m2[i][5] = _mm256_sub_epi32( m1[i][1], m1[i][5] );
-      m2[i][6] = _mm256_sub_epi32( m1[i][2], m1[i][6] );
-      m2[i][7] = _mm256_sub_epi32( m1[i][3], m1[i][7] );
-
-      m1[i][0] = _mm256_add_epi32( m2[i][0], m2[i][2] );
-      m1[i][1] = _mm256_add_epi32( m2[i][1], m2[i][3] );
-      m1[i][2] = _mm256_sub_epi32( m2[i][0], m2[i][2] );
-      m1[i][3] = _mm256_sub_epi32( m2[i][1], m2[i][3] );
-      m1[i][4] = _mm256_add_epi32( m2[i][4], m2[i][6] );
-      m1[i][5] = _mm256_add_epi32( m2[i][5], m2[i][7] );
-      m1[i][6] = _mm256_sub_epi32( m2[i][4], m2[i][6] );
-      m1[i][7] = _mm256_sub_epi32( m2[i][5], m2[i][7] );
-
-      m2[i][0] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][0], m1[i][1] ) );
-      m2[i][1] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][0], m1[i][1] ) );
-      m2[i][2] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][2], m1[i][3] ) );
-      m2[i][3] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][2], m1[i][3] ) );
-      m2[i][4] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][4], m1[i][5] ) );
-      m2[i][5] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][4], m1[i][5] ) );
-      m2[i][6] = _mm256_abs_epi32( _mm256_add_epi32( m1[i][6], m1[i][7] ) );
-      m2[i][7] = _mm256_abs_epi32( _mm256_sub_epi32( m1[i][6], m1[i][7] ) );
-    }
-
-    uint32_t absDc0 = _mm_cvtsi128_si32( _mm256_castsi256_si128( m2[0][0] ) );
-    uint32_t absDc1 = _mm_cvtsi128_si32( _mm256_castsi256_si128( _mm256_permute2x128_si256( m2[0][0], m2[0][0], 0x11 ) ) );
-
-    for( int i = 0; i < 8; i++ )
-    {
-      m1[0][i] = _mm256_add_epi32( m2[0][i], m2[1][i] );
-    }
-
-    m1[0][0] = _mm256_add_epi32( m1[0][0], m1[0][1] );
-    m1[0][2] = _mm256_add_epi32( m1[0][2], m1[0][3] );
-    m1[0][4] = _mm256_add_epi32( m1[0][4], m1[0][5] );
-    m1[0][6] = _mm256_add_epi32( m1[0][6], m1[0][7] );
-
-    m1[0][0] = _mm256_add_epi32( m1[0][0], m1[0][2] );
-    m1[0][4] = _mm256_add_epi32( m1[0][4], m1[0][6] );
-
-    __m256i iSum = _mm256_add_epi32( m1[0][0], m1[0][4] );
-
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-
-    uint32_t tmp;
-    tmp = _mm_cvtsi128_si32( _mm256_castsi256_si128( iSum ) );
-    // 16x16 block is done by adding together 4 8x8 SATDs
-    tmp -= absDc0;
-    tmp += absDc0 >> 2;
-    tmp = ( ( tmp + 2 ) >> 2 );
-    sad += tmp;
-
-    tmp = _mm_cvtsi128_si32( _mm256_castsi256_si128( _mm256_permute2x128_si256( iSum, iSum, 0x11 ) ) );
-    // 16x16 block is done by adding together 4 8x8 SATDs
-    tmp -= absDc1;
-    tmp += absDc1 >> 2;
-    tmp = ( ( tmp + 2 ) >> 2 );
-    sad += tmp;
+    sad += xCalcHAD8x8Pair_AVX2( rows );
   }
 
 #endif
@@ -2009,300 +1981,15 @@ static uint32_t xCalcHAD16x8_AVX2( const Torg *piOrg, const Tcur *piCur, const i
   uint32_t sad = 0;
 
 #ifdef USE_AVX2
-  __m256i m1[16], m2[16];
-
   CHECK( iBitDepth > 10, "Only bitdepths up to 10 supported!" );
 
+  __m256i rows[8];
+  for( int k = 0; k < 8; k++ )
   {
-    for( int k = 0; k < 8; k++ )
-    {
-      __m256i r0 = _mm256_lddqu_si256( (__m256i*)piOrg );
-      __m256i r1 = _mm256_lddqu_si256( (__m256i*)piCur );
-      m1[k]   = _mm256_sub_epi16( r0, r1 ); // 11 bit
-      //m1[k+8] = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( m1[k], 1 ) );
-      //m1[k]   = _mm256_cvtepi16_epi32( _mm256_castsi256_si128  ( m1[k]    ) );
-      piCur += iStrideCur;
-      piOrg += iStrideOrg;
-    }
-
-    // vertical, first 8x8
-#if 0
-    m2[0] = _mm256_add_epi32( m1[0], m1[4] );
-    m2[1] = _mm256_add_epi32( m1[1], m1[5] );
-    m2[2] = _mm256_add_epi32( m1[2], m1[6] );
-    m2[3] = _mm256_add_epi32( m1[3], m1[7] );
-    m2[4] = _mm256_sub_epi32( m1[0], m1[4] );
-    m2[5] = _mm256_sub_epi32( m1[1], m1[5] );
-    m2[6] = _mm256_sub_epi32( m1[2], m1[6] );
-    m2[7] = _mm256_sub_epi32( m1[3], m1[7] );
-
-    m1[0] = _mm256_add_epi32( m2[0], m2[2] );
-    m1[1] = _mm256_add_epi32( m2[1], m2[3] );
-    m1[2] = _mm256_sub_epi32( m2[0], m2[2] );
-    m1[3] = _mm256_sub_epi32( m2[1], m2[3] );
-    m1[4] = _mm256_add_epi32( m2[4], m2[6] );
-    m1[5] = _mm256_add_epi32( m2[5], m2[7] );
-    m1[6] = _mm256_sub_epi32( m2[4], m2[6] );
-    m1[7] = _mm256_sub_epi32( m2[5], m2[7] );
-
-    m2[0] = _mm256_add_epi32( m1[0], m1[1] );
-    m2[1] = _mm256_sub_epi32( m1[0], m1[1] );
-    m2[2] = _mm256_add_epi32( m1[2], m1[3] );
-    m2[3] = _mm256_sub_epi32( m1[2], m1[3] );
-    m2[4] = _mm256_add_epi32( m1[4], m1[5] );
-    m2[5] = _mm256_sub_epi32( m1[4], m1[5] );
-    m2[6] = _mm256_add_epi32( m1[6], m1[7] );
-    m2[7] = _mm256_sub_epi32( m1[6], m1[7] );
-
-    // vertical, second 8x8
-    m2[8+0] = _mm256_add_epi32( m1[8+0], m1[8+4] );
-    m2[8+1] = _mm256_add_epi32( m1[8+1], m1[8+5] );
-    m2[8+2] = _mm256_add_epi32( m1[8+2], m1[8+6] );
-    m2[8+3] = _mm256_add_epi32( m1[8+3], m1[8+7] );
-    m2[8+4] = _mm256_sub_epi32( m1[8+0], m1[8+4] );
-    m2[8+5] = _mm256_sub_epi32( m1[8+1], m1[8+5] );
-    m2[8+6] = _mm256_sub_epi32( m1[8+2], m1[8+6] );
-    m2[8+7] = _mm256_sub_epi32( m1[8+3], m1[8+7] );
-
-    m1[8+0] = _mm256_add_epi32( m2[8+0], m2[8+2] );
-    m1[8+1] = _mm256_add_epi32( m2[8+1], m2[8+3] );
-    m1[8+2] = _mm256_sub_epi32( m2[8+0], m2[8+2] );
-    m1[8+3] = _mm256_sub_epi32( m2[8+1], m2[8+3] );
-    m1[8+4] = _mm256_add_epi32( m2[8+4], m2[8+6] );
-    m1[8+5] = _mm256_add_epi32( m2[8+5], m2[8+7] );
-    m1[8+6] = _mm256_sub_epi32( m2[8+4], m2[8+6] );
-    m1[8+7] = _mm256_sub_epi32( m2[8+5], m2[8+7] );
-
-    m2[8+0] = _mm256_add_epi32( m1[8+0], m1[8+1] );
-    m2[8+1] = _mm256_sub_epi32( m1[8+0], m1[8+1] );
-    m2[8+2] = _mm256_add_epi32( m1[8+2], m1[8+3] );
-    m2[8+3] = _mm256_sub_epi32( m1[8+2], m1[8+3] );
-    m2[8+4] = _mm256_add_epi32( m1[8+4], m1[8+5] );
-    m2[8+5] = _mm256_sub_epi32( m1[8+4], m1[8+5] );
-    m2[8+6] = _mm256_add_epi32( m1[8+6], m1[8+7] );
-    m2[8+7] = _mm256_sub_epi32( m1[8+6], m1[8+7] );
-
-    // transpose
-    constexpr int perm_unpacklo_epi128 = ( 0 << 0 ) + ( 2 << 4 );
-    constexpr int perm_unpackhi_epi128 = ( 1 << 0 ) + ( 3 << 4 );
-
-    m1[0] = _mm256_unpacklo_epi32( m2[0], m2[1] );
-    m1[1] = _mm256_unpacklo_epi32( m2[2], m2[3] );
-    m1[2] = _mm256_unpacklo_epi32( m2[4], m2[5] );
-    m1[3] = _mm256_unpacklo_epi32( m2[6], m2[7] );
-    m1[4] = _mm256_unpackhi_epi32( m2[0], m2[1] );
-    m1[5] = _mm256_unpackhi_epi32( m2[2], m2[3] );
-    m1[6] = _mm256_unpackhi_epi32( m2[4], m2[5] );
-    m1[7] = _mm256_unpackhi_epi32( m2[6], m2[7] );
-
-    m2[0] = _mm256_unpacklo_epi64( m1[0], m1[1] );
-    m2[1] = _mm256_unpackhi_epi64( m1[0], m1[1] );
-    m2[2] = _mm256_unpacklo_epi64( m1[2], m1[3] );
-    m2[3] = _mm256_unpackhi_epi64( m1[2], m1[3] );
-    m2[4] = _mm256_unpacklo_epi64( m1[4], m1[5] );
-    m2[5] = _mm256_unpackhi_epi64( m1[4], m1[5] );
-    m2[6] = _mm256_unpacklo_epi64( m1[6], m1[7] );
-    m2[7] = _mm256_unpackhi_epi64( m1[6], m1[7] );
-
-    m1[0] = _mm256_permute2x128_si256( m2[0], m2[2], perm_unpacklo_epi128 );
-    m1[1] = _mm256_permute2x128_si256( m2[0], m2[2], perm_unpackhi_epi128 );
-    m1[2] = _mm256_permute2x128_si256( m2[1], m2[3], perm_unpacklo_epi128 );
-    m1[3] = _mm256_permute2x128_si256( m2[1], m2[3], perm_unpackhi_epi128 );
-    m1[4] = _mm256_permute2x128_si256( m2[4], m2[6], perm_unpacklo_epi128 );
-    m1[5] = _mm256_permute2x128_si256( m2[4], m2[6], perm_unpackhi_epi128 );
-    m1[6] = _mm256_permute2x128_si256( m2[5], m2[7], perm_unpacklo_epi128 );
-    m1[7] = _mm256_permute2x128_si256( m2[5], m2[7], perm_unpackhi_epi128 );
-
-    m1[8+0] = _mm256_unpacklo_epi32( m2[8+0], m2[8+1] );
-    m1[8+1] = _mm256_unpacklo_epi32( m2[8+2], m2[8+3] );
-    m1[8+2] = _mm256_unpacklo_epi32( m2[8+4], m2[8+5] );
-    m1[8+3] = _mm256_unpacklo_epi32( m2[8+6], m2[8+7] );
-    m1[8+4] = _mm256_unpackhi_epi32( m2[8+0], m2[8+1] );
-    m1[8+5] = _mm256_unpackhi_epi32( m2[8+2], m2[8+3] );
-    m1[8+6] = _mm256_unpackhi_epi32( m2[8+4], m2[8+5] );
-    m1[8+7] = _mm256_unpackhi_epi32( m2[8+6], m2[8+7] );
-
-    m2[8+0] = _mm256_unpacklo_epi64( m1[8+0], m1[8+1] );
-    m2[8+1] = _mm256_unpackhi_epi64( m1[8+0], m1[8+1] );
-    m2[8+2] = _mm256_unpacklo_epi64( m1[8+2], m1[8+3] );
-    m2[8+3] = _mm256_unpackhi_epi64( m1[8+2], m1[8+3] );
-    m2[8+4] = _mm256_unpacklo_epi64( m1[8+4], m1[8+5] );
-    m2[8+5] = _mm256_unpackhi_epi64( m1[8+4], m1[8+5] );
-    m2[8+6] = _mm256_unpacklo_epi64( m1[8+6], m1[8+7] );
-    m2[8+7] = _mm256_unpackhi_epi64( m1[8+6], m1[8+7] );
-
-    m1[8+0] = _mm256_permute2x128_si256( m2[8+0], m2[8+2], perm_unpacklo_epi128 );
-    m1[8+1] = _mm256_permute2x128_si256( m2[8+0], m2[8+2], perm_unpackhi_epi128 );
-    m1[8+2] = _mm256_permute2x128_si256( m2[8+1], m2[8+3], perm_unpacklo_epi128 );
-    m1[8+3] = _mm256_permute2x128_si256( m2[8+1], m2[8+3], perm_unpackhi_epi128 );
-    m1[8+4] = _mm256_permute2x128_si256( m2[8+4], m2[8+6], perm_unpacklo_epi128 );
-    m1[8+5] = _mm256_permute2x128_si256( m2[8+4], m2[8+6], perm_unpackhi_epi128 );
-    m1[8+6] = _mm256_permute2x128_si256( m2[8+5], m2[8+7], perm_unpacklo_epi128 );
-    m1[8+7] = _mm256_permute2x128_si256( m2[8+5], m2[8+7], perm_unpackhi_epi128 );
-#else
-    m2[0] = _mm256_add_epi16( m1[0], m1[4] );
-    m2[1] = _mm256_add_epi16( m1[1], m1[5] );
-    m2[2] = _mm256_add_epi16( m1[2], m1[6] );
-    m2[3] = _mm256_add_epi16( m1[3], m1[7] );
-    m2[4] = _mm256_sub_epi16( m1[0], m1[4] );
-    m2[5] = _mm256_sub_epi16( m1[1], m1[5] );
-    m2[6] = _mm256_sub_epi16( m1[2], m1[6] );
-    m2[7] = _mm256_sub_epi16( m1[3], m1[7] ); // 12 bit
-
-    m1[0] = _mm256_add_epi16( m2[0], m2[2] );
-    m1[1] = _mm256_add_epi16( m2[1], m2[3] );
-    m1[2] = _mm256_sub_epi16( m2[0], m2[2] );
-    m1[3] = _mm256_sub_epi16( m2[1], m2[3] );
-    m1[4] = _mm256_add_epi16( m2[4], m2[6] );
-    m1[5] = _mm256_add_epi16( m2[5], m2[7] );
-    m1[6] = _mm256_sub_epi16( m2[4], m2[6] );
-    m1[7] = _mm256_sub_epi16( m2[5], m2[7] ); // 13 bit
-
-    m2[0] = _mm256_add_epi16( m1[0], m1[1] );
-    m2[1] = _mm256_sub_epi16( m1[0], m1[1] );
-    m2[2] = _mm256_add_epi16( m1[2], m1[3] );
-    m2[3] = _mm256_sub_epi16( m1[2], m1[3] );
-    m2[4] = _mm256_add_epi16( m1[4], m1[5] );
-    m2[5] = _mm256_sub_epi16( m1[4], m1[5] );
-    m2[6] = _mm256_add_epi16( m1[6], m1[7] );
-    m2[7] = _mm256_sub_epi16( m1[6], m1[7] ); // 14 bit
-
-    m1[0] = _mm256_unpacklo_epi16( m2[0], m2[1] );
-    m1[1] = _mm256_unpacklo_epi16( m2[2], m2[3] );
-    m1[2] = _mm256_unpacklo_epi16( m2[4], m2[5] );
-    m1[3] = _mm256_unpacklo_epi16( m2[6], m2[7] );
-    m1[4] = _mm256_unpackhi_epi16( m2[0], m2[1] );
-    m1[5] = _mm256_unpackhi_epi16( m2[2], m2[3] );
-    m1[6] = _mm256_unpackhi_epi16( m2[4], m2[5] );
-    m1[7] = _mm256_unpackhi_epi16( m2[6], m2[7] );
-
-    m2[0] = _mm256_unpacklo_epi32( m1[0], m1[1] );
-    m2[1] = _mm256_unpackhi_epi32( m1[0], m1[1] );
-    m2[2] = _mm256_unpacklo_epi32( m1[2], m1[3] );
-    m2[3] = _mm256_unpackhi_epi32( m1[2], m1[3] );
-    m2[4] = _mm256_unpacklo_epi32( m1[4], m1[5] );
-    m2[5] = _mm256_unpackhi_epi32( m1[4], m1[5] );
-    m2[6] = _mm256_unpacklo_epi32( m1[6], m1[7] );
-    m2[7] = _mm256_unpackhi_epi32( m1[6], m1[7] );
-
-    m1[0] = _mm256_unpacklo_epi64( m2[0], m2[2] );
-    m1[1] = _mm256_unpackhi_epi64( m2[0], m2[2] );
-    m1[2] = _mm256_unpacklo_epi64( m2[1], m2[3] );
-    m1[3] = _mm256_unpackhi_epi64( m2[1], m2[3] );
-    m1[4] = _mm256_unpacklo_epi64( m2[4], m2[6] );
-    m1[5] = _mm256_unpackhi_epi64( m2[4], m2[6] );
-    m1[6] = _mm256_unpacklo_epi64( m2[5], m2[7] );
-    m1[7] = _mm256_unpackhi_epi64( m2[5], m2[7] );
-    
-    for( int k = 0; k < 8; k++ )
-    {
-      m1[k+8] = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( m1[k], 1 ) );
-      m1[k]   = _mm256_cvtepi16_epi32( _mm256_castsi256_si128  ( m1[k]    ) );
-    }
-#endif
-
-    // horizontal
-    {
-      m2[ 0] = _mm256_add_epi32( m1[0], m1[ 8] );
-      m2[ 1] = _mm256_add_epi32( m1[1], m1[ 9] );
-      m2[ 2] = _mm256_add_epi32( m1[2], m1[10] );
-      m2[ 3] = _mm256_add_epi32( m1[3], m1[11] );
-      m2[ 4] = _mm256_add_epi32( m1[4], m1[12] );
-      m2[ 5] = _mm256_add_epi32( m1[5], m1[13] );
-      m2[ 6] = _mm256_add_epi32( m1[6], m1[14] );
-      m2[ 7] = _mm256_add_epi32( m1[7], m1[15] );
-      m2[ 8] = _mm256_sub_epi32( m1[0], m1[ 8] );
-      m2[ 9] = _mm256_sub_epi32( m1[1], m1[ 9] );
-      m2[10] = _mm256_sub_epi32( m1[2], m1[10] );
-      m2[11] = _mm256_sub_epi32( m1[3], m1[11] );
-      m2[12] = _mm256_sub_epi32( m1[4], m1[12] );
-      m2[13] = _mm256_sub_epi32( m1[5], m1[13] );
-      m2[14] = _mm256_sub_epi32( m1[6], m1[14] );
-      m2[15] = _mm256_sub_epi32( m1[7], m1[15] );
-
-      m1[ 0] = _mm256_add_epi32( m2[ 0], m2[ 4] );
-      m1[ 1] = _mm256_add_epi32( m2[ 1], m2[ 5] );
-      m1[ 2] = _mm256_add_epi32( m2[ 2], m2[ 6] );
-      m1[ 3] = _mm256_add_epi32( m2[ 3], m2[ 7] );
-      m1[ 4] = _mm256_sub_epi32( m2[ 0], m2[ 4] );
-      m1[ 5] = _mm256_sub_epi32( m2[ 1], m2[ 5] );
-      m1[ 6] = _mm256_sub_epi32( m2[ 2], m2[ 6] );
-      m1[ 7] = _mm256_sub_epi32( m2[ 3], m2[ 7] );
-      m1[ 8] = _mm256_add_epi32( m2[ 8], m2[12] );
-      m1[ 9] = _mm256_add_epi32( m2[ 9], m2[13] );
-      m1[10] = _mm256_add_epi32( m2[10], m2[14] );
-      m1[11] = _mm256_add_epi32( m2[11], m2[15] );
-      m1[12] = _mm256_sub_epi32( m2[ 8], m2[12] );
-      m1[13] = _mm256_sub_epi32( m2[ 9], m2[13] );
-      m1[14] = _mm256_sub_epi32( m2[10], m2[14] );
-      m1[15] = _mm256_sub_epi32( m2[11], m2[15] );
-
-      m2[ 0] = _mm256_add_epi32( m1[ 0], m1[ 2] );
-      m2[ 1] = _mm256_add_epi32( m1[ 1], m1[ 3] );
-      m2[ 2] = _mm256_sub_epi32( m1[ 0], m1[ 2] );
-      m2[ 3] = _mm256_sub_epi32( m1[ 1], m1[ 3] );
-      m2[ 4] = _mm256_add_epi32( m1[ 4], m1[ 6] );
-      m2[ 5] = _mm256_add_epi32( m1[ 5], m1[ 7] );
-      m2[ 6] = _mm256_sub_epi32( m1[ 4], m1[ 6] );
-      m2[ 7] = _mm256_sub_epi32( m1[ 5], m1[ 7] );
-      m2[ 8] = _mm256_add_epi32( m1[ 8], m1[10] );
-      m2[ 9] = _mm256_add_epi32( m1[ 9], m1[11] );
-      m2[10] = _mm256_sub_epi32( m1[ 8], m1[10] );
-      m2[11] = _mm256_sub_epi32( m1[ 9], m1[11] );
-      m2[12] = _mm256_add_epi32( m1[12], m1[14] );
-      m2[13] = _mm256_add_epi32( m1[13], m1[15] );
-      m2[14] = _mm256_sub_epi32( m1[12], m1[14] );
-      m2[15] = _mm256_sub_epi32( m1[13], m1[15] );
-
-      m1[ 0] = _mm256_abs_epi32( _mm256_add_epi32( m2[ 0], m2[ 1] ) );
-      m1[ 1] = _mm256_abs_epi32( _mm256_sub_epi32( m2[ 0], m2[ 1] ) );
-      m1[ 2] = _mm256_abs_epi32( _mm256_add_epi32( m2[ 2], m2[ 3] ) );
-      m1[ 3] = _mm256_abs_epi32( _mm256_sub_epi32( m2[ 2], m2[ 3] ) );
-      m1[ 4] = _mm256_abs_epi32( _mm256_add_epi32( m2[ 4], m2[ 5] ) );
-      m1[ 5] = _mm256_abs_epi32( _mm256_sub_epi32( m2[ 4], m2[ 5] ) );
-      m1[ 6] = _mm256_abs_epi32( _mm256_add_epi32( m2[ 6], m2[ 7] ) );
-      m1[ 7] = _mm256_abs_epi32( _mm256_sub_epi32( m2[ 6], m2[ 7] ) );
-      m1[ 8] = _mm256_abs_epi32( _mm256_add_epi32( m2[ 8], m2[ 9] ) );
-      m1[ 9] = _mm256_abs_epi32( _mm256_sub_epi32( m2[ 8], m2[ 9] ) );
-      m1[10] = _mm256_abs_epi32( _mm256_add_epi32( m2[10], m2[11] ) );
-      m1[11] = _mm256_abs_epi32( _mm256_sub_epi32( m2[10], m2[11] ) );
-      m1[12] = _mm256_abs_epi32( _mm256_add_epi32( m2[12], m2[13] ) );
-      m1[13] = _mm256_abs_epi32( _mm256_sub_epi32( m2[12], m2[13] ) );
-      m1[14] = _mm256_abs_epi32( _mm256_add_epi32( m2[14], m2[15] ) );
-      m1[15] = _mm256_abs_epi32( _mm256_sub_epi32( m2[14], m2[15] ) );
-    }
-
-    uint32_t absDc = _mm_cvtsi128_si32( _mm256_castsi256_si128( m1[0] ) );
-
-    // sum up
-    m1[ 0] = _mm256_add_epi32( m1[ 0], m1[ 1] );
-    m1[ 2] = _mm256_add_epi32( m1[ 2], m1[ 3] );
-    m1[ 4] = _mm256_add_epi32( m1[ 4], m1[ 5] );
-    m1[ 6] = _mm256_add_epi32( m1[ 6], m1[ 7] );
-    m1[ 8] = _mm256_add_epi32( m1[ 8], m1[ 9] );
-    m1[10] = _mm256_add_epi32( m1[10], m1[11] );
-    m1[12] = _mm256_add_epi32( m1[12], m1[13] );
-    m1[14] = _mm256_add_epi32( m1[14], m1[15] );
-
-    m1[ 0] = _mm256_add_epi32( m1[ 0], m1[ 2] );
-    m1[ 4] = _mm256_add_epi32( m1[ 4], m1[ 6] );
-    m1[ 8] = _mm256_add_epi32( m1[ 8], m1[10] );
-    m1[12] = _mm256_add_epi32( m1[12], m1[14] );
-
-    m1[0] = _mm256_add_epi32( m1[0], m1[ 4] );
-    m1[8] = _mm256_add_epi32( m1[8], m1[12] );
-
-    __m256i iSum = _mm256_add_epi32( m1[0], m1[8] );
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-    iSum = _mm256_add_epi32( iSum, _mm256_permute2x128_si256( iSum, iSum, 0x11 ) );
-
-    sad = _mm_cvtsi128_si32( _mm256_castsi256_si128( iSum ) );
-    
-    sad -= absDc;
-    sad += absDc >> 2;
-    sad = (uint32_t)(sad / sqrt(16.0 * 8) * 2);
+    rows[k] = _mm256_sub_epi16( _mm256_loadu_si256( ( const __m256i* ) &piOrg[k * iStrideOrg] ),
+                                _mm256_loadu_si256( ( const __m256i* ) &piCur[k * iStrideCur] ) );
   }
+  sad = xCalcHAD16x8Lanes_AVX2( rows );
 
 #endif //USE_AVX2
 
@@ -2314,244 +2001,217 @@ static uint32_t xCalcHAD8x16_AVX2( const Pel* piOrg, const Pel* piCur, const int
   uint32_t sad = 0;
 
 #ifdef USE_AVX2
-  __m256i m1[16], m2[16];
+  CHECK( iBitDepth > 10, "Only bitdepths up to 10 supported!" );
 
+  __m256i rows[8];
+  for( int k = 0; k < 8; k++ )
   {
-    {
-      for( int k = 0; k < 16; k++ )
-      {
-        __m256i r0 = _mm256_cvtepi16_epi32( _mm_loadu_si128( (__m128i*)piOrg ) );
-        __m256i r1 = _mm256_cvtepi16_epi32( _mm_loadu_si128( (__m128i*)piCur ) );
-        m1[k] = _mm256_sub_epi32( r0, r1 );
-        piCur += iStrideCur;
-        piOrg += iStrideOrg;
-      }
-    }
-
-    // vertical
-
-    m2[ 0] = _mm256_add_epi32( m1[0], m1[ 8] );
-    m2[ 1] = _mm256_add_epi32( m1[1], m1[ 9] );
-    m2[ 2] = _mm256_add_epi32( m1[2], m1[10] );
-    m2[ 3] = _mm256_add_epi32( m1[3], m1[11] );
-    m2[ 4] = _mm256_add_epi32( m1[4], m1[12] );
-    m2[ 5] = _mm256_add_epi32( m1[5], m1[13] );
-    m2[ 6] = _mm256_add_epi32( m1[6], m1[14] );
-    m2[ 7] = _mm256_add_epi32( m1[7], m1[15] );
-    m2[ 8] = _mm256_sub_epi32( m1[0], m1[ 8] );
-    m2[ 9] = _mm256_sub_epi32( m1[1], m1[ 9] );
-    m2[10] = _mm256_sub_epi32( m1[2], m1[10] );
-    m2[11] = _mm256_sub_epi32( m1[3], m1[11] );
-    m2[12] = _mm256_sub_epi32( m1[4], m1[12] );
-    m2[13] = _mm256_sub_epi32( m1[5], m1[13] );
-    m2[14] = _mm256_sub_epi32( m1[6], m1[14] );
-    m2[15] = _mm256_sub_epi32( m1[7], m1[15] );
-
-    m1[ 0] = _mm256_add_epi32( m2[ 0], m2[ 4] );
-    m1[ 1] = _mm256_add_epi32( m2[ 1], m2[ 5] );
-    m1[ 2] = _mm256_add_epi32( m2[ 2], m2[ 6] );
-    m1[ 3] = _mm256_add_epi32( m2[ 3], m2[ 7] );
-    m1[ 4] = _mm256_sub_epi32( m2[ 0], m2[ 4] );
-    m1[ 5] = _mm256_sub_epi32( m2[ 1], m2[ 5] );
-    m1[ 6] = _mm256_sub_epi32( m2[ 2], m2[ 6] );
-    m1[ 7] = _mm256_sub_epi32( m2[ 3], m2[ 7] );
-    m1[ 8] = _mm256_add_epi32( m2[ 8], m2[12] );
-    m1[ 9] = _mm256_add_epi32( m2[ 9], m2[13] );
-    m1[10] = _mm256_add_epi32( m2[10], m2[14] );
-    m1[11] = _mm256_add_epi32( m2[11], m2[15] );
-    m1[12] = _mm256_sub_epi32( m2[ 8], m2[12] );
-    m1[13] = _mm256_sub_epi32( m2[ 9], m2[13] );
-    m1[14] = _mm256_sub_epi32( m2[10], m2[14] );
-    m1[15] = _mm256_sub_epi32( m2[11], m2[15] );
-
-    m2[ 0] = _mm256_add_epi32( m1[ 0], m1[ 2] );
-    m2[ 1] = _mm256_add_epi32( m1[ 1], m1[ 3] );
-    m2[ 2] = _mm256_sub_epi32( m1[ 0], m1[ 2] );
-    m2[ 3] = _mm256_sub_epi32( m1[ 1], m1[ 3] );
-    m2[ 4] = _mm256_add_epi32( m1[ 4], m1[ 6] );
-    m2[ 5] = _mm256_add_epi32( m1[ 5], m1[ 7] );
-    m2[ 6] = _mm256_sub_epi32( m1[ 4], m1[ 6] );
-    m2[ 7] = _mm256_sub_epi32( m1[ 5], m1[ 7] );
-    m2[ 8] = _mm256_add_epi32( m1[ 8], m1[10] );
-    m2[ 9] = _mm256_add_epi32( m1[ 9], m1[11] );
-    m2[10] = _mm256_sub_epi32( m1[ 8], m1[10] );
-    m2[11] = _mm256_sub_epi32( m1[ 9], m1[11] );
-    m2[12] = _mm256_add_epi32( m1[12], m1[14] );
-    m2[13] = _mm256_add_epi32( m1[13], m1[15] );
-    m2[14] = _mm256_sub_epi32( m1[12], m1[14] );
-    m2[15] = _mm256_sub_epi32( m1[13], m1[15] );
-
-    m1[ 0] = _mm256_add_epi32( m2[ 0], m2[ 1] );
-    m1[ 1] = _mm256_sub_epi32( m2[ 0], m2[ 1] );
-    m1[ 2] = _mm256_add_epi32( m2[ 2], m2[ 3] );
-    m1[ 3] = _mm256_sub_epi32( m2[ 2], m2[ 3] );
-    m1[ 4] = _mm256_add_epi32( m2[ 4], m2[ 5] );
-    m1[ 5] = _mm256_sub_epi32( m2[ 4], m2[ 5] );
-    m1[ 6] = _mm256_add_epi32( m2[ 6], m2[ 7] );
-    m1[ 7] = _mm256_sub_epi32( m2[ 6], m2[ 7] );
-    m1[ 8] = _mm256_add_epi32( m2[ 8], m2[ 9] );
-    m1[ 9] = _mm256_sub_epi32( m2[ 8], m2[ 9] );
-    m1[10] = _mm256_add_epi32( m2[10], m2[11] );
-    m1[11] = _mm256_sub_epi32( m2[10], m2[11] );
-    m1[12] = _mm256_add_epi32( m2[12], m2[13] );
-    m1[13] = _mm256_sub_epi32( m2[12], m2[13] );
-    m1[14] = _mm256_add_epi32( m2[14], m2[15] );
-    m1[15] = _mm256_sub_epi32( m2[14], m2[15] );
-
-    // transpose
-    #define perm_unpacklo_epi128 ( ( 0 << 0 ) + ( 2 << 4 ) )
-    #define perm_unpackhi_epi128 ( ( 1 << 0 ) + ( 3 << 4 ) )
-
-    // 1. 8x8
-    m2[0] = _mm256_unpacklo_epi32( m1[0], m1[1] );
-    m2[1] = _mm256_unpacklo_epi32( m1[2], m1[3] );
-    m2[2] = _mm256_unpacklo_epi32( m1[4], m1[5] );
-    m2[3] = _mm256_unpacklo_epi32( m1[6], m1[7] );
-    m2[4] = _mm256_unpackhi_epi32( m1[0], m1[1] );
-    m2[5] = _mm256_unpackhi_epi32( m1[2], m1[3] );
-    m2[6] = _mm256_unpackhi_epi32( m1[4], m1[5] );
-    m2[7] = _mm256_unpackhi_epi32( m1[6], m1[7] );
-
-    m1[0] = _mm256_unpacklo_epi64( m2[0], m2[1] );
-    m1[1] = _mm256_unpackhi_epi64( m2[0], m2[1] );
-    m1[2] = _mm256_unpacklo_epi64( m2[2], m2[3] );
-    m1[3] = _mm256_unpackhi_epi64( m2[2], m2[3] );
-    m1[4] = _mm256_unpacklo_epi64( m2[4], m2[5] );
-    m1[5] = _mm256_unpackhi_epi64( m2[4], m2[5] );
-    m1[6] = _mm256_unpacklo_epi64( m2[6], m2[7] );
-    m1[7] = _mm256_unpackhi_epi64( m2[6], m2[7] );
-
-    m2[0] = _mm256_permute2x128_si256( m1[0], m1[2], perm_unpacklo_epi128 );
-    m2[1] = _mm256_permute2x128_si256( m1[0], m1[2], perm_unpackhi_epi128 );
-    m2[2] = _mm256_permute2x128_si256( m1[1], m1[3], perm_unpacklo_epi128 );
-    m2[3] = _mm256_permute2x128_si256( m1[1], m1[3], perm_unpackhi_epi128 );
-    m2[4] = _mm256_permute2x128_si256( m1[4], m1[6], perm_unpacklo_epi128 );
-    m2[5] = _mm256_permute2x128_si256( m1[4], m1[6], perm_unpackhi_epi128 );
-    m2[6] = _mm256_permute2x128_si256( m1[5], m1[7], perm_unpacklo_epi128 );
-    m2[7] = _mm256_permute2x128_si256( m1[5], m1[7], perm_unpackhi_epi128 );
-
-    // 2. 8x8
-    m2[0+8] = _mm256_unpacklo_epi32( m1[0+8], m1[1+8] );
-    m2[1+8] = _mm256_unpacklo_epi32( m1[2+8], m1[3+8] );
-    m2[2+8] = _mm256_unpacklo_epi32( m1[4+8], m1[5+8] );
-    m2[3+8] = _mm256_unpacklo_epi32( m1[6+8], m1[7+8] );
-    m2[4+8] = _mm256_unpackhi_epi32( m1[0+8], m1[1+8] );
-    m2[5+8] = _mm256_unpackhi_epi32( m1[2+8], m1[3+8] );
-    m2[6+8] = _mm256_unpackhi_epi32( m1[4+8], m1[5+8] );
-    m2[7+8] = _mm256_unpackhi_epi32( m1[6+8], m1[7+8] );
-
-    m1[0+8] = _mm256_unpacklo_epi64( m2[0+8], m2[1+8] );
-    m1[1+8] = _mm256_unpackhi_epi64( m2[0+8], m2[1+8] );
-    m1[2+8] = _mm256_unpacklo_epi64( m2[2+8], m2[3+8] );
-    m1[3+8] = _mm256_unpackhi_epi64( m2[2+8], m2[3+8] );
-    m1[4+8] = _mm256_unpacklo_epi64( m2[4+8], m2[5+8] );
-    m1[5+8] = _mm256_unpackhi_epi64( m2[4+8], m2[5+8] );
-    m1[6+8] = _mm256_unpacklo_epi64( m2[6+8], m2[7+8] );
-    m1[7+8] = _mm256_unpackhi_epi64( m2[6+8], m2[7+8] );
-
-    m2[0+8] = _mm256_permute2x128_si256( m1[0+8], m1[2+8], perm_unpacklo_epi128 );
-    m2[1+8] = _mm256_permute2x128_si256( m1[0+8], m1[2+8], perm_unpackhi_epi128 );
-    m2[2+8] = _mm256_permute2x128_si256( m1[1+8], m1[3+8], perm_unpacklo_epi128 );
-    m2[3+8] = _mm256_permute2x128_si256( m1[1+8], m1[3+8], perm_unpackhi_epi128 );
-    m2[4+8] = _mm256_permute2x128_si256( m1[4+8], m1[6+8], perm_unpacklo_epi128 );
-    m2[5+8] = _mm256_permute2x128_si256( m1[4+8], m1[6+8], perm_unpackhi_epi128 );
-    m2[6+8] = _mm256_permute2x128_si256( m1[5+8], m1[7+8], perm_unpacklo_epi128 );
-    m2[7+8] = _mm256_permute2x128_si256( m1[5+8], m1[7+8], perm_unpackhi_epi128 );
-    
-    #undef perm_unpacklo_epi128    
-    #undef perm_unpackhi_epi128
-
-    // horizontal
-    m1[0] = _mm256_add_epi32( m2[0], m2[4] );
-    m1[1] = _mm256_add_epi32( m2[1], m2[5] );
-    m1[2] = _mm256_add_epi32( m2[2], m2[6] );
-    m1[3] = _mm256_add_epi32( m2[3], m2[7] );
-    m1[4] = _mm256_sub_epi32( m2[0], m2[4] );
-    m1[5] = _mm256_sub_epi32( m2[1], m2[5] );
-    m1[6] = _mm256_sub_epi32( m2[2], m2[6] );
-    m1[7] = _mm256_sub_epi32( m2[3], m2[7] );
-
-    m2[0] = _mm256_add_epi32( m1[0], m1[2] );
-    m2[1] = _mm256_add_epi32( m1[1], m1[3] );
-    m2[2] = _mm256_sub_epi32( m1[0], m1[2] );
-    m2[3] = _mm256_sub_epi32( m1[1], m1[3] );
-    m2[4] = _mm256_add_epi32( m1[4], m1[6] );
-    m2[5] = _mm256_add_epi32( m1[5], m1[7] );
-    m2[6] = _mm256_sub_epi32( m1[4], m1[6] );
-    m2[7] = _mm256_sub_epi32( m1[5], m1[7] );
-
-    m1[0] = _mm256_abs_epi32( _mm256_add_epi32( m2[0], m2[1] ) );
-    m1[1] = _mm256_abs_epi32( _mm256_sub_epi32( m2[0], m2[1] ) );
-    m1[2] = _mm256_abs_epi32( _mm256_add_epi32( m2[2], m2[3] ) );
-    m1[3] = _mm256_abs_epi32( _mm256_sub_epi32( m2[2], m2[3] ) );
-    m1[4] = _mm256_abs_epi32( _mm256_add_epi32( m2[4], m2[5] ) );
-    m1[5] = _mm256_abs_epi32( _mm256_sub_epi32( m2[4], m2[5] ) );
-    m1[6] = _mm256_abs_epi32( _mm256_add_epi32( m2[6], m2[7] ) );
-    m1[7] = _mm256_abs_epi32( _mm256_sub_epi32( m2[6], m2[7] ) );
-
-    int absDc = _mm_cvtsi128_si32( _mm256_castsi256_si128( m1[0] ) );
-
-    m1[0 + 8] = _mm256_add_epi32( m2[0 + 8], m2[4 + 8] );
-    m1[1 + 8] = _mm256_add_epi32( m2[1 + 8], m2[5 + 8] );
-    m1[2 + 8] = _mm256_add_epi32( m2[2 + 8], m2[6 + 8] );
-    m1[3 + 8] = _mm256_add_epi32( m2[3 + 8], m2[7 + 8] );
-    m1[4 + 8] = _mm256_sub_epi32( m2[0 + 8], m2[4 + 8] );
-    m1[5 + 8] = _mm256_sub_epi32( m2[1 + 8], m2[5 + 8] );
-    m1[6 + 8] = _mm256_sub_epi32( m2[2 + 8], m2[6 + 8] );
-    m1[7 + 8] = _mm256_sub_epi32( m2[3 + 8], m2[7 + 8] );
-
-    m2[0 + 8] = _mm256_add_epi32( m1[0 + 8], m1[2 + 8] );
-    m2[1 + 8] = _mm256_add_epi32( m1[1 + 8], m1[3 + 8] );
-    m2[2 + 8] = _mm256_sub_epi32( m1[0 + 8], m1[2 + 8] );
-    m2[3 + 8] = _mm256_sub_epi32( m1[1 + 8], m1[3 + 8] );
-    m2[4 + 8] = _mm256_add_epi32( m1[4 + 8], m1[6 + 8] );
-    m2[5 + 8] = _mm256_add_epi32( m1[5 + 8], m1[7 + 8] );
-    m2[6 + 8] = _mm256_sub_epi32( m1[4 + 8], m1[6 + 8] );
-    m2[7 + 8] = _mm256_sub_epi32( m1[5 + 8], m1[7 + 8] );
-
-    m1[0 + 8] = _mm256_abs_epi32( _mm256_add_epi32( m2[0 + 8], m2[1 + 8] ) );
-    m1[1 + 8] = _mm256_abs_epi32( _mm256_sub_epi32( m2[0 + 8], m2[1 + 8] ) );
-    m1[2 + 8] = _mm256_abs_epi32( _mm256_add_epi32( m2[2 + 8], m2[3 + 8] ) );
-    m1[3 + 8] = _mm256_abs_epi32( _mm256_sub_epi32( m2[2 + 8], m2[3 + 8] ) );
-    m1[4 + 8] = _mm256_abs_epi32( _mm256_add_epi32( m2[4 + 8], m2[5 + 8] ) );
-    m1[5 + 8] = _mm256_abs_epi32( _mm256_sub_epi32( m2[4 + 8], m2[5 + 8] ) );
-    m1[6 + 8] = _mm256_abs_epi32( _mm256_add_epi32( m2[6 + 8], m2[7 + 8] ) );
-    m1[7 + 8] = _mm256_abs_epi32( _mm256_sub_epi32( m2[6 + 8], m2[7 + 8] ) );
-
-    // sum up
-    m1[0] = _mm256_add_epi32( m1[0], m1[1] );
-    m1[1] = _mm256_add_epi32( m1[2], m1[3] );
-    m1[2] = _mm256_add_epi32( m1[4], m1[5] );
-    m1[3] = _mm256_add_epi32( m1[6], m1[7] );
-    m1[4] = _mm256_add_epi32( m1[8], m1[9] );
-    m1[5] = _mm256_add_epi32( m1[10], m1[11] );
-    m1[6] = _mm256_add_epi32( m1[12], m1[13] );
-    m1[7] = _mm256_add_epi32( m1[14], m1[15] );
-
-    // sum up
-    m1[ 0] = _mm256_add_epi32( m1[ 0], m1[ 1] );
-    m1[ 1] = _mm256_add_epi32( m1[ 2], m1[ 3] );
-    m1[ 2] = _mm256_add_epi32( m1[ 4], m1[ 5] );
-    m1[ 3] = _mm256_add_epi32( m1[ 6], m1[ 7] );
-
-    m1[ 0] = _mm256_add_epi32( m1[ 0], m1[ 1] );
-    m1[ 1] = _mm256_add_epi32( m1[ 2], m1[ 3] );
-
-    __m256i iSum = _mm256_add_epi32( m1[0], m1[1] );
-
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-    iSum = _mm256_hadd_epi32( iSum, iSum );
-    iSum = _mm256_add_epi32( iSum, _mm256_permute2x128_si256( iSum, iSum, 0x11 ) );
-
-    int sad2 = _mm_cvtsi128_si32( _mm256_castsi256_si128( iSum ) );
-    sad2 -= absDc;
-    sad2 += absDc >> 2;
-    sad = (uint32_t)(sad2 / sqrt(16.0 * 8) * 2);
+    const __m128i orgK  = _mm_loadu_si128( ( const __m128i* ) &piOrg[ k      * iStrideOrg] );
+    const __m128i orgK8 = _mm_loadu_si128( ( const __m128i* ) &piOrg[( k + 8 ) * iStrideOrg] );
+    const __m128i curK  = _mm_loadu_si128( ( const __m128i* ) &piCur[ k      * iStrideCur] );
+    const __m128i curK8 = _mm_loadu_si128( ( const __m128i* ) &piCur[( k + 8 ) * iStrideCur] );
+    rows[k] = _mm256_sub_epi16( _mm256_inserti128_si256( _mm256_castsi128_si256( orgK ), orgK8, 1 ),
+                                _mm256_inserti128_si256( _mm256_castsi128_si256( curK ), curK8, 1 ) );
   }
+  sad = xCalcHAD16x8Lanes_AVX2( rows );
 
 #endif //USE_AVX2
 
   return (sad);
+}
+
+#ifdef USE_AVX2
+// The 8x4, 4x8 and 8x8 kernels below hold their whole block in two or four registers, two or four rows per register.
+// The butterfly stages between values of one register are a shuffle, a sign change and an add. Four stages run on
+// 16-bit values (see the bound above), and the last stage is never computed: |a + b| + |a - b| = 2 * max( |a|, |b| ).
+
+// The rows y and y + 1 of org - cur of a block 8 wide, one row per 128-bit lane.
+static inline __m256i xResidualRows8x2_AVX2( const Pel* piOrg, const Pel* piCur, const int iStrideOrg, const int iStrideCur )
+{
+  const __m256i org = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) piOrg ) ),
+                                               _mm_loadu_si128( ( const __m128i* ) ( piOrg + iStrideOrg ) ), 1 );
+  const __m256i cur = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) piCur ) ),
+                                               _mm_loadu_si128( ( const __m128i* ) ( piCur + iStrideCur ) ), 1 );
+  return _mm256_sub_epi16( org, cur );
+}
+
+// The rows y to y + 3 of org - cur of a block 4 wide: rows y and y + 1 in the low lane, y + 2 and y + 3 in the high lane.
+static inline __m256i xResidualRows4x4_AVX2( const Pel* piOrg, const Pel* piCur, const int iStrideOrg, const int iStrideCur )
+{
+  auto loadRows = []( const Pel* p, const int stride )
+  {
+    const __m128i rows01 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) p ),
+                                               _vv_loadl_epi64( ( const __m128i* ) ( p + stride ) ) );
+    const __m128i rows23 = _mm_unpacklo_epi64( _vv_loadl_epi64( ( const __m128i* ) ( p + 2 * stride ) ),
+                                               _vv_loadl_epi64( ( const __m128i* ) ( p + 3 * stride ) ) );
+    return _mm256_inserti128_si256( _mm256_castsi128_si256( rows01 ), rows23, 1 );
+  };
+  return _mm256_sub_epi16( loadRows( piOrg, iStrideOrg ), loadRows( piCur, iStrideCur ) );
+}
+
+// The butterfly stage between the two 128-bit lanes: the low lane becomes low + high, the high lane low - high.
+static inline __m256i xHadamardLaneStage16_AVX2( const __m256i x )
+{
+  const __m256i negateHighLane = _mm256_setr_epi16( 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1 );
+  return _mm256_add_epi16( _mm256_permute2x128_si256( x, x, 0x01 ), _mm256_sign_epi16( x, negateHighLane ) );
+}
+
+// The butterfly stage between the two 64-bit halves of each lane: the low half becomes low + high, the high half
+// low - high.
+static inline __m256i xHadamardHalfStage16_AVX2( const __m256i x )
+{
+  const __m256i negateHighHalves = _mm256_setr_epi16( 1, 1, 1, 1, -1, -1, -1, -1, 1, 1, 1, 1, -1, -1, -1, -1 );
+  return _mm256_add_epi16( _mm256_shuffle_epi32( x, 0x4E ), _mm256_sign_epi16( x, negateHighHalves ) );
+}
+
+// The butterfly stage between neighbouring 32-bit pairs of 16-bit values: values 0 and 1 become their sums with
+// values 2 and 3, values 2 and 3 the differences, and so on.
+static inline __m256i xHadamardPairStage16_AVX2( const __m256i x )
+{
+  const __m256i negateOddPairs = _mm256_setr_epi16( 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1, 1, 1, -1, -1 );
+  return _mm256_add_epi16( _mm256_shuffle_epi32( x, 0xB1 ), _mm256_sign_epi16( x, negateOddPairs ) );
+}
+
+// The sum of absolute values after a last butterfly stage between neighbouring 16-bit values, as 32-bit partial sums:
+// each pair's max( |a|, |b| ) is in both of its values, so the pair adds 2 * max( |a|, |b| ).
+static inline __m256i xSumAbsAfterNeighbourStage16_AVX2( const __m256i x )
+{
+  const __m256i swapNeighbours = _mm256_setr_epi8( 2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13,
+                                                   2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13 );
+  const __m256i absX   = _mm256_abs_epi16( x );
+  const __m256i maxAbs = _mm256_max_epi16( absX, _mm256_shuffle_epi8( absX, swapNeighbours ) );
+  return _mm256_madd_epi16( maxAbs, _mm256_set1_epi16( 1 ) );
+}
+
+// The same on 32-bit values: each pair's max( |a|, |b| ) in both of its values.
+static inline __m256i xMaxAbsOfNeighbours32_AVX2( const __m256i x )
+{
+  const __m256i absX = _mm256_abs_epi32( x );
+  return _mm256_max_epi32( absX, _mm256_shuffle_epi32( absX, 0xB1 ) );
+}
+
+static inline uint32_t xSumOfValues32_AVX2( const __m256i x )
+{
+  __m128i sum = _mm_add_epi32( _mm256_castsi256_si128( x ), _mm256_extracti128_si256( x, 1 ) );
+  sum = _mm_add_epi32( sum, _mm_shuffle_epi32( sum, 0x4E ) );
+  sum = _mm_add_epi32( sum, _mm_shuffle_epi32( sum, 0xB1 ) );
+  return _mm_cvtsi128_si32( sum );
+}
+
+// The absolute DC coefficient when the first two 16-bit values of x are the last stage's DC pair.
+static inline uint32_t xAbsDcOfFirstPair16_AVX2( const __m256i x )
+{
+  const int pair = _mm_cvtsi128_si32( _mm256_castsi256_si128( x ) );
+  return abs( ( int16_t ) pair + ( int16_t ) ( pair >> 16 ) );
+}
+
+// The 8x4 and 4x8 SATDs, normalized as xCalcHAD8x4_SSE and xCalcHAD4x8_SSE do.
+static inline uint32_t xNormalizedHAD32Samples( uint32_t sad, const uint32_t absDc )
+{
+  sad -= absDc;
+  sad += absDc >> 2;
+  return xScaleHAD( sad, HAD_SCALE_8x4_MULT );
+}
+#endif //USE_AVX2
+
+static uint32_t xCalcHAD8x4_AVX2( const Pel* piOrg, const Pel* piCur, const int iStrideOrg, const int iStrideCur )
+{
+  uint32_t sad = 0;
+
+#ifdef USE_AVX2
+  const __m256i rows01 = xResidualRows8x2_AVX2( piOrg, piCur, iStrideOrg, iStrideCur );
+  const __m256i rows23 = xResidualRows8x2_AVX2( piOrg + 2 * iStrideOrg, piCur + 2 * iStrideCur, iStrideOrg, iStrideCur );
+
+  // the vertical transform: the stage between the registers (rows k and k + 2), then the one between the lanes (rows
+  // k and k + 1); then two horizontal stages, and the last one folded into the sum
+  __m256i sum = xHadamardLaneStage16_AVX2( _mm256_add_epi16( rows01, rows23 ) );
+  __m256i dif = xHadamardLaneStage16_AVX2( _mm256_sub_epi16( rows01, rows23 ) );
+  sum = xHadamardPairStage16_AVX2( xHadamardHalfStage16_AVX2( sum ) );
+  dif = xHadamardPairStage16_AVX2( xHadamardHalfStage16_AVX2( dif ) );
+
+  sad = xSumOfValues32_AVX2( _mm256_add_epi32( xSumAbsAfterNeighbourStage16_AVX2( sum ),
+                                               xSumAbsAfterNeighbourStage16_AVX2( dif ) ) );
+  sad = xNormalizedHAD32Samples( sad, xAbsDcOfFirstPair16_AVX2( sum ) );
+
+#endif //USE_AVX2
+
+  return sad;
+}
+
+static uint32_t xCalcHAD4x8_AVX2( const Pel* piOrg, const Pel* piCur, const int iStrideOrg, const int iStrideCur )
+{
+  uint32_t sad = 0;
+
+#ifdef USE_AVX2
+  const __m256i rows0to3 = xResidualRows4x4_AVX2( piOrg, piCur, iStrideOrg, iStrideCur );
+  const __m256i rows4to7 = xResidualRows4x4_AVX2( piOrg + 4 * iStrideOrg, piCur + 4 * iStrideCur, iStrideOrg, iStrideCur );
+
+  // the vertical transform: the stages between the registers (rows k and k + 4), between the lanes (k and k + 2) and
+  // between the halves (k and k + 1); then one horizontal stage, and the last one folded into the sum
+  __m256i sum = xHadamardHalfStage16_AVX2( xHadamardLaneStage16_AVX2( _mm256_add_epi16( rows0to3, rows4to7 ) ) );
+  __m256i dif = xHadamardHalfStage16_AVX2( xHadamardLaneStage16_AVX2( _mm256_sub_epi16( rows0to3, rows4to7 ) ) );
+  sum = xHadamardPairStage16_AVX2( sum );
+  dif = xHadamardPairStage16_AVX2( dif );
+
+  sad = xSumOfValues32_AVX2( _mm256_add_epi32( xSumAbsAfterNeighbourStage16_AVX2( sum ),
+                                               xSumAbsAfterNeighbourStage16_AVX2( dif ) ) );
+  sad = xNormalizedHAD32Samples( sad, xAbsDcOfFirstPair16_AVX2( sum ) );
+
+#endif //USE_AVX2
+
+  return sad;
+}
+
+static uint32_t xCalcHAD8x8_AVX2( const Pel* piOrg, const Pel* piCur, const int iStrideOrg, const int iStrideCur )
+{
+  uint32_t sad = 0;
+
+#ifdef USE_AVX2
+  // r[k] holds the rows 2k and 2k + 1
+  __m256i r[4];
+  for( int k = 0; k < 4; k++ )
+  {
+    r[k] = xResidualRows8x2_AVX2( piOrg + 2 * k * iStrideOrg, piCur + 2 * k * iStrideCur, iStrideOrg, iStrideCur );
+  }
+
+  // the vertical transform: the stages between the registers (rows k and k + 4, then k and k + 2), then the one
+  // between the lanes (k and k + 1); then the first horizontal stage, between the halves
+  const __m256i sum02 = _mm256_add_epi16( r[0], r[2] );
+  const __m256i sum13 = _mm256_add_epi16( r[1], r[3] );
+  const __m256i dif02 = _mm256_sub_epi16( r[0], r[2] );
+  const __m256i dif13 = _mm256_sub_epi16( r[1], r[3] );
+  r[0] = _mm256_add_epi16( sum02, sum13 );
+  r[1] = _mm256_sub_epi16( sum02, sum13 );
+  r[2] = _mm256_add_epi16( dif02, dif13 );
+  r[3] = _mm256_sub_epi16( dif02, dif13 );
+
+  // the fifth stage, between 16-bit neighbours, as the sums and differences of madd, which are 32-bit; the last
+  // stage, between their 32-bit neighbours, folded into the sum
+  const __m256i plus      = _mm256_set1_epi16( 1 );
+  const __m256i plusMinus = _mm256_setr_epi16( 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1, 1, -1 );
+  __m256i absSum = _mm256_setzero_si256();
+  uint32_t absDc = 0;
+  for( int k = 0; k < 4; k++ )
+  {
+    const __m256i x    = xHadamardHalfStage16_AVX2( xHadamardLaneStage16_AVX2( r[k] ) );
+    const __m256i sums = _mm256_madd_epi16( x, plus );
+    const __m256i difs = _mm256_madd_epi16( x, plusMinus );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( sums ) );
+    absSum = _mm256_add_epi32( absSum, xMaxAbsOfNeighbours32_AVX2( difs ) );
+    if( k == 0 )
+    {
+      absDc = abs( _mm_cvtsi128_si32( _mm256_castsi256_si128( sums ) ) + _mm256_extract_epi32( sums, 1 ) );
+    }
+  }
+
+  sad = xSumOfValues32_AVX2( absSum );
+  sad -= absDc;
+  sad += absDc >> 2;
+  sad = ( ( sad + 2 ) >> 2 );   // as xCalcHAD8x8_SSE
+
+#endif //USE_AVX2
+
+  return sad;
 }
 
 template<X86_VEXT vext >
@@ -2768,7 +2428,10 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
     {
       for( x = 0; x < iCols; x += 8 )
       {
-        uiSum += xCalcHAD8x4_SSE( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur, iBitDepth );
+        if( vext >= AVX2 && iBitDepth <= 10 )
+          uiSum += xCalcHAD8x4_AVX2( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur );
+        else
+          uiSum += xCalcHAD8x4_SSE( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur, iBitDepth );
       }
       piOrg += 4*iStrideOrg;
       piCur += 4*iStrideCur;
@@ -2780,7 +2443,10 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
     {
       for( x = 0; x < iCols; x += 4 )
       {
-        uiSum += xCalcHAD4x8_SSE( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur, iBitDepth );
+        if( vext >= AVX2 && iBitDepth <= 10 )
+          uiSum += xCalcHAD4x8_AVX2( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur );
+        else
+          uiSum += xCalcHAD4x8_SSE( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur, iBitDepth );
       }
       piOrg += 8*iStrideOrg;
       piCur += 8*iStrideCur;
@@ -2828,7 +2494,10 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
     {
       for( x = 0; x < iCols; x += 8 )
       {
-        uiSum += xCalcHAD8x8_SSE( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur, iBitDepth );
+        if( vext >= AVX2 && iBitDepth <= 10 )
+          uiSum += xCalcHAD8x8_AVX2( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur );
+        else
+          uiSum += xCalcHAD8x8_SSE( &piOrg[x], &piCur[x], iStrideOrg, iStrideCur, iBitDepth );
       }
       piOrg += 8*iStrideOrg;
       piCur += 8*iStrideCur;
@@ -3373,6 +3042,152 @@ void RdCost::xGetSADX5_16xN_SIMD_X86(const DistParam& rcDtParam, Distortion* cos
     xGetSADX5_16xN_SIMDImp_X86<vext, false>(rcDtParam, cost);
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// IBC block vector bits (RdCost::getBitsMultiplePredsIBC) for a line of vectors ( x0 + i * xStep, y ). The bits of a
+// vector difference component val are 2 * floorLog2( u ) + 1 with u = val > 0 ? 2 * val : 1 - 2 * val. floorLog2 is
+// read from the exponent of the float conversion of u, which is exact for u < 2^24, i.e. for differences of up to 22
+// bits, more than the 18 bits of an Mv component.
+// ---------------------------------------------------------------------------------------------------------------------
+
+// internal linkage: this header is compiled once per instruction set, and the copies must not be merged by the linker
+namespace
+{
+// the 32-bit lane operations of the block vector bits, for 4 and 8 lanes
+struct BvOps128
+{
+  typedef __m128i V;
+  static const int lanes = 4;
+  static V    set1  ( int v )                     { return _mm_set1_epi32( v ); }
+  static V    lane  ()                            { return _mm_setr_epi32( 0, 1, 2, 3 ); }
+  static V    add   ( V a, V b )                  { return _mm_add_epi32( a, b ); }
+  static V    sub   ( V a, V b )                  { return _mm_sub_epi32( a, b ); }
+  static V    mul   ( V a, V b )                  { return _mm_mullo_epi32( a, b ); }
+  static V    abs   ( V a )                       { return _mm_abs_epi32( a ); }
+  static V    gt    ( V a, V b )                  { return _mm_cmpgt_epi32( a, b ); }
+  static V    eq    ( V a, V b )                  { return _mm_cmpeq_epi32( a, b ); }
+  static V    andV  ( V a, V b )                  { return _mm_and_si128( a, b ); }
+  static V    minU  ( V a, V b )                  { return _mm_min_epu32( a, b ); }
+  static V    sra2  ( V a )                       { return _mm_srai_epi32( a, 2 ); }
+  static V    select( V mask, V ifSet, V ifNot )  { return _mm_blendv_epi8( ifNot, ifSet, mask ); }
+  static V    floatExponent( V u )                { return _mm_srli_epi32( _mm_castps_si128( _mm_cvtepi32_ps( u ) ), 23 ); }
+  static void store ( unsigned* p, V a )          { _mm_storeu_si128( ( __m128i* ) p, a ); }
+};
+
+#if USE_AVX2
+struct BvOps256
+{
+  typedef __m256i V;
+  static const int lanes = 8;
+  static V    set1  ( int v )                     { return _mm256_set1_epi32( v ); }
+  static V    lane  ()                            { return _mm256_setr_epi32( 0, 1, 2, 3, 4, 5, 6, 7 ); }
+  static V    add   ( V a, V b )                  { return _mm256_add_epi32( a, b ); }
+  static V    sub   ( V a, V b )                  { return _mm256_sub_epi32( a, b ); }
+  static V    mul   ( V a, V b )                  { return _mm256_mullo_epi32( a, b ); }
+  static V    abs   ( V a )                       { return _mm256_abs_epi32( a ); }
+  static V    gt    ( V a, V b )                  { return _mm256_cmpgt_epi32( a, b ); }
+  static V    eq    ( V a, V b )                  { return _mm256_cmpeq_epi32( a, b ); }
+  static V    andV  ( V a, V b )                  { return _mm256_and_si256( a, b ); }
+  static V    minU  ( V a, V b )                  { return _mm256_min_epu32( a, b ); }
+  static V    sra2  ( V a )                       { return _mm256_srai_epi32( a, 2 ); }
+  static V    select( V mask, V ifSet, V ifNot )  { return _mm256_blendv_epi8( ifNot, ifSet, mask ); }
+  static V    floatExponent( V u )                { return _mm256_srli_epi32( _mm256_castps_si256( _mm256_cvtepi32_ps( u ) ), 23 ); }
+  static void store ( unsigned* p, V a )          { _mm256_storeu_si256( ( __m256i* ) p, a ); }
+};
+#endif
+
+template<typename Ops>
+static inline typename Ops::V bvComponentBits( const typename Ops::V val )
+{
+  const typename Ops::V twice = Ops::add( val, val );
+  const typename Ops::V u     = Ops::select( Ops::gt( val, Ops::set1( 0 ) ), twice, Ops::sub( Ops::set1( 1 ), twice ) );
+  const typename Ops::V log2  = Ops::sub( Ops::floatExponent( u ), Ops::set1( 127 ) );
+  return Ops::add( Ops::add( log2, log2 ), Ops::set1( 1 ) );
+}
+
+// the bits of the cheaper of two predictors for the horizontal differences rmvH0 / rmvH1 of all lanes and a vertical
+// difference that is the same in all lanes; the first predictor is used if its sum of absolute differences is smaller
+template<typename Ops>
+struct BvVerticalPart
+{
+  typedef typename Ops::V V;
+  V absDiff[2];
+  V bits[2];
+
+  BvVerticalPart( const int rmvV0, const int rmvV1 )
+  {
+    const int rmvV[2] = { rmvV0, rmvV1 };
+    for( int k = 0; k < 2; k++ )
+    {
+      absDiff[k] = Ops::set1( std::abs( rmvV[k] ) );
+      bits   [k] = bvComponentBits<Ops>( Ops::set1( rmvV[k] ) );
+    }
+  }
+
+  V selectBits( const V rmvH0, const V rmvH1 ) const
+  {
+    const V abs0  = Ops::add( Ops::abs( rmvH0 ), absDiff[0] );
+    const V abs1  = Ops::add( Ops::abs( rmvH1 ), absDiff[1] );
+    const V bits0 = Ops::add( bvComponentBits<Ops>( rmvH0 ), bits[0] );
+    const V bits1 = Ops::add( bvComponentBits<Ops>( rmvH1 ), bits[1] );
+    return Ops::select( Ops::gt( abs1, abs0 ), bits0, bits1 );
+  }
+};
+
+template<typename Ops>
+static void bvBitsLine( const Mv* predictors, const int x0, const int xStep, const int count, const int y, const bool useIMV, unsigned* bits )
+{
+  typedef typename Ops::V V;
+
+  // with useIMV, vectors of whole samples ( x and y multiples of 4 ) may also be coded in sample precision
+  const bool                samplePrecRow = useIMV && ( y & 3 ) == 0;
+  const BvVerticalPart<Ops> vert          ( y - predictors[0].ver, y - predictors[1].ver );
+  const BvVerticalPart<Ops> vertSamplePrec( ( y >> 2 ) - ( ( predictors[0].ver + 2 ) >> 2 ), ( y >> 2 ) - ( ( predictors[1].ver + 2 ) >> 2 ) );
+  const V                   predH0        = Ops::set1( predictors[0].hor );
+  const V                   predH1        = Ops::set1( predictors[1].hor );
+  const V                   predH0Sample  = Ops::set1( ( predictors[0].hor + 2 ) >> 2 );
+  const V                   predH1Sample  = Ops::set1( ( predictors[1].hor + 2 ) >> 2 );
+
+  V       xs        = Ops::add( Ops::set1( x0 ), Ops::mul( Ops::lane(), Ops::set1( xStep ) ) );
+  const V lanesStep = Ops::set1( Ops::lanes * xStep );
+
+  for( int i = 0; i < count; i += Ops::lanes, xs = Ops::add( xs, lanesStep ) )
+  {
+    V result = vert.selectBits( Ops::sub( xs, predH0 ), Ops::sub( xs, predH1 ) );
+    if( samplePrecRow )
+    {
+      const V xSample    = Ops::sra2( xs );
+      const V sampleBits = vertSamplePrec.selectBits( Ops::sub( xSample, predH0Sample ), Ops::sub( xSample, predH1Sample ) );
+      const V wholeX     = Ops::eq( Ops::andV( xs, Ops::set1( 3 ) ), Ops::set1( 0 ) );
+      result = Ops::select( wholeX, Ops::minU( result, sampleBits ), result );
+    }
+
+    if( i + Ops::lanes <= count )
+    {
+      Ops::store( &bits[i], result );
+    }
+    else
+    {
+      unsigned last[Ops::lanes];
+      Ops::store( last, result );
+      std::copy( last, last + count - i, &bits[i] );
+    }
+  }
+}
+} // namespace
+
+template<X86_VEXT vext>
+static void bvBitsLine_SIMD( const Mv* predictors, const int x0, const int xStep, const int count, const int y, const bool useIMV, unsigned* bits )
+{
+#if USE_AVX2
+  if( vext >= AVX2 )
+  {
+    bvBitsLine<BvOps256>( predictors, x0, xStep, count, y, useIMV, bits );
+    return;
+  }
+#endif
+  bvBitsLine<BvOps128>( predictors, x0, xStep, count, y, useIMV, bits );
+}
+
 template <X86_VEXT vext>
 void RdCost::_initRdCostX86()
 {
@@ -3380,7 +3195,7 @@ void RdCost::_initRdCostX86()
    * resulting in slightly different result compared to the scalar impl. */
 
   m_afpDistortFunc[0][DF_SSE    ] = xGetSSE_SIMD<vext>;
-//m_afpDistortFunc[0][DF_SSE2   ] = xGetSSE_SIMD<vext>;
+  m_afpDistortFunc[0][DF_SSE2   ] = xGetSSE_NxN_SIMD<2,  vext>;
   m_afpDistortFunc[0][DF_SSE4   ] = xGetSSE_NxN_SIMD<4,  vext>;
   m_afpDistortFunc[0][DF_SSE8   ] = xGetSSE_NxN_SIMD<8,  vext>;
   m_afpDistortFunc[0][DF_SSE16  ] = xGetSSE_NxN_SIMD<16, vext>;
@@ -3389,7 +3204,7 @@ void RdCost::_initRdCostX86()
   m_afpDistortFunc[0][DF_SSE128]  = xGetSSE_NxN_SIMD<128, vext>;
 
   m_afpDistortFunc[0][DF_SAD    ] = xGetSAD_SIMD<vext>;
-//m_afpDistortFunc[0][DF_SAD2   ] = xGetSAD_SIMD<vext>;
+  m_afpDistortFunc[0][DF_SAD2   ] = xGetSAD2_SIMD<vext>;
   m_afpDistortFunc[0][DF_SAD4   ] = xGetSAD_NxN_SIMD<4,  vext>;
   m_afpDistortFunc[0][DF_SAD8   ] = xGetSAD_NxN_SIMD<8,  vext>;
   m_afpDistortFunc[0][DF_SAD16  ] = xGetSAD_NxN_SIMD<16, vext>;
@@ -3419,6 +3234,7 @@ void RdCost::_initRdCostX86()
   m_afpDistortFunc[0][DF_SAD_WITH_MASK] = xGetSADwMask_SIMD<vext>;
 
   m_fxdWtdPredPtr = fixWeightedSSE_SIMD <vext>;
+  m_bvBitsLineIBC = bvBitsLine_SIMD<vext>;
 
   m_afpDistortFuncX5[0] = xGetSADX5_8xN_SIMD <vext>;
   m_afpDistortFuncX5[1] = xGetSADX5_16xN_SIMD_X86<vext>;

@@ -274,6 +274,17 @@ int testLibParameterRanges()
   testParamList( "GOPSize",                                vvencParams.m_GOPSize,                    vvencParams, { -1,0,33,64,128 }, true ); //th is this intended
   vvencParams.m_poc0idr = -1;
 
+  // without threads there are no parallel GOPs, neither with IFP nor read ahead without it
+  testParamList( "NumParallelGOPs, no threads",            vvencParams.m_numParallelGOPs,            vvencParams, { -1,0 } );
+  testParamList( "NumParallelGOPs, no threads",            vvencParams.m_numParallelGOPs,            vvencParams, { 1,4 }, true );
+  vvencParams.m_numThreads = 4;
+  testParamList( "NumParallelGOPs, read ahead",            vvencParams.m_numParallelGOPs,            vvencParams, { -1,0,1,2,4 } );
+  testParamList( "NumParallelGOPs, read ahead",            vvencParams.m_numParallelGOPs,            vvencParams, { -2 }, true );
+  vvencParams.m_ifp = 1;
+  testParamList( "NumParallelGOPs, IFP",                   vvencParams.m_numParallelGOPs,            vvencParams, { -1,0,1,2 } );
+  vvencParams.m_ifp = -1;
+  vvencParams.m_numThreads = 0;
+
   testParamList( "Width",                                  vvencParams.m_SourceWidth,                vvencParams, { 320,1920,3840 } );
   testParamList( "Width",                                  vvencParams.m_SourceWidth,                vvencParams, { -1,0 }, true );
 
@@ -292,6 +303,11 @@ int testLibParameterRanges()
 
   testParamList( "Qp",                                     vvencParams.m_QP,                         vvencParams, { VVENC_AUTO_QP,0,1,2,3,4,51 } );
   testParamList( "Qp",                                     vvencParams.m_QP,                         vvencParams, { -2,64 }, true );
+  testParamList( "QPFraction",                             vvencParams.m_QPFractionVal,              vvencParams, { 0,64,128,255 } );
+  const int savedQP = vvencParams.m_QP;
+  vvencParams.m_QP = 63;
+  testParamList( "QP=63, QPFraction",                      vvencParams.m_QPFractionVal,              vvencParams, { 1,128 }, true );
+  vvencParams.m_QP = savedQP;
 
 //  testParamList( "Quality",                                vvencParams.quality,                    vvencParams, { 0,1,2,3,4 } );
 //  testParamList( "Quality",                                vvencParams.quality,                    vvencParams, { -1,5 }, true );
@@ -306,6 +322,12 @@ int testLibParameterRanges()
 
   testParamList( "NumPasses",                              vvencParams.m_RCNumPasses,                vvencParams, { 1 } );
   testParamList( "NumPasses",                              vvencParams.m_RCNumPasses,                vvencParams, { 0,2 }, true );
+
+  // block importance mapping: 0 (off), 1 (CU-tree) or 2 (from MCTF)
+  testParamList( "BIM",                                    vvencParams.m_blockImportanceMapping,     vvencParams, { 0,1,2 } );
+  testParamList( "BIM",                                    vvencParams.m_blockImportanceMapping,     vvencParams, { -1,3 }, true );
+  testParamList( "CuTreeBlockSize",                        vvencParams.m_cuTreeBlockSize,            vvencParams, { -1,16,32 } );
+  testParamList( "CuTreeBlockSize",                        vvencParams.m_cuTreeBlockSize,            vvencParams, { 0,8,64 }, true );
 
   testParamList( "InputBitDepth",                          vvencParams.m_inputBitDepth[0],           vvencParams, { 8,10 } );
   testParamList( "InputBitDepth",                          vvencParams.m_inputBitDepth[0],           vvencParams, { 0,1,7,9,11 }, true );
@@ -798,6 +820,45 @@ fail:
   return -1;
 }
 
+int checkSDKHdrChromaQpMappingTables()
+{
+  // the chroma QP mapping tables signalled in the SPS must pass through the configured QpInVal/QpOutVal points
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  c.m_HdrMode = VVENC_HDR_PQ;   // separate tables for Cb, Cr and joint Cb-Cr
+
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+
+  const vvencChromaQpMappingTableParams& tables = c.m_chromaQpMappingTableParams;
+  const int* qpInVals [ 3 ] = { c.m_qpInValsCb,  c.m_qpInValsCr,  c.m_qpInValsCbCr  };
+  const int* qpOutVals[ 3 ] = { c.m_qpOutValsCb, c.m_qpOutValsCr, c.m_qpOutValsCbCr };
+
+  if( tables.m_numQpTables != 3 )
+  {
+    return -1;
+  }
+
+  for( int t = 0; t < tables.m_numQpTables; t++ )
+  {
+    int qpIn  = tables.m_qpTableStartMinus26[ t ] + 26;
+    int qpOut = qpIn;
+    for( int i = 0; i <= tables.m_numPtsInCQPTableMinus1[ t ]; i++ )
+    {
+      qpIn  += tables.m_deltaQpInValMinus1[ t ][ i ] + 1;
+      qpOut += tables.m_deltaQpOutVal[ t ][ i ];
+      if( qpIn != qpInVals[ t ][ i + 1 ] || qpOut != qpOutVals[ t ][ i + 1 ] )
+      {
+        return -1;
+      }
+    }
+  }
+
+  return 0;
+}
+
 int checkSDKStringApiDefault()
 {
   vvenc_config c;
@@ -865,6 +926,32 @@ int checkSDKStringApiDefault()
   return 0;
 }
 
+int checkSDKStringApiFractionalQP()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 176,144,60, 0, 32, vvencPresetMode::VVENC_FASTER );
+
+  if( vvenc_set_param( &c, VVENC_OPT_QP, "27.5" ) != 0 || c.m_QP != 27 || c.m_QPFractionVal != 128 )
+  {
+    return -1;
+  }
+  if( vvenc_set_param( &c, VVENC_OPT_QP, "28" ) != 0 || c.m_QP != 28 || c.m_QPFractionVal != 0 )
+  {
+    return -1;
+  }
+  // a fraction that rounds up to 256/256 becomes the next integer QP
+  if( vvenc_set_param( &c, VVENC_OPT_QP, "27.999" ) != 0 || c.m_QP != 28 || c.m_QPFractionVal != 0 )
+  {
+    return -1;
+  }
+  // a negative QP with a fraction would collide with VVENC_AUTO_QP and is rejected
+  if( vvenc_set_param( &c, VVENC_OPT_QP, "-0.5" ) == 0 )
+  {
+    return -1;
+  }
+  return 0;
+}
+
 int checkSDKStringApiInvalid()
 {
   vvenc_config c;
@@ -905,6 +992,26 @@ int checkSDKStringApiInvalid()
   }
 
   return ret;
+}
+
+int checkSDKStringApiNoValue()
+{
+  // a missing value switches a boolean option on and is rejected for all other options
+  vvenc_config c;
+  vvenc_init_default( &c, 176,144,60, 500000, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  c.m_alf = false;
+
+  if( 0 != vvenc_set_param( &c, "alf", nullptr ) || !c.m_alf )
+  {
+    return -1;
+  }
+
+  if( VVENC_PARAM_BAD_VALUE != vvenc_set_param( &c, VVENC_OPT_QP, nullptr ) )
+  {
+    return -1;
+  }
+
+  return 0;
 }
 
 static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMissingFrames = false ) 
@@ -1172,6 +1279,7 @@ int testLibCallingOrder()
 int testSDKDefaultBehaviour()
 {
   testfunc( "checkSDKDefaultBehaviourRC", &checkSDKDefaultBehaviourRC, false );
+  testfunc( "checkSDKHdrChromaQpMappingTables", &checkSDKHdrChromaQpMappingTables, false );
   return 0;
 }
 
@@ -1179,8 +1287,37 @@ int testSDKDefaultBehaviour()
 int testStringApiInterface()
 {
   testfunc( "checkSDKStringApiDefault", &checkSDKStringApiDefault, false );
+  testfunc( "checkSDKStringApiFractionalQP", &checkSDKStringApiFractionalQP, false );
   testfunc( "checkSDKStringApiInvalid", &checkSDKStringApiInvalid, true );
+  testfunc( "checkSDKStringApiNoValue", &checkSDKStringApiNoValue, false );
 
+  return 0;
+}
+
+// CU-tree passes its pictures on a GOP at a time; the encoder must still finish and return an access unit for every
+// call after the first one, with and without threads, also when the intra period cuts GOPs short (24 at 24 fps, the
+// default intra period of one second).
+int checkCuTreeAccessUnits()
+{
+  for( int numThreads : { 0, 4 } )
+  {
+    for( int gopSize : { 16, 32 } )
+    {
+      vvenc_config c;
+      vvenc_config_default( &c );
+      fillEncoderParameters( c, false );
+      c.m_numThreads             = numThreads;
+      c.m_GOPSize                = gopSize;
+      c.m_FrameRate              = 24;
+      c.m_IntraPeriod            = 24;
+      c.m_blockImportanceMapping = 1;   // CU-tree
+      vvenc_init_config_parameter( &c );
+      if( 0 != runEncoder( c, 100 ) )
+      {
+        return -1;
+      }
+    }
+  }
   return 0;
 }
 
@@ -1189,6 +1326,7 @@ int testTimestamps()
   testfunc( "checkTimestampsDefault", &checkTimestampsDefault, false );
   testfunc( "checkTimestampsDefaultInvalid", &checkTimestampsInvalid, true );
   testfunc( "checkDtsDefault", &checkDtsDefault, false );
+  testfunc( "checkCuTreeAccessUnits", &checkCuTreeAccessUnits, false );
 
   return 0;
 }

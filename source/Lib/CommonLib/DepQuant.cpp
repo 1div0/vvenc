@@ -80,6 +80,8 @@ namespace DQIntern
     }
     ::memset( m_scanId2NbInfoSbbArray, 0, sizeof(m_scanId2NbInfoSbbArray) );
     ::memset( m_scanId2NbInfoOutArray, 0, sizeof(m_scanId2NbInfoOutArray) );
+    ::memset( m_scanSbb2NbSbbStartsArray, 0, sizeof(m_scanSbb2NbSbbStartsArray) );
+    ::memset( m_nbOutShuffle16.idx,    0x80, sizeof(m_nbOutShuffle16.idx) );
     ::memset( m_tuParameters,          0, sizeof(m_tuParameters) );
 
     uint32_t raster2id[ MAX_CU_SIZE * MAX_CU_SIZE ];
@@ -112,6 +114,16 @@ namespace DQIntern
 
         sId2NbSbb = new NbInfoSbb[ totalValues ];
         sId2NbOut = new NbInfoOut[ totalValues ];
+
+        NbSbbStarts*&       sbb2NbStarts  = m_scanSbb2NbSbbStartsArray[hd][vd];
+        if( groupWidth == 4 && groupHeight == 4 )
+        {
+          sbb2NbStarts = new NbSbbStarts[ totalValues / groupSize ];
+          for( uint32_t sbb = 0; sbb < totalValues / groupSize; sbb++ )
+          {
+            std::fill_n( sbb2NbStarts[sbb].start, NUM_NB_SBB, -1 );
+          }
+        }
 
         for( uint32_t scanId = 0; scanId < totalValues; scanId++ )
         {
@@ -177,6 +189,11 @@ namespace DQIntern
             cpos[3] = ( posY + 1 < blkHeightNZOut                             ? ( raster2id[rpos+  blockWidth] >= groupSize + begSbb ? raster2id[rpos+  blockWidth] : 0 ) : 0 );
             cpos[4] = ( posY + 2 < blkHeightNZOut                             ? ( raster2id[rpos+2*blockWidth] >= groupSize + begSbb ? raster2id[rpos+2*blockWidth] : 0 ) : 0 );
 
+            if( sbb2NbStarts )
+            {
+              xSetNbSbb16( sbb2NbStarts[scanId / groupSize], cpos, posX & 3, posY & 3, scanId & 15, begSbb );
+            }
+
             for( nbOut.num = 0; true; )
             {
               int nk = -1;
@@ -228,7 +245,83 @@ namespace DQIntern
         }
       }
     }
+
+    // the shuffle table is complete only now
+    for( int hd = 0; hd < MAX_TU_SIZE_IDX; hd++ )
+    {
+      for( int vd = 0; vd < MAX_TU_SIZE_IDX; vd++ )
+      {
+        if( m_scanSbb2NbSbbStartsArray[hd][vd] )
+        {
+          const unsigned numCoeff = std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, 1 << hd ) * std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, 1 << vd );
+          xCheckNbSbb16( m_scanSbb2NbSbbStartsArray[hd][vd], m_scanId2NbInfoOutArray[hd][vd], numCoeff );
+        }
+      }
+    }
     m_scansInitialized = true;
+  }
+
+  // Records for a position of a 4x4 SBB (x, y and insidePos inside it) in which neighbouring SBB each of its outside
+  // neighbours cpos[k] lies (absolute scan positions, 0 = none) and where inside it.
+  void Rom::xSetNbSbb16( NbSbbStarts& starts, const int cpos[5], int x, int y, int insidePos, int begSbb )
+  {
+    static const int dx[5] = { 1, 2, 1, 0, 0 };   // the order of cpos[]
+    static const int dy[5] = { 0, 0, 1, 1, 2 };
+    for( int k = 0; k < 5; k++ )
+    {
+      if( !cpos[k] )
+      {
+        continue;
+      }
+      const bool right = x + dx[k] >= 4;
+      const bool below = y + dy[k] >= 4;
+      CHECK( !right && !below, "An outside neighbour must lie in another SBB" );
+      const int nbSbb = right && below ? NB_SBB_DIAG : ( right ? NB_SBB_RIGHT : NB_SBB_BELOW );
+      const int start = ( cpos[k] & ~15 ) - begSbb;
+      CHECK( starts.start[nbSbb] >= 0 && starts.start[nbSbb] != start, "A neighbouring SBB must have one start" );
+      starts.start[nbSbb] = int16_t( start );
+      uint8_t& idx = m_nbOutShuffle16.idx[k][nbSbb][insidePos];
+      CHECK( idx != 0x80 && idx != ( cpos[k] & 15 ), "The scan inside a 4x4 SBB must be the same for every TU shape" );
+      idx = uint8_t( cpos[k] & 15 );
+    }
+  }
+
+  // Checks that the starts and the shuffle table give exactly the outside neighbours of NbInfoOut for every position,
+  // and that only the neighbours the SIMD code reads are used: (x+1,y) and (x+2,y) from the right SBB, (x,y+1) and
+  // (x,y+2) from the one below, (x+1,y+1) from any of the three.
+  void Rom::xCheckNbSbb16( const NbSbbStarts* starts, const NbInfoOut* nbOut, unsigned numCoeff ) const
+  {
+    static const bool used[5][NUM_NB_SBB] = { { true, false, false }, { true, false, false }, { true, true, true },
+                                              { false, true, false }, { false, true, false } };
+    for( int k = 0; k < 5; k++ )
+    {
+      for( int nbSbb = 0; nbSbb < NUM_NB_SBB; nbSbb++ )
+      {
+        for( int p = 0; p < 16 && !used[k][nbSbb]; p++ )
+        {
+          CHECK( m_nbOutShuffle16.idx[k][nbSbb][p] != 0x80, "Neighbour lies in an SBB the SIMD code does not read" );
+        }
+      }
+    }
+    for( unsigned scanId = 0; scanId < numCoeff; scanId++ )
+    {
+      const NbSbbStarts& sbb = starts[scanId >> 4];
+      std::vector<int> fromTable;
+      for( int k = 0; k < 5; k++ )
+      {
+        for( int nbSbb = 0; nbSbb < NUM_NB_SBB; nbSbb++ )
+        {
+          const uint8_t idx = m_nbOutShuffle16.idx[k][nbSbb][scanId & 15];
+          if( sbb.start[nbSbb] >= 0 && idx != 0x80 )
+          {
+            fromTable.push_back( sbb.start[nbSbb] + idx );
+          }
+        }
+      }
+      std::sort( fromTable.begin(), fromTable.end() );
+      const std::vector<int> expected( nbOut[scanId].outPos, nbOut[scanId].outPos + nbOut[scanId].num );
+      CHECK( fromTable != expected, "The neighbouring SBBs must give the outside neighbours" );
+    }
   }
 
   void Rom::xUninitScanArrays()
@@ -251,6 +344,7 @@ namespace DQIntern
         {
           delete [] sId2NbOut;
         }
+        delete [] m_scanSbb2NbSbbStartsArray[hd][vd];
         for( int chId = 0; chId < MAX_NUM_CH; chId++ )
         {
           TUParameters*& tuPars = m_tuParameters[hd][vd][chId];
@@ -291,6 +385,8 @@ namespace DQIntern
     int log2H             = Log2( m_height );
     m_scanId2NbInfoSbb    = rom.getNbInfoSbb( log2W, log2H );
     m_scanId2NbInfoOut    = rom.getNbInfoOut( log2W, log2H );
+    m_scanSbb2NbSbbStarts = rom.getNbSbbStarts( log2W, log2H );
+    m_nbOutShuffle16      = &rom.getNbOutShuffle16();
     m_scanInfo            = new ScanInfo[ m_numCoeff ];
     for( int scanIdx = 0; scanIdx < m_numCoeff; scanIdx++ )
     {
@@ -341,13 +437,74 @@ namespace DQIntern
     }
   }
 
-  void RateEstimator::initCtx( const TUParameters& tuPars, const TransformUnit& tu, const ComponentID compID, const FracBitsAccess& fracBitsAccess )
+  RateTablesMemo::RateTablesMemo()
+  {
+    // the coefficient-coding contexts must lie back to back in the context store, in the span initCtx compares
+    const unsigned first = Ctx::SigCoeffGroup[ 0 ].Offset;
+    const unsigned end   = Ctx::GtxFlag[ 3 ].Offset + Ctx::GtxFlag[ 3 ].Size;
+    CHECK( end - first != RateEstimator::sm_numCoeffCtx, "coefficient-coding contexts are not one span" );
+#if _DEBUG
+    for( const CtxSet* set : { &Ctx::SigCoeffGroup[ 0 ], &Ctx::SigCoeffGroup[ 1 ], &Ctx::SigFlag[ 0 ], &Ctx::SigFlag[ 1 ],
+                               &Ctx::SigFlag[ 2 ], &Ctx::SigFlag[ 3 ], &Ctx::SigFlag[ 4 ], &Ctx::SigFlag[ 5 ], &Ctx::ParFlag[ 0 ],
+                               &Ctx::ParFlag[ 1 ], &Ctx::GtxFlag[ 0 ], &Ctx::GtxFlag[ 1 ], &Ctx::GtxFlag[ 2 ], &Ctx::GtxFlag[ 3 ] } )
+    {
+      CHECKD( set->Offset < first || set->Offset + set->Size > end, "a coefficient-coding context lies outside the span" );
+    }
+#endif
+    // no real context has these bytes (a state's high byte is at most 0x7f), so the first call per channel type builds
+    // the tables (and a kept table set is only read after it was built)
+    for( Channel& c : channel ) memset( c.ctxStates, 0xff, sizeof( c.ctxStates ) );
+  }
+
+  // true when the two spans of context bytes are equal: an OR of the XORed 64-bit words, which the compiler can
+  // vectorize; unlike memcmp it needs no ordering and no library call (whose speed differs between C runtimes). The
+  // span includes each context model's padding byte, which is never written: memory checkers may report it as
+  // uninitialized, and where it differs it only causes a needless rebuild, never a wrong table.
+  static inline bool equalCoeffCtxStates( const uint8_t* a, const uint8_t* b )
+  {
+    uint64_t diff = 0;
+    for( unsigned i = 0; i < RateEstimator::sm_coeffCtxBytes; i += 8 )
+    {
+      uint64_t x, y;
+      memcpy( &x, a + i, 8 );
+      memcpy( &y, b + i, 8 );
+      diff |= x ^ y;
+    }
+    return diff == 0;
+  }
+  static_assert( RateEstimator::sm_coeffCtxBytes % 8 == 0, "equalCoeffCtxStates compares 64-bit words" );
+
+  void RateEstimator::initCtx( const TUParameters& tuPars, const TransformUnit& tu, const ComponentID compID, const FracBitsAccess& fracBitsAccess,
+                               RateTablesMemo& memo )
   {
     m_scanId2Pos = tuPars.m_scanId2BlkPos;
-    xSetSigSbbFracBits  ( fracBitsAccess, tuPars.m_chType );
-    xSetSigFlagBits     ( fracBitsAccess, tuPars.m_chType );
-    xSetGtxFlagBits     ( fracBitsAccess, tuPars.m_chType );
-    xSetLastCoeffOffset ( fracBitsAccess, tuPars, tu, compID );
+
+    // The sig and gtx tables depend only on the channel type and the states of the coefficient-coding contexts. The
+    // memo keeps, per channel type, the last tables built and the raw context bytes they came from: when the bytes are
+    // unchanged, as they mostly are, the kept tables are still valid, and copying them in (only when the other channel
+    // type's tables are loaded) costs far less than building them. The result is identical to building them every time.
+    const ChannelType chType = tuPars.m_chType;
+    RateTablesMemo::Channel& kept = memo.channel[ chType ];
+    const uint8_t* ctxStates = reinterpret_cast<const uint8_t*>( &fracBitsAccess[ Ctx::SigCoeffGroup[ 0 ].Offset ] );
+    if( !equalCoeffCtxStates( kept.ctxStates, ctxStates ) )
+    {
+      xSetSigSbbFracBits( fracBitsAccess, chType );
+      xSetSigFlagBits   ( fracBitsAccess, chType );
+      xSetGtxFlagBits   ( fracBitsAccess, chType );
+      memcpy( kept.ctxStates, ctxStates, sizeof( kept.ctxStates ) );
+      memcpy( kept.sigSbb, m_sigSbbFracBits, sizeof( kept.sigSbb ) );
+      memcpy( kept.sig,    m_sigFracBits,    sizeof( kept.sig ) );
+      memcpy( kept.gtx,    m_gtxFracBits,    sizeof( kept.gtx ) );
+      memo.current = chType;
+    }
+    else if( memo.current != chType )
+    {
+      memcpy( m_sigSbbFracBits, kept.sigSbb, sizeof( kept.sigSbb ) );
+      memcpy( m_sigFracBits,    kept.sig,    sizeof( kept.sig ) );
+      memcpy( m_gtxFracBits,    kept.gtx,    sizeof( kept.gtx ) );
+      memo.current = chType;
+    }
+    xSetLastCoeffOffset( fracBitsAccess, tuPars, tu, compID );
   }
 
   void RateEstimator::xSetLastCoeffOffset( const FracBitsAccess& fracBitsAccess, const TUParameters& tuPars, const TransformUnit& tu, const ComponentID compID )
@@ -470,7 +627,7 @@ namespace DQIntern
     }
   }
 
-  void CommonCtx::update( const ScanInfo& scanInfo, const int prevId, int stateId, StateMem& curr )
+  const uint8_t* CommonCtx::updateSbbFlags( const ScanInfo& scanInfo, const int prevId, int stateId, StateMem& curr )
   {
     uint8_t*    sbbFlags  = m_currSbbCtx[stateId].sbbFlags;
     uint8_t*    levels    = m_currSbbCtx[stateId].levels;
@@ -498,34 +655,38 @@ namespace DQIntern
 
     if( sigNSbb || ( ( scanInfo.nextSbbRight && scanInfo.nextSbbBelow ) ? sbbFlags[scanInfo.nextSbbBelow + 1] : false ) )
     {
-      const int         scanBeg = scanInfo.scanIdx - scanInfo.sbbSize;
-      const NbInfoOut* nbOut = m_nbInfo + scanBeg;
-      const uint8_t* absLevels = levels + scanBeg;
+      return levels + scanInfo.scanIdx - scanInfo.sbbSize;
+    }
+    return nullptr;
+  }
 
-      for( int id = 0; id < scanInfo.sbbSize; id++, nbOut++ )
+  void CommonCtx::updateTemplates( const ScanInfo& scanInfo, const uint8_t* absLevels, int stateId, StateMem& curr ) const
+  {
+    const NbInfoOut* nbOut = m_nbInfo + scanInfo.scanIdx - scanInfo.sbbSize;
+
+    for( int id = 0; id < scanInfo.sbbSize; id++, nbOut++ )
+    {
+      if( nbOut->num )
       {
-        if( nbOut->num )
-        {
-          TCoeff sumAbs = 0, sumAbs1 = 0, sumNum = 0;
+        TCoeff sumAbs = 0, sumAbs1 = 0, sumNum = 0;
 #define UPDATE(k) {TCoeff t=absLevels[nbOut->outPos[k]]; sumAbs+=t; sumAbs1+=std::min<TCoeff>(4+(t&1),t); sumNum+=!!t; }
-          switch( nbOut->num )
-          {
-          default:
-          case 5:
-            UPDATE( 4 );
-          case 4:
-            UPDATE( 3 );
-          case 3:
-            UPDATE( 2 );
-          case 2:
-            UPDATE( 1 );
-          case 1:
-            UPDATE( 0 );
-          }
-#undef UPDATE
-          curr.tplAcc[id][stateId] = ( sumNum << 5 ) | sumAbs1;
-          curr.sum1st[id][stateId] = ( uint8_t ) std::min( 255, sumAbs );
+        switch( nbOut->num )
+        {
+        default:
+        case 5:
+          UPDATE( 4 );
+        case 4:
+          UPDATE( 3 );
+        case 3:
+          UPDATE( 2 );
+        case 2:
+          UPDATE( 1 );
+        case 1:
+          UPDATE( 0 );
         }
+#undef UPDATE
+        curr.tplAcc[id][stateId] = ( sumNum << 5 ) | sumAbs1;
+        curr.sum1st[id][stateId] = ( uint8_t ) std::min( 255, sumAbs );
       }
     }
   }
@@ -612,18 +773,17 @@ namespace DQIntern
     {
       const unsigned   rasterPos = scan[scanIdx].idx;
       const TCoeffSig& level     = qCoeff[ rasterPos ];
-      if( level )
+      // zero levels are not skipped by a (often mispredicted) branch: their qIdx is 0, so they give the 0 of the memset
+      if (enableScalingLists)
+        invQScale = piDequantCoef[rasterPos];//scalingfactor*levelScale
+      if (shift < 0 && level && (enableScalingLists || scanIdx == lastScanIdx))
       {
-        if (enableScalingLists)
-          invQScale = piDequantCoef[rasterPos];//scalingfactor*levelScale
-        if (shift < 0 && (enableScalingLists || scanIdx == lastScanIdx))
-        {
-          invQScale <<= -shift;
-        }
-        Intermediate_Int qIdx = 2 * level + (level > 0 ? -(state>>1) : (state>>1));
-        int64_t  nomTCoeff          = ((int64_t)qIdx * (int64_t)invQScale + add) >> ((shift < 0) ? 0 : shift);
-        tCoeff[rasterPos]           = (TCoeff)Clip3<int64_t>(minTCoeff, maxTCoeff, nomTCoeff);
+        invQScale <<= -shift;
       }
+      const int        sign      = (level > 0) - (level < 0);   // -1, 0 or 1
+      Intermediate_Int qIdx      = 2 * level - sign * (state >> 1);
+      int64_t  nomTCoeff          = ((int64_t)qIdx * (int64_t)invQScale + add) >> ((shift < 0) ? 0 : shift);
+      tCoeff[rasterPos]           = (TCoeff)Clip3<int64_t>(minTCoeff, maxTCoeff, nomTCoeff);
       state = ( 32040 >> ((state<<2)+((level&1)<<1)) ) & 3;   // the 16-bit value "32040" represent the state transition table
     }
   }
@@ -1196,7 +1356,7 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
   }
 
   //===== real init =====
-  RateEstimator::initCtx( tuPars, tu, compID, ctx.getFracBitsAcess() );
+  RateEstimator::initCtx( tuPars, tu, compID, ctx.getFracBitsAcess(), m_rateTablesMemo );
   m_commonCtx.reset( tuPars, *this );
   for( int k = 0; k < 4; k++ )
   {
@@ -1255,7 +1415,9 @@ void DepQuant::xQuantDQ( TransformUnit& tu, const CCoeffBuf& srcCoeff, const Com
   {
     TCoeffSig absLevel = m_trellis[scanIdx][prevId >> 2].absLevel[prevId & 3];
     int32_t blkpos     = tuPars.m_scanId2BlkPos[scanIdx].idx;
-    qCoeff[ blkpos ]   = TCoeffSig( tCoeff[blkpos] < 0 ? -absLevel : absLevel );
+    // apply the coefficient's sign without a branch: (absLevel ^ m) - m is -absLevel for m = -1 and absLevel for m = 0
+    const int signMask = -int( tCoeff[blkpos] < 0 );
+    qCoeff[ blkpos ]   = TCoeffSig( ( absLevel ^ signMask ) - signMask );
     absSum            += absLevel;
     prevId             = m_trellis[scanIdx][prevId >> 2].prevId[prevId & 3];
   }
@@ -1418,7 +1580,7 @@ void DepQuant::xDequantDQ( const TransformUnit& tu,  CoeffBuf& recCoeff, const C
   m_quant.dequantBlock( tu, compID, cQP, recCoeff, enableScalingLists, piDequantCoef );
 }
 
-DepQuant::DepQuant( const Quant* other, bool enc, bool useScalingLists, bool enableOpt ) : QuantRDOQ2( other, useScalingLists ), RateEstimator(), m_commonCtx()
+DepQuant::DepQuant( const Quant* other, bool enc, bool useScalingLists, bool enableOpt ) : QuantRDOQ2( other, useScalingLists, enableOpt ), RateEstimator(), m_commonCtx()
 {
   const DepQuant* dq = dynamic_cast<const DepQuant*>( other );
   CHECK( other && !dq, "The DepQuant cast must be successfull!" );

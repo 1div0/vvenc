@@ -144,7 +144,39 @@ struct PerThreadRsrc
   CtxCache  m_CtxCache;
   EncCu     m_encCu;
   PelStorage m_alfTempCtuBuf;
+  PelStorage m_saoCtuBuf;      ///< pre-SAO samples of the CTU being filtered, see EncSampleAdaptiveOffset::loadCtuPreSao
 };
+
+ThreadRsrcPool::~ThreadRsrcPool()
+{
+  for( PerThreadRsrc* set : m_sets )
+  {
+    set->m_alfTempCtuBuf.destroy();
+    delete set;
+  }
+  m_sets.clear();
+}
+
+void ThreadRsrcPool::init( const VVEncCfg& encCfg, const SPS& sps, const PPS& pps, std::vector<int>* const globalCtuQpVector, RateCtrl& rateCtrl, const int numSets )
+{
+  CHECK( !m_sets.empty(), "thread resources are already initialized" );
+
+  // The quantizers of all sets share the read-only tables of the first set's quantizer.
+  TrQuant* firstTrQuant = nullptr;
+
+  m_sets.resize( numSets, nullptr );
+  for( PerThreadRsrc*& set : m_sets )
+  {
+    set = new PerThreadRsrc();
+    set->m_encCu.init( encCfg, sps, globalCtuQpVector, &rateCtrl, firstTrQuant );
+    firstTrQuant = firstTrQuant ? firstTrQuant : &set->m_encCu.getTrQuant();
+    set->m_alfTempCtuBuf.create( pps.pcv->chrFormat, Area( 0, 0, pps.pcv->maxCUSize + (MAX_ALF_PADDING_SIZE << 1), pps.pcv->maxCUSize + (MAX_ALF_PADDING_SIZE << 1) ), pps.pcv->maxCUSize, MAX_ALF_PADDING_SIZE, 0, false );
+    if( encCfg.m_bUseSAO )
+    {
+      set->m_saoCtuBuf.create( pps.pcv->chrFormat, Area( 0, 0, pps.pcv->maxCUSize, pps.pcv->maxCUSize ), 0, SAO_CTU_BUF_MARGIN, 0, false );
+    }
+  }
+}
 
 struct CtuEncParam
 {
@@ -173,6 +205,8 @@ struct CtuEncParam
 
 EncSlice::EncSlice()
   : m_pcEncCfg           ( nullptr)
+  , m_threadRsrc         ( nullptr )
+  , m_globalCtuQpVector  ( nullptr )
   , m_threadPool         ( nullptr )
   , m_ctuTasksDoneCounter( nullptr )
   , m_ctuEncDelay        ( 1 )
@@ -192,13 +226,6 @@ EncSlice::~EncSlice()
     delete lnRsc;
   }
   m_TileLineEncRsrc.clear();
-
-  for( auto* taskRsc: m_ThreadRsrc )
-  {
-    taskRsc->m_alfTempCtuBuf.destroy();
-    delete taskRsc;
-  }
-  m_ThreadRsrc.clear();
 
   m_saoReconParams.clear();
 
@@ -221,6 +248,7 @@ void EncSlice::init( const VVEncCfg& encCfg,
                      EncAdaptiveLoopFilter& alf,
                      RateCtrl& rateCtrl,
                      NoMallocThreadPool* threadPool,
+                     ThreadRsrcPool& threadRsrc,
                      WaitCounter* ctuTasksDoneCounter )
 {
   m_pcEncCfg            = &encCfg;
@@ -228,26 +256,15 @@ void EncSlice::init( const VVEncCfg& encCfg,
   m_pALF                = &alf;
   m_pcRateCtrl          = &rateCtrl;
   m_threadPool          = threadPool;
+  m_threadRsrc          = &threadRsrc;
+  m_globalCtuQpVector   = globalCtuQpVector;
   m_ctuTasksDoneCounter = ctuTasksDoneCounter;
   m_syncPicCtx.resize( encCfg.m_entropyCodingSyncEnabled ? pps.getNumTileLineIds() : 0 );
 
   
   const int maxCntRscr = ( encCfg.m_numThreads > 0 ) ? pps.getNumTileLineIds() : 1;
-  const int maxCtuEnc  = ( encCfg.m_numThreads > 0 && threadPool ) ? threadPool->numThreads() : 1;
 
-  m_ThreadRsrc.resize( maxCtuEnc,  nullptr );
   m_TileLineEncRsrc.resize( maxCntRscr, nullptr );
-
-  for( PerThreadRsrc*& taskRsc : m_ThreadRsrc )
-  {
-    taskRsc = new PerThreadRsrc();
-    taskRsc->m_encCu.init( encCfg,
-                           sps,
-                           globalCtuQpVector,
-                           m_syncPicCtx.data(),
-                           &rateCtrl );
-    taskRsc->m_alfTempCtuBuf.create( pps.pcv->chrFormat, Area( 0, 0, pps.pcv->maxCUSize + (MAX_ALF_PADDING_SIZE << 1), pps.pcv->maxCUSize + (MAX_ALF_PADDING_SIZE << 1) ), pps.pcv->maxCUSize, MAX_ALF_PADDING_SIZE, 0, false );
-  }
 
   for( TileLineEncRsrc*& lnRsc : m_TileLineEncRsrc )
   {
@@ -261,6 +278,10 @@ void EncSlice::init( const VVEncCfg& encCfg,
   const int sizeInCtus = pps.pcv->sizeInCtus;
   m_processStates = std::vector<ProcessCtuState>( sizeInCtus );
   m_saoReconParams.resize( sizeInCtus );
+  if( encCfg.m_bUseSAO )
+  {
+    m_saoPreFilterEdges.create( pps.pcv->chrFormat, *pps.pcv );
+  }
 
   ::memset( m_saoDisabledRate, 0, sizeof( m_saoDisabledRate ) );
 
@@ -308,10 +329,12 @@ void EncSlice::initPic( Picture* pic )
   // set QP and lambda values
   xInitSliceLambdaQP( slice );
 
-  for( auto* thrRsc : m_ThreadRsrc )
-  {
-    thrRsc->m_encCu.initPic( pic );
-  }
+  // Worker threads apply this state to their CU encoders when they reach the picture's CTUs. The id
+  // tells pictures apart, also when this slice encoder is reused for the next picture.
+  static std::atomic<uint64_t> lastPicEncStateId{ 0 };
+  m_picEncState.pic        = pic;
+  m_picEncState.id         = ++lastPicEncStateId;
+  m_picEncState.syncPicCtx = m_syncPicCtx.data();
 
   for( auto* lnRsc : m_TileLineEncRsrc )
   {
@@ -338,6 +361,23 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
   const bool rcp = (m_pcEncCfg->m_RCTargetBitrate > 0 && slice->pic->picInitialQP >= 0); // 2nd pass
   int  iQP = Clip3 (-slice->sps->qpBDOffset[CH_L], MAX_QP, slice->pic->picInitialQP); // RC start QP
   double dQP     = (rcp ? (double) slice->pic->picInitialQP : xGetQPForPicture (slice));
+
+  // A fractional QP gives a fractional picture QP. Its integer part sets the slice QP and lambda as for an integer QP,
+  // and its fraction raises some blocks or pictures by one QP: with QPA, the CTUs whose activity-based QP lies closest
+  // to the next integer, see BitAllocation::applyQPAdaptationSlice; without QPA, a share of the pictures equal to the
+  // fraction. Each block keeps the lambda of its integer QP, so the RD trade-off stays consistent.
+  slice->pic->picQPFraction = dQP - floor (dQP);
+  dQP -= slice->pic->picQPFraction;
+  if (!m_pcEncCfg->m_usePerceptQPA)
+  {
+    // The thresholds come from the low-discrepancy sequence frac(POC * (sqrt(2) - 1)), whose values stay evenly
+    // spread also for the power-of-two POC spacing of one temporal layer, so every layer gets its share of raised QPs.
+    const double ditherPos = slice->poc * 0.41421356237309515;
+
+    if (slice->pic->picQPFraction > ditherPos - floor (ditherPos)) dQP += 1.0;
+    slice->pic->picQPFraction = 0.0;
+  }
+
   double dLambda = (rcp ? slice->pic->picInitialLambda : xCalculateLambda (slice, slice->TLayer, dQP, dQP, iQP));
   int sliceChromaQpOffsetIntraOrPeriodic[2] = { m_pcEncCfg->m_sliceChromaQpOffsetIntraOrPeriodic[0], m_pcEncCfg->m_sliceChromaQpOffsetIntraOrPeriodic[1] };
   const int lookAheadRCCQpOffset = 0;   // was (m_pcEncCfg->m_RCTargetBitrate > 0 && m_pcEncCfg->m_LookAhead && CS::isDualITree (*slice->pic->cs) ? 1 : 0);
@@ -350,7 +390,7 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     const uint32_t boundingCtuTsAddr = slice->pic->cs->pcv->sizeInCtus;
 
     if ((iQP = BitAllocation::applyQPAdaptationSlice (slice, m_pcEncCfg, iQP, dLambda, &slice->pic->picVA.visAct, // updates pic->picInitialQP
-                                                      *m_ThreadRsrc[0]->m_encCu.getQpPtr(), m_pcRateCtrl->getIntraPQPAStats(),
+                                                      *m_globalCtuQpVector, m_pcRateCtrl->getIntraPQPAStats(),
                                                       (slice->pps->sliceChromaQpFlag && cqp ? sliceChromaQpOffsetIntraOrPeriodic : nullptr),
                                                       m_pcRateCtrl->getMinNoiseLevels(), startCtuTsAddr, boundingCtuTsAddr)) >= 0) // QP OK?
     {
@@ -387,18 +427,68 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
   slice->sliceChromaQpDelta[COMP_Cr] = Clip3 (-12, 12, crQP);
   slice->sliceChromaQpDelta[COMP_JOINT_CbCr] = (slice->sps->jointCbCr ? Clip3 (-12, 12, cbCrQP) : 0);
 
-  for( auto& thrRsc : m_ThreadRsrc )
-  {
-    thrRsc->m_encCu.setUpLambda( *slice, dLambda, iQP, true, true );
-  }
+  // SAO and ALF use the slice lambdas. The CU encoders get the picture lambda when a worker
+  // thread binds them to this picture.
+  double dLambdas[MAX_NUM_COMP];
+  double weights [MAX_NUM_COMP];
+  EncCu::deriveComponentLambdas( *m_pcEncCfg, *slice, dLambda, iQP, dLambdas, weights );
+  slice->setLambdas( dLambdas );
+  m_picEncState.lambda = dLambda;
+  m_picEncState.qp     = iQP;
 
   slice->sliceQp            = iQP;
   slice->chromaQpAdjEnabled = slice->pps->chromaQpOffsetListLen > 0;
 }
 
-static const int highTL[6] = { -1, 0, 0, 2, 4, 5 };
+static constexpr int MAX_DEF_TL_QP_OFFSET = 5; // deeper temporal layers (GOP 64) use the last offset
+static constexpr int highTL[MAX_DEF_TL_QP_OFFSET + 1] = { -1, 0, 0, 2, 4, 5 };
 
-int EncSlice::xGetQPForPicture( const Slice* slice )
+// The picture QP before block QP offsets: the base QP plus the offset of the picture's temporal layer.
+int EncSlice::getCascadeQP( const VVEncCfg& encCfg, const GOPEntry& gopEntry, const bool isIntra, int qp, const int lumaQpBDOffset )
+{
+  if (encCfg.m_usePerceptQPA)
+  {
+    const int tlayer = gopEntry.m_vtl;
+
+    qp = (isIntra ? std::min (qp, ((qp - std::min (3, floorLog2 (encCfg.m_GOPSize) - 4/*TODO 3 with JVET-AC0149?*/)) * 15 + 3) >> 4) : highTL[std::min (tlayer, MAX_DEF_TL_QP_OFFSET)] + ((qp * (16 + std::min (2, tlayer))) >> 4) + 0/*TODO +-1?*/);
+  }
+  else if( isIntra )
+  {
+    qp += encCfg.m_intraQPOffset;
+  }
+  else
+  {
+    if( qp != -lumaQpBDOffset )
+    {
+      // adjust QP according to the QP offset for the GOP entry.
+      qp += gopEntry.m_QPOffset;
+
+      // adjust QP according to QPOffsetModel for the GOP entry.
+      double dqpOffset = qp * gopEntry.m_QPOffsetModelScale + gopEntry.m_QPOffsetModelOffset + 0.5;
+      int qpOffset = (int)floor( Clip3<double>( 0.0, 3.0, dqpOffset ) );
+      qp += qpOffset;
+    }
+  }
+  return qp;
+}
+
+double EncSlice::xGetQPForPicture( const Slice* slice )
+{
+  const int qp = xGetQPForPicture( slice, m_pcEncCfg->m_QP );
+
+  if( m_pcEncCfg->m_QPFraction <= 0.0 || m_pcEncCfg->m_costMode == VVENC_COST_LOSSLESS_CODING )
+  {
+    return qp;
+  }
+  // With a fractional QP, interpolate linearly between the picture QPs of the two neighbouring integer QPs. The
+  // per-picture QP rules (temporal layer scaling, offsets, clipping) are integer functions of the base QP, and the
+  // interpolation keeps the result between them, so the rate moves smoothly from one integer QP to the next.
+  const int qpNext = xGetQPForPicture( slice, m_pcEncCfg->m_QP + 1 );
+
+  return qp + m_pcEncCfg->m_QPFraction * ( qpNext - qp );
+}
+
+int EncSlice::xGetQPForPicture( const Slice* slice, const int baseQP )
 {
   const int lumaQpBDOffset = slice->sps->qpBDOffset[ CH_L ];
   int qp;
@@ -409,34 +499,9 @@ int EncSlice::xGetQPForPicture( const Slice* slice )
   }
   else
   {
-    qp = m_pcEncCfg->m_QP + slice->pic->gopAdaptedQP;
+    qp = getCascadeQP( *m_pcEncCfg, *slice->pic->gopEntry, slice->isIntra(), baseQP + slice->pic->gopAdaptedQP, lumaQpBDOffset );
 
-    if (m_pcEncCfg->m_usePerceptQPA)
-    {
-      const int tlayer = slice->pic->gopEntry->m_vtl;
-
-      qp = (slice->isIntra() ? std::min (qp, ((qp - std::min (3, floorLog2 (m_pcEncCfg->m_GOPSize) - 4/*TODO 3 with JVET-AC0149?*/)) * 15 + 3) >> 4) : highTL[tlayer] + ((qp * (16 + std::min (2, tlayer))) >> 4) + 0/*TODO +-1?*/);
-    }
-    else if( slice->isIntra() )
-    {
-      qp += m_pcEncCfg->m_intraQPOffset;
-    }
-    else
-    {
-      if( qp != -lumaQpBDOffset )
-      {
-        const GOPEntry &gopEntry = *(slice->pic->gopEntry);
-        // adjust QP according to the QP offset for the GOP entry.
-        qp += gopEntry.m_QPOffset;
-
-        // adjust QP according to QPOffsetModel for the GOP entry.
-        double dqpOffset = qp * gopEntry.m_QPOffsetModelScale + gopEntry.m_QPOffsetModelOffset + 0.5;
-        int qpOffset = (int)floor( Clip3<double>( 0.0, 3.0, dqpOffset ) );
-        qp += qpOffset;
-      }
-    }
-
-    if( m_pcEncCfg->m_blockImportanceMapping && !slice->pic->m_picShared->m_ctuBimQpOffset.empty() )
+    if( m_pcEncCfg->hasBlockQpOffsets() && !slice->pic->m_picShared->m_ctuBimQpOffset.empty() )
     {
       qp += slice->pic->m_picShared->m_picAuxQpOffset;
     }
@@ -550,11 +615,6 @@ void EncSlice::compressSlice( Picture* pic )
     cs.initStructData( slice->sliceQp );
   }
 
-  for( auto* thrRsrc : m_ThreadRsrc )
-  {
-    thrRsrc->m_encCu.initSlice( slice );
-  }
-
   for( auto* lnRsrc : m_TileLineEncRsrc )
   {
     lnRsrc->m_CABACEstimator    .initCtxModels( *slice );
@@ -595,20 +655,11 @@ void setJointCbCrModes( CodingStructure& cs, const Position topLeftLuma, const S
     const int       y1      = ( cbArea.y + cbArea.height < cs.picture->Cb().height ? cbArea.height : cbArea.height - 1 );
     const int       cbs     = orgCb.stride;
     const int       crs     = orgCr.stride;
-    const Pel*      pCb     = orgCb.buf + y0 * cbs;
-    const Pel*      pCr     = orgCr.buf + y0 * crs;
-    int64_t         sumCbCr = 0;
+    const Pel*      pCb     = orgCb.buf + y0 * cbs + x0;
+    const Pel*      pCr     = orgCr.buf + y0 * crs + x0;
 
     // determine inter-chroma transform sign from correlation between high-pass filtered (i.e., zero-mean) Cb and Cr planes
-    for( int y = y0; y < y1; y++, pCb += cbs, pCr += crs )
-    {
-      for( int x = x0; x < x1; x++ )
-      {
-        int cb = ( 12*(int)pCb[x] - 2*((int)pCb[x-1] + (int)pCb[x+1] + (int)pCb[x-cbs] + (int)pCb[x+cbs]) - ((int)pCb[x-1-cbs] + (int)pCb[x+1-cbs] + (int)pCb[x-1+cbs] + (int)pCb[x+1+cbs]) );
-        int cr = ( 12*(int)pCr[x] - 2*((int)pCr[x-1] + (int)pCr[x+1] + (int)pCr[x-crs] + (int)pCr[x+crs]) - ((int)pCr[x-1-crs] + (int)pCr[x+1-crs] + (int)pCr[x-1+crs] + (int)pCr[x+1+crs]) );
-        sumCbCr += cb*cr;
-      }
-    }
+    const int64_t   sumCbCr = g_pelBufOP.highPassCorrelation( pCb, cbs, pCr, crs, x1 - x0, y1 - y0, cs.sps->bitDepths[CH_C] );
 
     sgnFlag = ( sumCbCr < 0 );
   }
@@ -948,9 +999,10 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         ITT_TASKSTART( itt_domain_encode, itt_handle_ctuEncode );
 
         TileLineEncRsrc* lineEncRsrc = encSlice->m_TileLineEncRsrc[ lineIdx ];
-        PerThreadRsrc* taskRsrc      = encSlice->m_ThreadRsrc[ threadIdx ];
+        PerThreadRsrc* taskRsrc      = &encSlice->m_threadRsrc->get( threadIdx );
         EncCu& encCu                 = taskRsrc->m_encCu;
 
+        encCu.bindToPicture( encSlice->m_picEncState );
         encCu.setCtuEncRsrc( &lineEncRsrc->m_CABACEstimator, &taskRsrc->m_CtxCache, &lineEncRsrc->m_ReuseUniMv, &lineEncRsrc->m_BlkUniMvInfoBuffer, &lineEncRsrc->m_AffineProfList, &lineEncRsrc->m_CachedBvs );
         encCu.encodeCtu( pic, lineEncRsrc->m_prevQp, ctuPosX, ctuPosY );
 
@@ -1083,11 +1135,11 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         {
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_SAO, &cs, CH_L );
           TileLineEncRsrc* lineEncRsrc    = encSlice->m_TileLineEncRsrc[ lineIdx ];
-          PerThreadRsrc* taskRsrc         = encSlice->m_ThreadRsrc[ threadIdx ];
+          PerThreadRsrc* taskRsrc         = &encSlice->m_threadRsrc->get( threadIdx );
           EncSampleAdaptiveOffset& encSao = lineEncRsrc->m_encSao;
 
-          encSao.setCtuEncRsrc( &lineEncRsrc->m_SaoCABACEstimator, &taskRsrc->m_CtxCache );
-          encSao.storeCtuReco( cs, ctuArea, ctuPosX, ctuPosY );
+          encSao.setCtuEncRsrc( &lineEncRsrc->m_SaoCABACEstimator, &taskRsrc->m_CtxCache, &taskRsrc->m_saoCtuBuf );
+          encSao.loadCtuPreSao( cs, ctuArea, ctuPosY, encSlice->m_saoPreFilterEdges );
           encSao.getCtuStatistics( cs, encSlice->m_saoStatData, ctuArea, ctuRsAddr );
           encSao.decideCtuParams( cs, encSlice->m_saoStatData, encSlice->m_saoEnabled, encSlice->m_saoAllDisabled, ctuArea, ctuRsAddr, &encSlice->m_saoReconParams[ 0 ], cs.picture->getSAO() );
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_IGNORE, &cs, CH_L );
@@ -1111,10 +1163,11 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           encSlice->m_pALF->copyCTUforALF(cs, ctuPosX, ctuPosY);
         }
 
-        // DMVR refinement can be stored now
-        if( slice.sps->DMVR && !slice.picHeader->disDmvrFlag )
+        // The motion of the CTU is final, and so is its DMVR refinement, which only temporal motion vector
+        // prediction uses.
+        if( cs.hasColocatedMotionBuf() )
         {
-          CS::setRefinedMotionFieldCTU( cs, ctuPosX, ctuPosY );
+          CS::setColocatedMotionCTU( cs, ctuPosX, ctuPosY, slice.sps->DMVR && !slice.picHeader->disDmvrFlag );
         }
         ITT_TASKEND( itt_domain_encode, itt_handle_sao );
 
@@ -1153,7 +1206,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
           for( int ctu = firstCtuInRow; ctu <= ctuRsAddr; ctu++ )
           {
-            encSlice->m_pALF->getStatisticsCTU( *cs.picture, cs, recoBuf, ctu, encSlice->m_ThreadRsrc[ threadIdx ]->m_alfTempCtuBuf );
+            encSlice->m_pALF->getStatisticsCTU( *cs.picture, cs, recoBuf, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
           }
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_IGNORE, &cs, CH_L );
         }
@@ -1207,7 +1260,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           {
             // in sync lines mode: derive/select filter for the remaining lines
             TileLineEncRsrc* lineEncRsrc = encSlice->m_TileLineEncRsrc[ lineIdx ];
-            PerThreadRsrc*   taskRsrc    = encSlice->m_ThreadRsrc[ threadIdx ];
+            PerThreadRsrc*   taskRsrc    = &encSlice->m_threadRsrc->get( threadIdx );
             const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
             for(int ctu = firstCtuInRow; ctu <= ctuRsAddr; ctu++)
             {
@@ -1247,7 +1300,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
           for( int ctu = firstCtuInRow; ctu <= ctuRsAddr; ctu++ )
           {
-            encSlice->m_pALF->reconstructCTU_MT( *cs.picture, cs, ctu, encSlice->m_ThreadRsrc[ threadIdx ]->m_alfTempCtuBuf );
+            encSlice->m_pALF->reconstructCTU_MT( *cs.picture, cs, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
           }
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_IGNORE, &cs, CH_L );
         }
@@ -1275,8 +1328,8 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
           for( int ctu = firstCtuInRow; ctu <= ctuRsAddr; ctu++ )
           {
-            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, COMP_Cb, ctu, encSlice->m_ThreadRsrc[ threadIdx ]->m_alfTempCtuBuf );
-            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, COMP_Cr, ctu, encSlice->m_ThreadRsrc[ threadIdx ]->m_alfTempCtuBuf );
+            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, COMP_Cb, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
+            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, COMP_Cr, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
           }
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_IGNORE, &cs, CH_L );
         }
@@ -1328,7 +1381,7 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           {
             // in sync lines mode: derive/select filter for the remaining lines
             TileLineEncRsrc* lineEncRsrc = encSlice->m_TileLineEncRsrc[ lineIdx ];
-            PerThreadRsrc*   taskRsrc    = encSlice->m_ThreadRsrc[ threadIdx ];
+            PerThreadRsrc*   taskRsrc    = &encSlice->m_threadRsrc->get( threadIdx );
             const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
             encSlice->m_pALF->selectCcAlfFilterForCtuLine( cs, COMP_Cb, cs.getRecoBuf(), &lineEncRsrc->m_AlfCABACEstimator, &taskRsrc->m_CtxCache, firstCtuInRow, ctuRsAddr );
             encSlice->m_pALF->selectCcAlfFilterForCtuLine( cs, COMP_Cr, cs.getRecoBuf(), &lineEncRsrc->m_AlfCABACEstimator, &taskRsrc->m_CtxCache, firstCtuInRow, ctuRsAddr );
@@ -1365,8 +1418,8 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
           for( int ctu = firstCtuInRow; ctu <= ctuRsAddr; ctu++ )
           {
-            encSlice->m_pALF->applyCcAlfFilterCTU( cs, COMP_Cb, ctu, encSlice->m_ThreadRsrc[ threadIdx ]->m_alfTempCtuBuf );
-            encSlice->m_pALF->applyCcAlfFilterCTU( cs, COMP_Cr, ctu, encSlice->m_ThreadRsrc[ threadIdx ]->m_alfTempCtuBuf );
+            encSlice->m_pALF->applyCcAlfFilterCTU( cs, COMP_Cb, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
+            encSlice->m_pALF->applyCcAlfFilterCTU( cs, COMP_Cr, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
           }
         }
 

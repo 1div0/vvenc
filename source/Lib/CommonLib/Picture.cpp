@@ -183,6 +183,7 @@ Picture::Picture()
     , isMeanQPLimited     ( false )
     , picInitialQP        ( -1 )
     , picInitialLambda    ( -1.0 )
+    , picQPFraction       ( 0.0 )
     , picMemorySTA        ( -1 )
     , picVA               ()
     , isSccWeak           ( false )
@@ -198,7 +199,7 @@ Picture::Picture()
     , useQtbttSpeedUpMode ( 0 )
     , actualHeadBits      ( 0 )
     , actualTotalBits     ( 0 )
-    , encRCPic            ( nullptr )
+    , encRCPic            ()
     , picApsGlobal        ( nullptr )
     , refApsGlobal        ( nullptr )
 {
@@ -243,7 +244,7 @@ void Picture::reset()
   isSceneCutCheckAdjQP = false;
   actualHeadBits       = 0;
   actualTotalBits      = 0;
-  encRCPic             = nullptr;
+  encRCPic             . reset();
   picApsGlobal         = nullptr;
   refApsGlobal         = nullptr;
 
@@ -319,21 +320,30 @@ void Picture::releaseSharedBuffers()
   m_sharedBufs[ PIC_FILT_ORIGINAL ] = nullptr;
 }
 
-void Picture::createTempBuffers( unsigned _maxCUSize )
+void Picture::createEncodingBuffers()
 {
-  CHECK( !cs, "Coding structure is required a this point!" );
+  CHECK( !cs, "Coding structure is required at this point!" );
 
-  // SAO reads/writes +-1 sample, especially SIMD
-  m_picBufs[PIC_SAO_TEMP].create( chromaFormat, Y(), cs->pcv->maxCUSize, 2, MEMORY_ALIGN_DEF_SIZE );
-
-  if( cs ) cs->rebindPicBufs();
+  if( !m_picBufs[PIC_RECONSTRUCTION].valid() )
+  {
+    m_picBufs[PIC_RECONSTRUCTION].create( chromaFormat, Area( lumaPos(), lumaSize() ), cs->sps->CTUSize, margin, MEMORY_ALIGN_DEF_SIZE );
+  }
+  cs->createMotionBuf();
+  if( cs->sps->temporalMVPEnabled )
+  {
+    cs->createColocatedMotionBuf();
+  }
+  cs->rebindPicBufs();
 }
 
-void Picture::destroyTempBuffers()
+void Picture::releaseEncodingBuffers()
 {
-  m_picBufs[PIC_SAO_TEMP].destroy();
-
-  if( cs ) cs->rebindPicBufs();
+  m_picBufs[PIC_RECONSTRUCTION].destroy();
+  if( cs )
+  {
+    cs->destroyMotionBuf();
+    cs->rebindPicBufs();
+  }
 }
 
 const CPelBuf     Picture::getOrigBufPrev (const CompArea &blk, const PrevFrameType type) const { return (m_bufsOrigPrev[ type ] && blk.valid() ? m_bufsOrigPrev[ type ]->getBuf (blk) : PelBuf()); }
@@ -386,10 +396,6 @@ void Picture::finalInit( const VPS& _vps, const SPS& sps, const PPS& pps, PicHea
   vps         = &_vps;
   dci         = nullptr;
 
-  if( !m_picBufs[PIC_RECONSTRUCTION].valid() )
-  {
-    m_picBufs[ PIC_RECONSTRUCTION ].create( chromaFormat, Area( lumaPos(), lumaSize() ), sps.CTUSize, margin, MEMORY_ALIGN_DEF_SIZE );
-  }
   if( !m_tileColsDone )
   {
     m_tileColsDone = new std::vector<std::atomic<int>> ( pps.pcv->heightInCtus );

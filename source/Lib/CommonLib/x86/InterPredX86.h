@@ -51,6 +51,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonDefX86.h"
 #include "Rom.h"
 #include "InterPrediction.h"
+#include "InterpolationFilter4x4X86.h"
 
 #if defined(TARGET_SIMD_X86)  && ENABLE_SIMD_OPT_BDOF
 
@@ -68,7 +69,7 @@ static inline int rightShiftMSB(int numer, int denom)
 }
   
 template<X86_VEXT vext>
-static inline void addBIOAvg4_SSE(const int16_t* src0, const int16_t* src1, int16_t* dst, ptrdiff_t dstStride, const int16_t* gradX0, const int16_t* gradX1, const int16_t* gradY0, const int16_t* gradY1, ptrdiff_t widthG, int tmpx, int tmpy, int shift, int offset, const ClpRng& clpRng)
+static ALWAYS_INLINE void addBIOAvg4_SSE(const int16_t* src0, const int16_t* src1, int16_t* dst, ptrdiff_t dstStride, const int16_t* gradX0, const int16_t* gradX1, const int16_t* gradY0, const int16_t* gradY1, ptrdiff_t widthG, int tmpx, int tmpy, int shift, int offset, const ClpRng& clpRng)
 {
   const ptrdiff_t src0Stride = widthG + 2;
   const ptrdiff_t src1Stride = widthG + 2;
@@ -98,7 +99,7 @@ static inline void addBIOAvg4_SSE(const int16_t* src0, const int16_t* src1, int1
 }
 
 #if USE_AVX2
-static inline void addBIOAvg4_2x_AVX2(const int16_t* src0, const int16_t* src1, int16_t* dst, ptrdiff_t dstStride, const int16_t* gradX0, const int16_t* gradX1, const int16_t* gradY0, const int16_t* gradY1, ptrdiff_t widthG, int tmpx0, int tmpx1, int tmpy0, int tmpy1, int shift, int offset, const ClpRng& clpRng)
+static ALWAYS_INLINE void addBIOAvg4_2x_AVX2(const int16_t* src0, const int16_t* src1, int16_t* dst, ptrdiff_t dstStride, const int16_t* gradX0, const int16_t* gradX1, const int16_t* gradY0, const int16_t* gradY1, ptrdiff_t widthG, int tmpx0, int tmpx1, int tmpy0, int tmpy1, int shift, int offset, const ClpRng& clpRng)
 {
   const ptrdiff_t src0Stride = widthG + 2;
   const ptrdiff_t src1Stride = widthG + 2;
@@ -353,8 +354,8 @@ static inline void calcBIOSums2x_AVX2(const Pel* srcY0Tmp, const Pel* srcY1Tmp, 
 }
 #endif
 
-template< X86_VEXT vext>
-void BiOptFlowCoreSIMD( const Pel* srcY0,
+template<X86_VEXT vext, int bitDepth>
+static void BiOptFlowCoreSIMDBitDepth( const Pel* srcY0,
                         const Pel* srcY1,
                         const Pel* gradX0,
                         const Pel* gradX1,
@@ -368,8 +369,9 @@ void BiOptFlowCoreSIMD( const Pel* srcY0,
                         const int  offset,
                         const int  limit,
                         const ClpRng& clpRng,
-                        const int bitDepth )
+                        const int /* bitDepth: the template argument */ )
 {
+  CHECKD( shiftNum != IF_INTERNAL_PREC + 1 - bitDepth, "BDOF shift" );
   const int widthG        = width  + 2 * BDOF_EXTEND_SIZE;
   const int stridePredMC  = widthG + 2;
         int offsetPos     = widthG * BDOF_EXTEND_SIZE + BDOF_EXTEND_SIZE;
@@ -403,7 +405,7 @@ void BiOptFlowCoreSIMD( const Pel* srcY0,
 
       //addBIOAvg4_SSE<vext>( srcY0Temp + stridePredMC + 1 + 0, srcY1Temp + stridePredMC + 1 + 0, dstY0 + 0, dstStride, gradX0 + OffPos + 0, gradX1 + OffPos + 0, gradY0 + OffPos + 0, gradY1 + OffPos + 0, widthG, tmpx0, tmpy0, shiftNum, offset, clpRng );
       //addBIOAvg4_SSE<vext>( srcY0Temp + stridePredMC + 1 + 4, srcY1Temp + stridePredMC + 1 + 4, dstY0 + 4, dstStride, gradX0 + OffPos + 4, gradX1 + OffPos + 4, gradY0 + OffPos + 4, gradY1 + OffPos + 4, widthG, tmpx1, tmpy1, shiftNum, offset, clpRng );
-      addBIOAvg4_2x_AVX2( srcY0Temp + stridePredMC + 1, srcY1Temp + stridePredMC + 1, dstY0, dstStride, gradX0 + OffPos, gradX1 + OffPos, gradY0 + OffPos, gradY1 + OffPos, widthG, tmpx0, tmpx1, tmpy0, tmpy1, shiftNum, offset, clpRng );
+      addBIOAvg4_2x_AVX2( srcY0Temp + stridePredMC + 1, srcY1Temp + stridePredMC + 1, dstY0, dstStride, gradX0 + OffPos, gradX1 + OffPos, gradY0 + OffPos, gradY1 + OffPos, widthG, tmpx0, tmpx1, tmpy0, tmpy1, IF_INTERNAL_PREC + 1 - bitDepth, offset, clpRng );
     }  // xu
 #else
     for( int xu = 0; xu < xUnit; xu++, srcY0Temp += 4, srcY1Temp += 4, dstY0 += 4, OffPos += 4, OffPad += 4 )
@@ -412,7 +414,7 @@ void BiOptFlowCoreSIMD( const Pel* srcY0,
 
       calcBIOSums_SSE<vext>( srcY0Temp, srcY1Temp, gradX0 + OffPad, gradX1 + OffPad, gradY0 + OffPad, gradY1 + OffPad, widthG, bitDepth, limit, tmpx, tmpy );
 
-      addBIOAvg4_SSE<vext> ( srcY0Temp + stridePredMC + 1, srcY1Temp + stridePredMC + 1, dstY0, dstStride, gradX0 + OffPos, gradX1 + OffPos, gradY0 + OffPos, gradY1 + OffPos, widthG, tmpx, tmpy, shiftNum, offset, clpRng );
+      addBIOAvg4_SSE<vext> ( srcY0Temp + stridePredMC + 1, srcY1Temp + stridePredMC + 1, dstY0, dstStride, gradX0 + OffPos, gradX1 + OffPos, gradY0 + OffPos, gradY1 + OffPos, widthG, tmpx, tmpy, IF_INTERNAL_PREC + 1 - bitDepth, offset, clpRng );
     }  // xu
 #endif
   }  // yu
@@ -421,6 +423,202 @@ void BiOptFlowCoreSIMD( const Pel* srcY0,
   _mm256_zeroupper();
 #endif
 }
+
+template< X86_VEXT vext>
+void BiOptFlowCoreSIMD( const Pel* srcY0,
+                        const Pel* srcY1,
+                        const Pel* gradX0,
+                        const Pel* gradX1,
+                        const Pel* gradY0,
+                        const Pel* gradY1,
+                        const int  width,
+                        const int  height,
+                              Pel* dstY,
+                        const ptrdiff_t dstStride,
+                        const int  shiftNum,
+                        const int  offset,
+                        const int  limit,
+                        const ClpRng& clpRng,
+                        const int bitDepth )
+{
+  CHECKD( bitDepth != clpRng.bd, "BDOF bit depth" );
+  dispatchBitDepth( clpRng.bd, [&]( auto bd ) { BiOptFlowCoreSIMDBitDepth<vext, decltype( bd )::value>( srcY0, srcY1, gradX0, gradX1, gradY0, gradY1, width, height, dstY, dstStride, shiftNum, offset, limit, clpRng, bitDepth ); } );
+}
+
+#if USE_AVX2
+// BDOF of a 16-wide block (16x16 or 16x8) in one pass: the gradients, the 6x6 window sums of every 4x4 subblock and
+// the corrected average, one row of 16 samples per register. Same output as gradFilter_SSE + the padding in
+// xApplyBDOF + BiOptFlowCoreSIMD, but without writing gradient planes or padding the predictions:
+// - the padding makes every border sample and border gradient a copy of the adjacent inner one, so the per-sample
+//   terms of row -1 equal those of row 0, row H those of row H-1, column -1 those of column 0 and column 16 those of
+//   column 15; the windows (rows 4yu-1..4yu+4, columns 4xu-1..4xu+4) count those inner rows and columns twice;
+// - the gradients still read the unpadded one-sample border of the predictions, as gradFilter_SSE does;
+// - each row's terms are computed once (BiOptFlowCoreSIMD computes the two rows shared by vertically adjacent windows
+//   twice, and 8 columns for every 6 it uses); each column's sum is an int16 sum of the same 6 values as there.
+
+// the five per-sample terms BDOF sums, for 16 columns (int16)
+struct BdofTerms16
+{
+  __m256i absGX, absGY, dIX, dIY, signGYGX;
+};
+
+static inline void addBdofTerms16( BdofTerms16& sum, const BdofTerms16& terms )
+{
+  sum.absGX    = _mm256_add_epi16( sum.absGX,    terms.absGX );
+  sum.absGY    = _mm256_add_epi16( sum.absGY,    terms.absGY );
+  sum.dIX      = _mm256_add_epi16( sum.dIX,      terms.dIX );
+  sum.dIY      = _mm256_add_epi16( sum.dIY,      terms.dIY );
+  sum.signGYGX = _mm256_add_epi16( sum.signGYGX, terms.signGYGX );
+}
+
+// the gradient differences of one row that the average needs
+struct BdofGradDiff16
+{
+  int16_t x[16];   // gradX0 - gradX1
+  int16_t y[16];   // gradY0 - gradY1
+};
+
+static inline __m256i loadPel16( const Pel* src )
+{
+  return _mm256_loadu_si256( ( const __m256i* ) src );
+}
+
+// the gradients of one prediction at 16 samples of a row, as gradFilter_SSE: differences of the neighbours >> 6
+static inline void bdofGradients16( const Pel* pred, const ptrdiff_t stride, __m256i& gradX, __m256i& gradY )
+{
+  gradX = _mm256_sub_epi16( _mm256_srai_epi16( loadPel16( pred + 1 ),      6 ), _mm256_srai_epi16( loadPel16( pred - 1 ),      6 ) );
+  gradY = _mm256_sub_epi16( _mm256_srai_epi16( loadPel16( pred + stride ), 6 ), _mm256_srai_epi16( loadPel16( pred - stride ), 6 ) );
+}
+
+// Returns the terms of one row (calcBIOSums2x_AVX2's operations) and also stores the row's gradient differences for
+// the average to gradDiff.
+static inline BdofTerms16 bdofRowTerms16( const Pel* pred0, const Pel* pred1, const ptrdiff_t stride, BdofGradDiff16& gradDiff )
+{
+  __m256i gradX0, gradY0, gradX1, gradY1;
+  bdofGradients16( pred0, stride, gradX0, gradY0 );
+  bdofGradients16( pred1, stride, gradX1, gradY1 );
+  _mm256_storeu_si256( ( __m256i* ) gradDiff.x, _mm256_sub_epi16( gradX0, gradX1 ) );
+  _mm256_storeu_si256( ( __m256i* ) gradDiff.y, _mm256_sub_epi16( gradY0, gradY1 ) );
+
+  const __m256i gX = _mm256_srai_epi16( _mm256_add_epi16( gradX0, gradX1 ), 1 );
+  const __m256i gY = _mm256_srai_epi16( _mm256_add_epi16( gradY0, gradY1 ), 1 );
+  const __m256i dI = _mm256_sub_epi16( _mm256_srai_epi16( loadPel16( pred1 ), 4 ), _mm256_srai_epi16( loadPel16( pred0 ), 4 ) );
+  return { _mm256_abs_epi16( gX ), _mm256_abs_epi16( gY ), _mm256_sign_epi16( dI, gX ), _mm256_sign_epi16( dI, gY ), _mm256_sign_epi16( gX, gY ) };
+}
+
+// Partial window sums (int32) of the four subblocks of a subblock row from its 16 column sums v (int16). Subblock k
+// covers columns 4k-1..4k+4, with column -1 = column 0 and column 16 = column 15. Per 128-bit half, 'outer' holds
+// subblock 0 | 3 and 'inner' subblock 1 | 2, each spread over 4 lanes.
+static inline void bdofWindowPartials16( const __m256i v, __m256i& outer, __m256i& inner )
+{
+  // v holds columns 0-7 | 8-15: subblock 0 is columns 0..4 with column 0 twice, subblock 3 columns 11..15 with 15 twice
+  outer = _mm256_madd_epi16( v, _mm256_setr_epi16( 2, 1, 1, 1, 1, 0, 0, 0,   0, 0, 0, 1, 1, 1, 1, 2 ) );
+  // subblocks 1 and 2 are columns 3..8 and 7..12: per half, alignr by 3 samples joins lanes 3..7 of 'low'
+  // (columns 0-7 | 4-11) with lanes 0..2 of 'high' (columns 8-15 | 12-15) to columns 3-10 | 7-14
+  const __m256i low  = _mm256_permute4x64_epi64( v, 0x94 );   // 64-bit quarters 0, 1 | 1, 2
+  const __m256i high = _mm256_permute4x64_epi64( v, 0xfe );   // quarters 2, 3 | 3, 3
+  inner = _mm256_madd_epi16( _mm256_alignr_epi8( high, low, 6 ), _mm256_setr_epi16( 1, 1, 1, 1, 1, 1, 0, 0,   1, 1, 1, 1, 1, 1, 0, 0 ) );
+}
+
+// the window sums of the four subblocks for two terms: lanes 0..3 = subblocks 0..3 of a, lanes 4..7 those of b
+static inline __m256i bdofWindowSums16( const __m256i a, const __m256i b )
+{
+  __m256i outerA, innerA, outerB, innerB;
+  bdofWindowPartials16( a, outerA, innerA );
+  bdofWindowPartials16( b, outerB, innerB );
+  // per half: subblocks 0 | 3 of a, 1 | 2 of a, 0 | 3 of b, 1 | 2 of b
+  const __m256i sums = _mm256_hadd_epi32( _mm256_hadd_epi32( outerA, innerA ), _mm256_hadd_epi32( outerB, innerB ) );
+  return _mm256_permutevar8x32_epi32( sums, _mm256_setr_epi32( 0, 1, 5, 4, 2, 3, 7, 6 ) );
+}
+
+// The motion refinements (tmpx, tmpy) of the four subblocks, computed as calcBIOSums2x_AVX2 does for each, from the
+// window sums absG = absGX | absGY, dI = dIX | dIY and signGYGX (lanes 0..3 | 4..7 = subblocks 0..3). Returns per
+// subblock the (tmpx, tmpy) int16 pair the average's madd uses: (tmpx & 0xffff) | (tmpy << 16).
+static inline __m128i bdofMotion16( const __m256i absG, const __m256i dI, const __m256i signGYGX, const int limit )
+{
+  // rightShiftMSB( n, d ) = n >> floor( log2( d ) ): the exponent of d as a float (exact, d < 2^24); a zero sum
+  // means no refinement
+  const __m256i msbPos = _mm256_sub_epi32( _mm256_srli_epi32( _mm256_castps_si256( _mm256_cvtepi32_ps( absG ) ), 23 ), _mm256_set1_epi32( 127 ) );
+  const __m256i isZero = _mm256_cmpeq_epi32( absG, _mm256_setzero_si256() );
+  const __m256i vMin   = _mm256_set1_epi32( -limit );
+  const __m256i vMax   = _mm256_set1_epi32( limit );
+  auto refine = [&]( const __m256i numer ) { return _mm256_andnot_si256( isZero, _mm256_min_epi32( vMax, _mm256_max_epi32( vMin, _mm256_srav_epi32( numer, msbPos ) ) ) ); };
+
+  const __m256i dI4  = _mm256_slli_epi32( dI, 2 );
+  const __m256i tmpx = refine( dI4 );   // lanes 0..3
+  // tmpData = sumSignGYGX * tmpx >> 1 with tmpx copied to lanes 4..7 (|product| < 2^20: equals the split form)
+  const __m256i tmpData = _mm256_srai_epi32( _mm256_mullo_epi32( signGYGX, _mm256_permute2x128_si256( tmpx, tmpx, 0x00 ) ), 1 );
+  const __m256i tmpy    = refine( _mm256_sub_epi32( dI4, tmpData ) );   // lanes 4..7
+  return _mm_or_si128( _mm_and_si128( _mm256_castsi256_si128( tmpx ), _mm_set1_epi32( 0xffff ) ), _mm_slli_epi32( _mm256_extracti128_si256( tmpy, 1 ), 16 ) );
+}
+
+// the corrected average of 4 rows (addBIOAvg4_2x_AVX2's operations); motion: the four subblocks' (tmpx, tmpy) pairs
+static inline void bdofAverage4Rows16( const Pel* pred0, const Pel* pred1, const ptrdiff_t predStride, const BdofGradDiff16* gradDiff, Pel* dst, const ptrdiff_t dstStride,
+                                       const __m128i motion, const int shiftNum, const int offset, const ClpRng& clpRng )
+{
+  // unpacklo / unpackhi of a row give columns 0-3 | 8-11 and 4-7 | 12-15, which belong to subblocks 0 | 2 and 1 | 3
+  const __m256i motionLo = _mm256_permutevar8x32_epi32( _mm256_castsi128_si256( motion ), _mm256_setr_epi32( 0, 0, 0, 0, 2, 2, 2, 2 ) );
+  const __m256i motionHi = _mm256_permutevar8x32_epi32( _mm256_castsi128_si256( motion ), _mm256_setr_epi32( 1, 1, 1, 1, 3, 3, 3, 3 ) );
+  const __m256i ones     = _mm256_set1_epi16( 1 );
+  const __m256i vOffset  = _mm256_set1_epi32( offset );
+  const __m256i vMin     = _mm256_set1_epi32( clpRng.min() );
+  const __m256i vMax     = _mm256_set1_epi32( clpRng.max() );
+
+  for( int y = 0; y < 4; y++, pred0 += predStride, pred1 += predStride, gradDiff++, dst += dstStride )
+  {
+    const __m256i gradDiffX = _mm256_loadu_si256( ( const __m256i* ) gradDiff->x );
+    const __m256i gradDiffY = _mm256_loadu_si256( ( const __m256i* ) gradDiff->y );
+    const __m256i src0      = loadPel16( pred0 );
+    const __m256i src1      = loadPel16( pred1 );
+    // tmpx * gradDiffX + tmpy * gradDiffY + src0 + src1 in int32: madd of the interleaved pairs (with ones: src0 + src1)
+    __m256i lo = _mm256_add_epi32( _mm256_madd_epi16( _mm256_unpacklo_epi16( gradDiffX, gradDiffY ), motionLo ), _mm256_madd_epi16( _mm256_unpacklo_epi16( src0, src1 ), ones ) );
+    __m256i hi = _mm256_add_epi32( _mm256_madd_epi16( _mm256_unpackhi_epi16( gradDiffX, gradDiffY ), motionHi ), _mm256_madd_epi16( _mm256_unpackhi_epi16( src0, src1 ), ones ) );
+    lo = _mm256_min_epi32( vMax, _mm256_max_epi32( vMin, _mm256_srai_epi32( _mm256_add_epi32( lo, vOffset ), shiftNum ) ) );
+    hi = _mm256_min_epi32( vMax, _mm256_max_epi32( vMin, _mm256_srai_epi32( _mm256_add_epi32( hi, vOffset ), shiftNum ) ) );
+    // packs restores the column order; the values are clipped already, so it does not saturate
+    _mm256_storeu_si256( ( __m256i* ) dst, _mm256_packs_epi32( lo, hi ) );
+  }
+}
+
+// pred0, pred1: the blocks' first samples in the unpadded predictions (one-sample border around them)
+static void BDOF16_AVX2( const Pel* pred0, const Pel* pred1, const ptrdiff_t predStride, const int height, Pel* dst, const ptrdiff_t dstStride,
+                         const int shiftNum, const int offset, const int limit, const ClpRng& clpRng )
+{
+  CHECKD( height != 8 && height != 16, "BDOF16_AVX2: height" );
+  alignas( 32 ) BdofGradDiff16 gradDiff[MAX_BDOF_APPLICATION_REGION];
+
+  // the sum of rows y0-1 and y0 of the next window; row -1 is a copy of row 0
+  BdofTerms16 carry = bdofRowTerms16( pred0, pred1, predStride, gradDiff[0] );
+  addBdofTerms16( carry, carry );
+
+  for( int y0 = 0; y0 < height; y0 += 4 )
+  {
+    BdofTerms16 window = carry;
+    for( int y = y0 + 1; y < y0 + 3; y++ )
+    {
+      addBdofTerms16( window, bdofRowTerms16( pred0 + y * predStride, pred1 + y * predStride, predStride, gradDiff[y] ) );
+    }
+    const BdofTerms16 lastRow = bdofRowTerms16( pred0 + ( y0 + 3 ) * predStride, pred1 + ( y0 + 3 ) * predStride, predStride, gradDiff[y0 + 3] );
+    addBdofTerms16( window, lastRow );
+    if( y0 + 4 < height )
+    {
+      const BdofTerms16 below = bdofRowTerms16( pred0 + ( y0 + 4 ) * predStride, pred1 + ( y0 + 4 ) * predStride, predStride, gradDiff[y0 + 4] );
+      addBdofTerms16( window, below );
+      carry = lastRow;
+      addBdofTerms16( carry, below );
+    }
+    else
+    {
+      addBdofTerms16( window, lastRow );   // row H is a copy of row H-1
+    }
+
+    const __m128i motion = bdofMotion16( bdofWindowSums16( window.absGX, window.absGY ), bdofWindowSums16( window.dIX, window.dIY ),
+                                         bdofWindowSums16( window.signGYGX, window.signGYGX ), limit );
+    bdofAverage4Rows16( pred0 + y0 * predStride, pred1 + y0 * predStride, predStride, gradDiff + y0, dst + y0 * dstStride, dstStride, motion, shiftNum, offset, clpRng );
+  }
+  _mm256_zeroupper();
+}
+#endif
 
 template< X86_VEXT vext, bool PAD = true>
 void gradFilter_SSE(const Pel* src, int srcStride, int width, int height, int gradStride, Pel* gradX, Pel* gradY, const int bitDepth)
@@ -628,6 +826,369 @@ void applyPROF_SSE(Pel* dstPel, int dstStride, const Pel* srcPel, int srcStride,
     dstPel += (dstStride  << 1);
   }
 #endif
+}
+
+// One row of the 6x6 PROF window, columns -1 .. 6 of the sub-block row at ref (only -1 .. 4 are used), converted to
+// the 14-bit intermediate format of the prediction with the same 16-bit arithmetic as the scalar border copy.
+// The two extra samples on the right stay inside the picture margin: xPredAffineBlk clips each sub-block MV so that
+// it moves the CU origin at most 7 samples past the right picture edge, the sub-block starts at most CTUSize - 4 into
+// the CU and xOffset adds 1, so the load ends at most CTUSize + 10 samples past the edge, inside the CTUSize + 16
+// margin of the reference pictures (EncStage.h).
+// borderShift is a template argument: an immediate shift, which SIMDE's Neon translation also needs.
+template<int borderShift>
+static ALWAYS_INLINE __m128i profBorderRow( const Pel* ref )
+{
+  const __m128i row = _mm_loadu_si128( ( const __m128i* ) ( ref - 1 ) );
+  return _mm_sub_epi16( _mm_slli_epi16( row, borderShift ), _mm_set1_epi16( IF_INTERNAL_OFFS ) );
+}
+
+// PROF of one 4x4 affine sub-block. pred holds the filtered sub-block, ref its nearest integer position in the
+// reference picture, which supplies the one-sample border. Each window row lives in one register (columns -1 .. 6 in
+// lanes 0 .. 7), so both gradients are register shifts: gradX = right - left two lanes apart, gradY = the row below
+// minus the row above. The arithmetic matches gradFilter_SSE< vext, false > followed by applyPROF_SSE, including the
+// saturating packs and adds. Always inlined into affineLumaCU_SSE, which runs it for every sub-block.
+template<X86_VEXT vext, int borderShift>
+ALWAYS_INLINE void affinePROF4x4_SSE( Pel* dst, int dstStride, const Pel* pred, int predStride, const Pel* ref, int refStride, const int16_t* dMvXY, const bool bi, int shiftNum, Pel offset, const ClpRng& clpRng )
+{
+  const int     dILimit    = 1 << std::max<int>( clpRng.bd + 1, 13 );
+  const __m128i dIMin      = _mm_set1_epi32( -dILimit );
+  const __m128i dIMax      = _mm_set1_epi32( dILimit - 1 );
+
+  // Window rows -1 .. 4, each shifted right by 6 as the gradient filter does: the top and bottom rows come from the
+  // reference only (their corner lanes are never used), the inner rows take the prediction in lanes 1 .. 4 (blend
+  // mask 0x1E).
+  __m128i predRow[4];
+  __m128i window[6];
+  window[0] = _mm_srai_epi16( profBorderRow<borderShift>( ref - refStride ), 6 );
+  for( int r = 0; r < 4; r++ )
+  {
+    predRow[r]        = _vv_loadl_epi64( ( const __m128i* ) ( pred + r * predStride ) );
+    const __m128i row = _mm_blend_epi16( profBorderRow<borderShift>( ref + r * refStride ), _mm_slli_si128( predRow[r], 2 ), 0x1E );
+    window[r + 1]     = _mm_srai_epi16( row, 6 );
+  }
+  window[5] = _mm_srai_epi16( profBorderRow<borderShift>( ref + 4 * refStride ), 6 );
+
+  // dI = dMvX * gradX + dMvY * gradY per sample, clipped to the PROF limit (32 bit, one row per register).
+  __m128i dI[4];
+  for( int r = 0; r < 4; r++ )
+  {
+    const __m128i gradX = _mm_sub_epi16( _mm_srli_si128( window[r + 1], 4 ), window[r + 1] );
+    const __m128i gradY = _mm_srli_si128( _mm_sub_epi16( window[r + 2], window[r] ), 2 );
+    const __m128i dMv   = _mm_loadu_si128( ( const __m128i* ) ( dMvXY + 8 * r ) );
+    dI[r] = _mm_madd_epi16( dMv, _mm_unpacklo_epi16( gradX, gradY ) );
+    dI[r] = _mm_min_epi32( dIMax, _mm_max_epi32( dIMin, dI[r] ) );
+  }
+
+  const __m128i vOffset = _mm_set1_epi16( offset );
+  const __m128i vMin    = _mm_set1_epi16( clpRng.min() );
+  const __m128i vMax    = _mm_set1_epi16( clpRng.max() );
+  for( int r = 0; r < 4; r += 2 )
+  {
+    __m128i res = _mm_add_epi16( _mm_packs_epi32( dI[r], dI[r + 1] ), _mm_unpacklo_epi64( predRow[r], predRow[r + 1] ) );
+    if( !bi )
+    {
+      res = _mm_srai_epi16( _mm_adds_epi16( res, vOffset ), shiftNum );
+      res = _mm_min_epi16( vMax, _mm_max_epi16( vMin, res ) );
+    }
+    _vv_storel_epi64( ( __m128i* ) ( dst + r * dstStride ), res );
+    _vv_storel_epi64( ( __m128i* ) ( dst + ( r + 1 ) * dstStride ), _mm_unpackhi_epi64( res, res ) );
+  }
+}
+
+// The MV of one luma sub-block, as xPredAffineBlk derives it: the affine model at the sub-block centre, rounded to
+// 1/16 sample and to the MV storage range. It is stored for the chroma pass, which reads the luma MVs. (A CU whose MV
+// spread is over the limit, where every sub-block takes the MV at the CU centre, is predicted before the CU kernel.)
+static inline Mv affineLumaSubblockMv( const InterPredInterpolation::AffineLumaCU& cu, int w, int h )
+{
+  const int half = AFFINE_MIN_BLOCK_SIZE >> 1;
+  const int x    = half + w;
+  const int y    = half + h;
+  int mvHor      = cu.mvScaleHor + cu.dMvHorX * x + cu.dMvVerX * y;
+  int mvVer      = cu.mvScaleVer + cu.dMvHorY * x + cu.dMvVerY * y;
+  roundAffineMv( mvHor, mvVer, cu.roundShift );
+  Mv mv( mvHor, mvVer );
+  mv.clipToStorageBitDepth();
+  cu.storedMv[( h / AFFINE_MIN_BLOCK_SIZE ) * cu.storedMvStride + w / AFFINE_MIN_BLOCK_SIZE] = mv;
+  return mv;
+}
+
+// The 6-tap 4x4 luma filter of m_filter4x4[0][isLast] without the call; src points at the sub-block.
+template<X86_VEXT vext, bool isLast>
+static ALWAYS_INLINE void affineLumaFilter4x4( const ClpRng& clpRng, const Pel* src, int srcStride, Pel* dst, int dstStride,
+                                               const TFilterCoeff* coeffH, const TFilterCoeff* coeffV, const Filter4x4N6Rounding& rnd )
+{
+  src -= 2 + 2 * srcStride;
+#if USE_AVX2
+  if( vext >= AVX2 )
+  {
+    simdFilter4x4_N6_AVX2<isLast>( clpRng, src, srcStride, dst, dstStride, coeffH, coeffV, rnd.offset1st, rnd.shift1st, rnd.offset2nd, rnd.shift2nd );
+    return;
+  }
+#endif
+  simdFilter4x4_N6_SSE<isLast, false>( clpRng, src, srcStride, dst, dstStride, coeffH, coeffV, rnd.offset1st, rnd.shift1st, rnd.offset2nd, rnd.shift2nd );
+}
+
+// Where one luma sub-block of the CU loop reads the reference: its MV, clipped to the reference window, split into the
+// integer position (ref) and the 1/16 fractions; nearest is the nearest integer position, which PROF takes its border
+// from.
+struct AffineLumaSubblockRef
+{
+  const Pel* ref;
+  const Pel* nearest;
+  int        xFrac, yFrac;
+};
+
+static ALWAYS_INLINE AffineLumaSubblockRef affineLumaSubblockRef( const InterPredInterpolation::AffineLumaCU& cu, int w, int h )
+{
+  const Mv  mv    = affineLumaSubblockMv( cu, w, h );
+  const int mvHor = std::min<int>( cu.horMax, std::max<int>( cu.horMin, mv.hor ) );
+  const int mvVer = std::min<int>( cu.verMax, std::max<int>( cu.verMin, mv.ver ) );
+  AffineLumaSubblockRef r;
+  r.xFrac   = mvHor & 15;
+  r.yFrac   = mvVer & 15;
+  r.ref     = cu.ref + ( h + ( mvVer >> 4 ) ) * cu.refStride + w + ( mvHor >> 4 );
+  r.nearest = r.ref + ( r.yFrac >> 3 ) * cu.refStride + ( r.xFrac >> 3 );
+  return r;
+}
+
+// One luma sub-block of the CU loop: its 4x4 filter into dst. Returns the sub-block's nearest integer position.
+template<X86_VEXT vext, bool isLast>
+static ALWAYS_INLINE const Pel* affineLumaPredict4x4( const InterPredInterpolation::AffineLumaCU& cu, int w, int h,
+                                                      const Filter4x4N6Rounding& rnd, Pel* dst, int dstStride )
+{
+  const AffineLumaSubblockRef r = affineLumaSubblockRef( cu, w, h );
+  affineLumaFilter4x4<vext, isLast>( cu.clpRng, r.ref, cu.refStride, dst, dstStride,
+                                     InterpolationFilter::m_lumaFilter4x4[r.xFrac], InterpolationFilter::m_lumaFilter4x4[r.yFrac], rnd );
+  return r.nearest;
+}
+
+#if USE_AVX2
+// Coefficient pair (k, k + 1) of the left sub-block's filter in the low 128-bit lane, of the right one's in the high lane.
+static ALWAYS_INLINE __m256i coeffPairLanes( const TFilterCoeff* left, const TFilterCoeff* right, int k )
+{
+  return _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_set1_epi32( xCoeffPair( left + k ) ) ),
+                                  _mm_set1_epi32( xCoeffPair( right + k ) ), 1 );
+}
+
+// The 14-bit (not last) 4x4 6-tap filter of two side-by-side sub-blocks in one pass, the left one in the low 128-bit
+// lane and the right one in the high lane, each with its own fractions. Per lane these are the sums of
+// simdFilter4x4_N6_AVX2<false>: the same sample pairs and coefficient pairs, the same multiply-add order and the same
+// saturating packs, so the results are identical. The output is in the layout affinePROF4x4Pair_AVX2 works in:
+// pred[0] holds rows 0 and 1 of each sub-block (row 0 in the low 64 bits of its lane), pred[1] rows 2 and 3. Unlike
+// a filter per sub-block, the hand-off to PROF needs no reorder across the lanes and no trip through memory.
+// srcLeft and srcRight point at the sub-blocks; the reads are those of the single 4x4 filter.
+static ALWAYS_INLINE void affineLumaFilter4x4Pair_AVX2( const Pel* srcLeft, const Pel* srcRight, int srcStride,
+                                                        const TFilterCoeff* coeffHLeft, const TFilterCoeff* coeffHRight,
+                                                        const TFilterCoeff* coeffVLeft, const TFilterCoeff* coeffVRight,
+                                                        const Filter4x4N6Rounding& rnd, __m256i* pred )
+{
+  srcLeft  -= 2 + 2 * srcStride;
+  srcRight -= 2 + 2 * srcStride;
+  const __m256i h12 = coeffPairLanes( coeffHLeft, coeffHRight, 1 );
+  const __m256i h34 = coeffPairLanes( coeffHLeft, coeffHRight, 3 );
+  const __m256i h56 = coeffPairLanes( coeffHLeft, coeffHRight, 5 );
+  const __m256i off = _mm256_set1_epi32( rnd.offset1st );
+
+  // horizontal filter of the 9 rows the 4 output rows need: rows[y] holds row y of both sub-blocks as 32-bit values
+  __m256i rows[9];
+  for( int y = 0; y < 9; y++ )
+  {
+    const Pel*    left  = srcLeft  + y * srcStride;
+    const Pel*    right = srcRight + y * srcStride;
+    const __m256i from0 = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) left ) ),
+                                                   _mm_loadu_si128( ( const __m128i* ) right ), 1 );               // samples 0..7
+    const __m256i from1 = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) ( left + 1 ) ) ),
+                                                   _mm_loadu_si128( ( const __m128i* ) ( right + 1 ) ), 1 );       // samples 1..8
+    const __m256i samplePairs0 = _mm256_unpacklo_epi16( from0, from1 );                  // (0,1) (1,2) (2,3) (3,4)
+    const __m256i samplePairs4 = _mm256_unpackhi_epi16( from0, from1 );                  // (4,5) (5,6) (6,7) (7,8)
+    const __m256i samplePairs2 = _mm256_alignr_epi8( samplePairs4, samplePairs0, 8 );    // (2,3) (3,4) (4,5) (5,6)
+    __m256i sum = _mm256_madd_epi16( samplePairs0, h12 );
+    sum = _mm256_add_epi32( sum, _mm256_madd_epi16( samplePairs2, h34 ) );
+    sum = _mm256_add_epi32( sum, _mm256_madd_epi16( samplePairs4, h56 ) );
+    rows[y] = _mm256_srai_epi32( _mm256_add_epi32( sum, off ), rnd.shift1st );
+  }
+
+  // vertical filter: rowPairs[y] holds rows y and y + 1 as interleaved 16-bit values, so output row y is three
+  // multiply-adds, of the pairs (y, y + 1), (y + 2, y + 3) and (y + 4, y + 5)
+  const __m256i interleave = _mm256_setr_epi8( 0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15,
+                                               0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15 );
+  __m256i rowPairs[8];
+  for( int y = 0; y < 8; y++ )
+  {
+    rowPairs[y] = _mm256_shuffle_epi8( _mm256_packs_epi32( rows[y], rows[y + 1] ), interleave );
+  }
+  const __m256i v12  = coeffPairLanes( coeffVLeft, coeffVRight, 1 );
+  const __m256i v34  = coeffPairLanes( coeffVLeft, coeffVRight, 3 );
+  const __m256i v56  = coeffPairLanes( coeffVLeft, coeffVRight, 5 );
+  const __m256i off2 = _mm256_set1_epi32( rnd.offset2nd );
+  __m256i out[4];
+  for( int y = 0; y < 4; y++ )
+  {
+    __m256i sum = _mm256_add_epi32( off2, _mm256_madd_epi16( rowPairs[y], v12 ) );
+    sum = _mm256_add_epi32( sum, _mm256_madd_epi16( rowPairs[y + 2], v34 ) );
+    sum = _mm256_add_epi32( sum, _mm256_madd_epi16( rowPairs[y + 4], v56 ) );
+    out[y] = _mm256_srai_epi32( sum, rnd.shift2nd );
+  }
+  pred[0] = _mm256_packs_epi32( out[0], out[1] );
+  pred[1] = _mm256_packs_epi32( out[2], out[3] );
+}
+
+// profBorderRow for two side-by-side sub-blocks, one per 128-bit lane.
+template<int borderShift>
+static ALWAYS_INLINE __m256i profBorderRowPair( const Pel* refLeft, const Pel* refRight )
+{
+  const __m256i row = _mm256_inserti128_si256( _mm256_castsi128_si256( _mm_loadu_si128( ( const __m128i* ) ( refLeft - 1 ) ) ),
+                                               _mm_loadu_si128( ( const __m128i* ) ( refRight - 1 ) ), 1 );
+  return _mm256_sub_epi16( _mm256_slli_epi16( row, borderShift ), _mm256_set1_epi16( IF_INTERNAL_OFFS ) );
+}
+
+// affinePROF4x4_SSE for two side-by-side sub-blocks of a CU at once: the left one in the low 128-bit lane, the right
+// one in the high lane. Every step of the 4x4 PROF is lane-local (byte shifts, blend, unpack, madd, packs, adds,
+// min / max), so each lane computes exactly what affinePROF4x4_SSE computes for its sub-block, for about the work of
+// one. pred is the output of affineLumaFilter4x4Pair_AVX2; dMvRows the CU's dMv pairs, row r in both lanes.
+template<bool bi, int borderShift>
+static ALWAYS_INLINE void affinePROF4x4Pair_AVX2( Pel* dst, int dstStride, const __m256i* pred, const Pel* refLeft, const Pel* refRight,
+                                                  int refStride, const __m256i* dMvRows, int shiftNum, Pel offset,
+                                                  const ClpRng& clpRng )
+{
+  const int     dILimit   = 1 << std::max<int>( clpRng.bd + 1, 13 );
+  const __m256i dIMin     = _mm256_set1_epi32( -dILimit );
+  const __m256i dIMax     = _mm256_set1_epi32( dILimit - 1 );
+
+  // Window rows -1 .. 4: prediction row r of each sub-block (from pred, moved to lanes 1 .. 4) between its border
+  // samples. Rows 1 and 3 sit in the high 64 bits of pred's lanes, so they shift right by 6 bytes instead of left by 2.
+  __m256i window[6];
+  window[0] = _mm256_srai_epi16( profBorderRowPair<borderShift>( refLeft - refStride, refRight - refStride ), 6 );
+  for( int r = 0; r < 4; r++ )
+  {
+    const __m256i predRow = r & 1 ? _mm256_bsrli_epi128( pred[r >> 1], 6 ) : _mm256_bslli_epi128( pred[r >> 1], 2 );
+    const __m256i row     = _mm256_blend_epi16( profBorderRowPair<borderShift>( refLeft + r * refStride, refRight + r * refStride ),
+                                                predRow, 0x1E );
+    window[r + 1]     = _mm256_srai_epi16( row, 6 );
+  }
+  window[5] = _mm256_srai_epi16( profBorderRowPair<borderShift>( refLeft + 4 * refStride, refRight + 4 * refStride ), 6 );
+
+  __m256i dI[4];
+  for( int r = 0; r < 4; r++ )
+  {
+    const __m256i gradX = _mm256_sub_epi16( _mm256_bsrli_epi128( window[r + 1], 4 ), window[r + 1] );
+    const __m256i gradY = _mm256_bsrli_epi128( _mm256_sub_epi16( window[r + 2], window[r] ), 2 );
+    dI[r] = _mm256_madd_epi16( dMvRows[r], _mm256_unpacklo_epi16( gradX, gradY ) );
+    dI[r] = _mm256_min_epi32( dIMax, _mm256_max_epi32( dIMin, dI[r] ) );
+  }
+
+  const __m256i vOffset = _mm256_set1_epi16( offset );
+  const __m256i vMin    = _mm256_set1_epi16( clpRng.min() );
+  const __m256i vMax    = _mm256_set1_epi16( clpRng.max() );
+  for( int r = 0; r < 4; r += 2 )
+  {
+    __m256i res = _mm256_add_epi16( _mm256_packs_epi32( dI[r], dI[r + 1] ), pred[r >> 1] );
+    if( !bi )
+    {
+      res = _mm256_srai_epi16( _mm256_adds_epi16( res, vOffset ), shiftNum );
+      res = _mm256_min_epi16( vMax, _mm256_max_epi16( vMin, res ) );
+    }
+    // the lanes hold (left r, left r + 1) and (right r, right r + 1): reorder to whole rows of 8 samples
+    res = _mm256_permute4x64_epi64( res, 0xD8 );
+    _mm_storeu_si128( ( __m128i* ) ( dst + r * dstStride ), _mm256_castsi256_si128( res ) );
+    _mm_storeu_si128( ( __m128i* ) ( dst + ( r + 1 ) * dstStride ), _mm256_extracti128_si256( res, 1 ) );
+  }
+}
+#endif
+
+// xPredAffineBlk's luma sub-block loop in one call, so the filter and PROF of each sub-block need no call of their own.
+// Every sub-block goes through the 2-D 4x4 filter, whatever its fractions: a zero fraction takes the identity taps
+// m_lumaFilter4x4[0] = { 0, 0, 0, 64, 0, 0, 0, 0 }, which give exactly the horizontal-only, vertical-only and copy
+// results of m_if's filterHor and filterVer (the identity stage stays within 14 bits, so no pack saturates), with no
+// branch on the fractions. So every sub-block reads the 2-D footprint, rows and columns -2 .. +6 of the sub-block
+// (columns to +8 with SSE41), as a 2-D sub-block already does anywhere inside the MV clip window: at most
+// CTUSize + 9 (SSE41: + 11) samples past the right or bottom picture edge and CTUSize + 9 before the left or top
+// one, inside the CTUSize + 16 margin of the reference pictures (EncStage.h).
+// Instantiated per internal bit depth: the filter's shifts, the PROF border shift and shiftNum are constants, which the
+// always-inlined sub-block functions take as immediates.
+template<X86_VEXT vext, bool prof, bool bi, int bitDepth>
+static void affineLumaCUBitDepth( const InterPredInterpolation::AffineLumaCU& cu )
+{
+  constexpr bool isLast   = !prof && !bi;   // as in xPredAffineBlk: PROF works on the 14-bit prediction
+  constexpr Filter4x4N6Rounding rnd = filter4x4N6Rounding<isLast>( bitDepth );
+  constexpr int  shiftNum = std::max<int>( 2, IF_INTERNAL_PREC - bitDepth );
+  CHECKD( cu.shiftNum != shiftNum, "affine shiftNum" );
+
+#if USE_AVX2
+  if( vext >= AVX2 && prof )
+  {
+    // PROF two sub-blocks at a time, one per 128-bit lane; every row of an affine CU holds an even number of them
+    __m256i dMvRows[4];
+    for( int r = 0; r < 4; r++ )
+    {
+      dMvRows[r] = _mm256_broadcastsi128_si256( _mm_loadu_si128( ( const __m128i* ) ( cu.dMvXY + 8 * r ) ) );
+    }
+    for( int h = 0; h < cu.height; h += AFFINE_MIN_BLOCK_SIZE )
+    {
+      for( int w = 0; w < cu.width; w += 2 * AFFINE_MIN_BLOCK_SIZE )
+      {
+        const AffineLumaSubblockRef left  = affineLumaSubblockRef( cu, w, h );
+        const AffineLumaSubblockRef right = affineLumaSubblockRef( cu, w + AFFINE_MIN_BLOCK_SIZE, h );
+        __m256i pred[2];
+        affineLumaFilter4x4Pair_AVX2( left.ref, right.ref, cu.refStride,
+                                      InterpolationFilter::m_lumaFilter4x4[left.xFrac], InterpolationFilter::m_lumaFilter4x4[right.xFrac],
+                                      InterpolationFilter::m_lumaFilter4x4[left.yFrac], InterpolationFilter::m_lumaFilter4x4[right.yFrac], rnd, pred );
+        affinePROF4x4Pair_AVX2<bi, shiftNum>( cu.dst + h * cu.dstStride + w, cu.dstStride, pred, left.nearest, right.nearest,
+                                              cu.refStride, dMvRows, shiftNum, cu.offset, cu.clpRng );
+      }
+    }
+    _mm256_zeroupper();
+    return;
+  }
+#endif
+
+  if( !prof )
+  {
+    // A row of sub-blocks in two passes, all their reference positions first, then the filters back to back: the
+    // filter's loads then do not wait for each sub-block's MV arithmetic.
+    const int             numSub = cu.width / AFFINE_MIN_BLOCK_SIZE;
+    AffineLumaSubblockRef rowRefs[MAX_CU_SIZE / AFFINE_MIN_BLOCK_SIZE];
+    for( int h = 0; h < cu.height; h += AFFINE_MIN_BLOCK_SIZE )
+    {
+      for( int i = 0; i < numSub; i++ )
+      {
+        rowRefs[i] = affineLumaSubblockRef( cu, i * AFFINE_MIN_BLOCK_SIZE, h );
+      }
+      Pel* dst = cu.dst + h * cu.dstStride;
+      for( int i = 0; i < numSub; i++, dst += AFFINE_MIN_BLOCK_SIZE )
+      {
+        affineLumaFilter4x4<vext, isLast>( cu.clpRng, rowRefs[i].ref, cu.refStride, dst, cu.dstStride,
+                                           InterpolationFilter::m_lumaFilter4x4[rowRefs[i].xFrac],
+                                           InterpolationFilter::m_lumaFilter4x4[rowRefs[i].yFrac], rnd );
+      }
+    }
+  }
+  else
+  {
+    // PROF below AVX2: each sub-block filtered into a small buffer (its stores forward to PROF's loads), then refined
+    for( int h = 0; h < cu.height; h += AFFINE_MIN_BLOCK_SIZE )
+    {
+      for( int w = 0; w < cu.width; w += AFFINE_MIN_BLOCK_SIZE )
+      {
+        alignas( 16 ) Pel pred[AFFINE_MIN_BLOCK_SIZE * AFFINE_MIN_BLOCK_SIZE];
+        const Pel* refNearest = affineLumaPredict4x4<vext, isLast>( cu, w, h, rnd, pred, AFFINE_MIN_BLOCK_SIZE );
+        affinePROF4x4_SSE<vext, shiftNum>( cu.dst + h * cu.dstStride + w, cu.dstStride, pred, AFFINE_MIN_BLOCK_SIZE, refNearest,
+                                           cu.refStride, cu.dMvXY, bi, shiftNum, cu.offset, cu.clpRng );
+      }
+    }
+  }
+#if USE_AVX2
+  if( vext >= AVX2 )
+  {
+    _mm256_zeroupper();
+  }
+#endif
+}
+
+template<X86_VEXT vext, bool prof, bool bi>
+void affineLumaCU_SSE( const InterPredInterpolation::AffineLumaCU& cu )
+{
+  dispatchBitDepth( cu.clpRng.bd, [&]( auto bd ) { affineLumaCUBitDepth<vext, prof, bi, decltype( bd )::value>( cu ); } );
 }
 
 template<X86_VEXT vext>
@@ -842,6 +1403,15 @@ void InterPredInterpolation::_initInterPredictionX86()
   xFpProfGradFilter   = gradFilter_SSE<vext, false>;
   xFpApplyPROF        = applyPROF_SSE<vext>;
   xFpPadDmvr          = padDmvr_SSE<vext>;
+#if defined( REAL_TARGET_X86 )   // builds that compile these kernels through SIMDE (Arm) keep their own path
+  xFpAffineLumaCU[0][0] = affineLumaCU_SSE<vext, false, false>;
+  xFpAffineLumaCU[0][1] = affineLumaCU_SSE<vext, false, true>;
+  xFpAffineLumaCU[1][0] = affineLumaCU_SSE<vext, true, false>;
+  xFpAffineLumaCU[1][1] = affineLumaCU_SSE<vext, true, true>;
+#endif
+#if USE_AVX2
+  xFpBDOF16           = BDOF16_AVX2;
+#endif
 }
 template void InterPredInterpolation::_initInterPredictionX86<SIMDX86>();
 

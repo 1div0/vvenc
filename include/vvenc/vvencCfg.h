@@ -436,7 +436,7 @@ typedef struct vvenc_config
 
   int                 m_numThreads;                                                      // number of worker threads ( if <0: <720p 4threads, <5K 2880p 8threads, else 12threads (limited to available cores))
 
-  int                 m_QP;                                                              // QP value of key-picture (0-63, default: 32)
+  int                 m_QP;                                                              // QP value of key-picture (0-63, default: 32), integer part when m_QPFraction is set
   int                 m_RCTargetBitrate;                                                 // target bitrate in bps (default: 0 (RC disabled))
 
   vvencMsgLevel       m_verbosity;                                                       // encoder verbosity level
@@ -763,10 +763,11 @@ typedef struct vvenc_config
   int                 m_explicitAPSid;
 
   bool                m_picReordering;
-  bool                m_fga;                                                             // Film grain analysis configuration options, set to 0 to disable (default), or 1 to enable analysis.
+  int8_t              m_fga;                                                             // Film grain analysis: 0 disabled (default), 1 the analysis of VTM (JVET-AN0237), 2 the same with improvements, 3 like 2 with the auto-regressive grain model
   int8_t              m_poc0idr;                                                         // encoding with first IRAP at POC 0 (0: off, 1: on, -1: default automatic setting (on for idr_no_radl, disabled picture reorderding and non-first segments; off otherwise))
   int8_t              m_ifpLines;
-  bool                m_blockImportanceMapping;
+  int8_t              m_blockImportanceMapping;                                          // block importance mapping, the QP of blocks that later pictures predict from (0: off,
+                                                                                         // 1: CU-tree with the TPL model and one GOP of look-ahead, 2: from MCTF's motion error)
   bool                m_saoScc;
   bool                m_addGOP32refPics;
   bool                m_fastHad;
@@ -785,11 +786,22 @@ typedef struct vvenc_config
                                                                                          // IFP and WPP are all used. For 1 and 2, an optimal selection of tools is done based on resolution and CTU size.
   int8_t              m_GOPQPA;
   int                 m_minIntraDist;
-  int8_t              m_numParallelGOPs;
+  int8_t              m_numParallelGOPs;                                                 // additional GOPs processed in parallel, -1: auto (default). With IFP: GOP parallel processing (auto: 0).
+                                                                                         // Without IFP: GOPs of input read ahead, so that frame parallel encoding can start later GOPs early;
+                                                                                         // trades RAM for speed (auto: 2 where frame parallel encoding can use it, else 0)
   int8_t              m_maxDeltaQP;
+  int8_t              m_cuTreeBlockSize;                                                 // CU-tree (BIM 1): side of its analysis blocks in luma samples, 16 or 32 (default -1: automatic, 32 from 720 lines on, else 16)
+#define VVENC_SET_CUTREE_STRENGTH(s) ((uint8_t)((s)*32+0.5))
+  uint8_t             m_cuTreeStrength;                                                  // CU-tree (BIM 1): scale of its QP offsets as a 5-bit fixed point value (0 ... 255, i.e. 0 ... 7.97; default 64, i.e. 2.0)
+                                                                                         // for convenience use VVENC_SET_CUTREE_STRENGTH, e.g. VVENC_SET_CUTREE_STRENGTH(2.0)
 
-  int8_t              m_reservedInt8[2];
-  double              m_reservedDouble[8];
+#define VVENC_SET_QP_FRACTION(s) ((uint8_t)((s)*256+0.5))
+  uint8_t             m_QPFractionVal;                                                   // fractional part of the QP in constant-QP mode in 1/256 steps (0..255, default: 0), the effective QP is m_QP + m_QPFraction / 256
+#define VVENC_SET_FGA_STRENGTH(s) ((uint8_t)((s)*64+0.5))
+  uint8_t             m_fgaStrengthVal;                                                  // Film grain strength as the fraction of the analysed strength, as a fixed point value with 6 fractional bits (default 1.0, 0 disables the grain)
+  int8_t              m_reservedInt8_2[2];
+  int32_t             m_reservedInt32;
+  double              m_reservedDouble[7];
 
   // internal state variables
   bool                m_configDone;                                                      // state variable, Private context used for internal data ( do not change )

@@ -343,14 +343,23 @@ void InterPrediction::xSubPuBDOF( const CodingUnit& cu, PelUnitBuf& predBuf, con
   const int  xEnd      = puPos.x + puSize.width;
   const int  dy        = std::min((int)MAX_BDOF_APPLICATION_REGION, (int)puSize.height);
   const int  dx        = std::min((int)MAX_BDOF_APPLICATION_REGION, (int)puSize.width);
+
+  // BDOF is only applied to CUs with one motion for the whole block, so every sub-block uses the
+  // motion of the CU. Taking it from the CU rather than from the motion buffer lets the merge search
+  // skip writing the buffer for every candidate it evaluates.
+  MotionInfo cuMotion;
+  for( int i = 0; i < NUM_REF_PIC_LIST_01; i++ )
+  {
+    cuMotion.mv[i]       = cu.mv[i][0];
+    cuMotion.miRefIdx[i] = cu.refIdx[i];
+  }
+
   for (int y = puPos.y; y < yEnd; y += dy)
   {
     for (int x = puPos.x; x < xEnd; x += dx)
     {
-      const MotionInfo &curMi = cu.getMotionInfo(Position{ x, y });
-
       subCu.UnitArea::operator=(UnitArea(cu.chromaFormat, Area(x, y, dx, dy)));
-      subCu = curMi;
+      subCu = cuMotion;
       PelUnitBuf subPredBuf = predBuf.subBuf(UnitAreaRelative(cu, subCu));
 
       motionCompensation(subCu, subPredBuf, refPicList);
@@ -718,6 +727,13 @@ void InterPredInterpolation::init( bool enableOpt )
 
       for( uint32_t j = 0; j < LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS_SIGNAL; j++ )
       {
+        // Only the fractional luma motion search reads the quarter-sample filtered blocks, so the
+        // chroma ones are not allocated. That saves 32 blocks of about 39 KB per encoder thread.
+        if( c != COMP_Y )
+        {
+          m_filteredBlock[i][j][c] = nullptr;
+          continue;
+        }
         m_filteredBlock[i][j][c] = ( Pel* ) xMalloc( Pel, extWidth * extHeight );
         VALGRIND_MEMCLEAR( m_filteredBlock[i][j][c], sizeof( Pel ) * extWidth * extHeight );
       }
@@ -740,6 +756,10 @@ void InterPredInterpolation::init( bool enableOpt )
   xFpBDOFGradFilter = gradFilterCore;
   xFpProfGradFilter = gradFilterCore<false>;
   xFpApplyPROF      = applyPROFCore;
+  for (auto& byBi : xFpAffineLumaCU)
+  {
+    byBi[0] = byBi[1] = nullptr;
+  }
   xFpPadDmvr        = padDmvrCore;
 
   if( enableOpt )
@@ -929,6 +949,17 @@ void InterPredInterpolation::xApplyBDOF( PelBuf& yuvDst, const ClpRng& clpRng )
   Pel*          dstY = yuvDst.buf;
   const int dstStride = yuvDst.stride;
 
+  const unsigned shiftNum = IF_INTERNAL_PREC + 1 - bitDepth;
+  const int   offset = (1 << (shiftNum - 1)) + 2 * IF_INTERNAL_OFFS;
+  const int   limit = (1 << 4) - 1;
+
+  if( width == 16 && height <= MAX_BDOF_APPLICATION_REGION && xFpBDOF16 )
+  {
+    // gradients, sums and average in one pass, without the gradient planes and the padding below
+    xFpBDOF16( srcY0 + stridePredMC + 1, srcY1 + stridePredMC + 1, stridePredMC, height, dstY, dstStride, shiftNum, offset, limit, clpRng );
+    return;
+  }
+
   for (int refList = 0; refList < NUM_REF_PIC_LIST_01; refList++)
   {
     Pel* dstTempPtr = m_filteredBlockTmp[2 + refList][COMP_Y] + stridePredMC + 1;
@@ -948,10 +979,6 @@ void InterPredInterpolation::xApplyBDOF( PelBuf& yuvDst, const ClpRng& clpRng )
     ::memcpy(padStr - stridePredMC, padStr, sizeof(Pel)*(widthG));
     ::memcpy(padStr + height*stridePredMC, padStr + (height - 1)*stridePredMC, sizeof(Pel)*(widthG));
   }
-
-  const unsigned shiftNum = IF_INTERNAL_PREC + 1 - bitDepth;
-  const int   offset = (1 << (shiftNum - 1)) + 2 * IF_INTERNAL_OFFS;
-  const int   limit = (1 << 4) - 1;
 
   xFpBiDirOptFlow( srcY0, srcY1, gradX0, gradX1, gradY0, gradY1, width, height, dstY, dstStride, shiftNum, offset,
                    limit, clpRng, bitDepth );
@@ -1551,10 +1578,11 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
   
   const int shift = iBit - 4 + MV_FRACTIONAL_BITS_INTERNAL;
   const bool subblkMVSpreadOverLimit = isSubblockVectorSpreadOverLimit(iDMvHorX, iDMvHorY, iDMvVerX, iDMvVerY, cu.interDir);
+  const bool cpmvEqual = (cu.affineType == AFFINEMODEL_6PARAM && _mv[0] == _mv[1] && _mv[0] == _mv[2]) || (cu.affineType == AFFINEMODEL_4PARAM && _mv[0] == _mv[1]);
 
   bool enablePROF = sps.PROF && (!m_skipPROF) && (compID == COMP_Y);
   enablePROF &= (!cu.cs->picHeader->disProfFlag);
-  enablePROF &= !((cu.affineType == AFFINEMODEL_6PARAM && _mv[0] == _mv[1] && _mv[0] == _mv[2]) || (cu.affineType == AFFINEMODEL_4PARAM && _mv[0] == _mv[1]));
+  enablePROF &= !cpmvEqual;
   enablePROF &= !subblkMVSpreadOverLimit;
   const int profThres = 1 << (iBit + (m_isBi ? 1 : 0));
   enablePROF &= !m_encOnly || cu.slice->checkLDC || iDMvHorX > profThres || iDMvHorY > profThres || iDMvVerX > profThres || iDMvVerY > profThres || iDMvHorX < -profThres || iDMvHorY < -profThres || iDMvVerX < -profThres || iDMvVerY < -profThres;
@@ -1577,6 +1605,7 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
 
   int *dMvScaleHor = m_dMvBuf[refPicList];
   int *dMvScaleVer = m_dMvBuf[refPicList] + 16;
+  alignas(16) int16_t dMvScaleXY[2 * AFFINE_MIN_BLOCK_SIZE * AFFINE_MIN_BLOCK_SIZE];
 
   if (enablePROF)
   {
@@ -1626,6 +1655,18 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       int sz = blockWidth * blockHeight;
       g_pelBufOP.roundIntVector(dMvScaleHor, sz, mvShift, dmvLimit);
       g_pelBufOP.roundIntVector(dMvScaleVer, sz, mvShift, dmvLimit);
+    }
+
+    // The dMv offsets are the same for every sub-block of the CU, so the per-CU luma function gets them interleaved as
+    // int16 once here. They are clipped to +-dmvLimit above, so the narrowing is exact, as applyPROF_SSE's saturating
+    // packs.
+    if (xFpAffineLumaCU[1][bi])
+    {
+      for (int idx = 0; idx < blockWidth * blockHeight; idx++)
+      {
+        dMvScaleXY[2 * idx]     = (int16_t) dMvScaleHor[idx];
+        dMvScaleXY[2 * idx + 1] = (int16_t) dMvScaleVer[idx];
+      }
     }
   }
 
@@ -1693,6 +1734,79 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
 
   const int puX = cu.blocks[compID].x;
   const int puY = cu.blocks[compID].y;
+
+  // Equal control-point MVs (no affine motion) or a spread over the limit (every subblock takes the MV of the block's
+  // centre) give all subblocks one MV: then the luma block is predicted in one filter call (PROF is off for both).
+  if( compID == COMP_Y && ( cpmvEqual || subblkMVSpreadOverLimit ) )
+  {
+    // the subblocks' MV as the loop below computes it
+    const int mvPosX = subblkMVSpreadOverLimit ? cxWidth >> 1  : iHalfBW;
+    const int mvPosY = subblkMVSpreadOverLimit ? cxHeight >> 1 : iHalfBH;
+    int mvHor = iMvScaleHor + iDMvHorX * mvPosX + iDMvVerX * mvPosY;
+    int mvVer = iMvScaleVer + iDMvHorY * mvPosX + iDMvVerY * mvPosY;
+    roundAffineMv( mvHor, mvVer, shift );
+    Mv mv( mvHor, mvVer );
+    mv.clipToStorageBitDepth();
+    for( int h = 0; h < cxHeight; h += blockHeight )
+    {
+      for( int w = 0; w < cxWidth; w += blockWidth )
+      {
+        m_storedMv[h / AFFINE_MIN_BLOCK_SIZE * MVBUFFER_SIZE + w / AFFINE_MIN_BLOCK_SIZE] = mv;   // chroma reads them
+      }
+    }
+    mvHor = std::min<int>( iHorMax, std::max<int>( iHorMin, mv.hor ) );
+    mvVer = std::min<int>( iVerMax, std::max<int>( iVerMin, mv.ver ) );
+    CHECKD( m_ifpLines && !CU::isMvInRangeFPP( puY, cxHeight, mvVer, m_ifpLines, *pps.pcv, iScaleY ), "xPredAffineBlk: FPP MV restriction failed!\n" );
+
+    // luma MVs in 1/16 sample
+    const Pel* ref = refBuf.buf + puX + ( mvHor >> 4 ) + ( puY + ( mvVer >> 4 ) ) * refBuf.stride;
+    m_if.filterAffineLumaBlock( ref, refBuf.stride, dstBuf.buf, dstBuf.stride, m_filteredBlockTmp[0][COMP_Y], cxWidth,
+                                cxHeight, mvHor & 15, mvVer & 15, isLast, chFmt, clpRng );
+    return;
+  }
+
+  if (compID == COMP_Y && xFpAffineLumaCU[enablePROF][bi])
+  {
+    // the whole luma loop below in one SIMD call, which saves two calls and their argument set-up per sub-block (the
+    // uniform-MV CUs above, also every CU whose MV spread is over the limit, never get here)
+    AffineLumaCU luma;
+    luma.ref             = refBuf.bufAt(puX, puY);
+    luma.refStride       = refBuf.stride;
+    luma.dst             = dstBuf.buf;
+    luma.dstStride       = dstBuf.stride;
+    luma.width           = cxWidth;
+    luma.height          = cxHeight;
+    luma.mvScaleHor      = iMvScaleHor;
+    luma.mvScaleVer      = iMvScaleVer;
+    luma.dMvHorX         = iDMvHorX;
+    luma.dMvHorY         = iDMvHorY;
+    luma.dMvVerX         = iDMvVerX;
+    luma.dMvVerY         = iDMvVerY;
+    luma.roundShift      = shift;
+    luma.horMin          = iHorMin;
+    luma.horMax          = iHorMax;
+    luma.verMin          = iVerMin;
+    luma.verMax          = iVerMax;
+    luma.storedMv        = m_storedMv;
+    luma.storedMvStride  = MVBUFFER_SIZE;
+    luma.dMvXY           = dMvScaleXY;
+    luma.shiftNum        = std::max<int>(2, (IF_INTERNAL_PREC - clpRng.bd));
+    luma.offset          = (1 << (luma.shiftNum - 1)) + IF_INTERNAL_OFFS;
+    luma.clpRng          = clpRng;
+    xFpAffineLumaCU[enablePROF][bi](luma);
+#if defined( _DEBUG )
+    // the FPP MV restriction check of the sub-block loop below, on the MVs the CU call stored
+    for (int h = 0; h < cxHeight; h += blockHeight)
+    {
+      for (int w = 0; w < cxWidth; w += blockWidth)
+      {
+        const int mvVer = std::min<int>(iVerMax, std::max<int>(iVerMin, m_storedMv[h / AFFINE_MIN_BLOCK_SIZE * MVBUFFER_SIZE + w / AFFINE_MIN_BLOCK_SIZE].ver));
+        CHECKD( m_ifpLines && !CU::isMvInRangeFPP( puY + h, blockHeight, mvVer, m_ifpLines, *pps.pcv, iScaleY ), "xPredAffineBlk: FPP MV restriction failed!\n" );
+      }
+    }
+#endif
+    return;
+  }
 
   for (int h = 0; h < cxHeight; h += blockHeight)
   {

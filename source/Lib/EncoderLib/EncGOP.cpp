@@ -148,6 +148,7 @@ EncGOP::EncGOP( MsgLog& logger )
 
 EncGOP::~EncGOP()
 {
+  xWaitFgaTasks();
   freePicList();
 
   for( auto& picEncoder : m_freePicEncoderList )
@@ -159,11 +160,6 @@ EncGOP::~EncGOP()
   }
   m_freePicEncoderList.clear();
   m_threadPool = nullptr;
-
-  if ( m_pcEncCfg->m_fga )
-  {
-    m_fgAnalyzer.destroy();
-  }
 
   // cleanup parameter sets
   m_spsMap.clearMap();
@@ -196,9 +192,11 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
 
   if ( encCfg.m_fga )
   {
-    m_fgAnalyzer.init( m_pcEncCfg->m_PadSourceWidth, m_pcEncCfg->m_PadSourceHeight,
-                       m_pcEncCfg->m_internChromaFormat, m_pcEncCfg->m_outputBitDepth,
-                       m_pcEncCfg->m_fg.m_fgcSEICompModelPresent );
+    // --fga 1: VTM's analysis with its bugs fixed; --fga 2: with the improvements beyond VTM; --fga 3: --fga 2 with the
+    // auto-regressive grain model
+    m_fgAnalyzer.init( m_pcEncCfg->m_PadSourceWidth, m_pcEncCfg->m_PadSourceHeight, m_pcEncCfg->m_internChromaFormat,
+                         m_pcEncCfg->m_internalBitDepth, m_pcEncCfg->m_fg.m_fgcSEICompModelPresent, encCfg.m_fga == 2, encCfg.m_fga == 3 );
+    m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = FilmGrainParam( m_fgAnalyzer, m_pcEncCfg->m_fgaStrength );   // no grain, until the first analysis measures it
   }
 
   if( !m_pcEncCfg->m_poc0idr )
@@ -207,11 +205,16 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   }
   m_seiEncoder.init( encCfg, gopCfg, m_EncHRD );
 
+  // One CU encoder per worker thread is enough: a worker encodes one CTU at a time, whichever
+  // of the parallel pictures it belongs to.
+  const int numThreadRsrc = ( encCfg.m_numThreads > 0 && threadPool ) ? threadPool->numThreads() : 1;
+  m_threadRsrc.init( encCfg, sps0, pps0, &m_globalCtuQpVector, rateCtrl, numThreadRsrc );
+
   const int maxPicEncoder = ( encCfg.m_maxParallelFrames ) ? encCfg.m_maxParallelFrames : 1;
   for ( int i = 0; i < maxPicEncoder; i++ )
   {
     EncPicture* picEncoder = new EncPicture;
-    picEncoder->init( encCfg, &m_globalCtuQpVector, sps0, pps0, rateCtrl, threadPool );
+    picEncoder->init( encCfg, &m_globalCtuQpVector, sps0, pps0, rateCtrl, threadPool, m_threadRsrc );
     m_freePicEncoderList.push_back( picEncoder );
   }
 
@@ -507,6 +510,14 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
 
   if( ! m_isPreAnalysis )
   {
+    // a film grain analysis may still read the filtered picture
+    for( auto& task : m_fgaTasks )
+    {
+      if( task->pic == outPic )
+      {
+        task->counter.wait();
+      }
+    }
     outPic->getFilteredOrigBuffer().destroy();
   }
 
@@ -607,7 +618,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
 
   if( pic->slices[0]->TLayer + 1 < m_pcEncCfg->m_maxTLayer ) // skip for highest two temporal levels
   {
-    initPicAuxQPOffsets( pic->slices[0], m_pcEncCfg->m_blockImportanceMapping );
+    initPicAuxQPOffsets( pic->slices[0], m_pcEncCfg->hasBlockQpOffsets() );
   }
 
   if( m_pcEncCfg->m_RCTargetBitrate > 0 )
@@ -625,24 +636,6 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
 
   // compress next picture
   picEncoder->compressPicture( *pic, *this );
-
-  if ( m_pcEncCfg->m_fga && !m_isPreAnalysis && m_pcRateCtrl->rcIsFinalPass )
-  {
-    /* It is mctf denoising for film grain analysis. Note:
-     * when mctf is used, it is different from mctf for encoding. */
-    int curFrameNum = pic->getPOC();
-    int gopSize = m_pcEncCfg->m_GOPSize;
-    int prevAnalysedPoc = m_fgAnalyzer.prevAnalysisPoc;
-    if ( ( prevAnalysedPoc == -1 ) || ( abs( curFrameNum - prevAnalysedPoc ) >= gopSize ) )
-    {
-      bool isFiltered = pic->getFilteredOrigBuffer().valid();
-      if ( isFiltered )
-      {
-        m_fgAnalyzer.estimateGrainParameters( pic );
-        m_fgAnalyzer.prevAnalysisPoc = curFrameNum;
-      }
-    }
-  }
 
   // finish picture encoding and cleanup
   if( m_pcEncCfg->m_numThreads > 0 )
@@ -719,10 +712,24 @@ void EncGOP::xOutputRecYuv( const PicList& picList )
 void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
 {
   const bool allPicsDone = m_numPicsCoded >= m_picCount && ( picList.empty() || picList.back()->isFlush );
+  // Writing a picture reads its reconstruction only for the decoded picture hash SEI. Without it, a
+  // picture that no other picture references and that is not waiting for reconstruction output needs
+  // neither its reconstruction nor its motion field once it is reconstructed.
+  const bool writeReadsReco = m_pcEncCfg->m_decodedPictureHashSEIType != VVENC_HASHTYPE_NONE;
   for( auto pic : picList )
   {
-    if( ( pic->isFinished && ! pic->isNeededForOutput && ! pic->isReferenced && pic->refCounter <= 0 ) || allPicsDone )
+    const bool isUnused = ! pic->isNeededForOutput && ! pic->isReferenced && pic->refCounter <= 0;
+    if( ( pic->isFinished && isUnused ) || allPicsDone )
+    {
+      // Nothing reads a released picture any more. Its buffers are allocated again when the
+      // picture object is reused and its next picture starts encoding.
+      pic->releaseEncodingBuffers();
       freeList.push_back( pic );
+    }
+    else if( pic->isReconstructed && isUnused && ! writeReadsReco )
+    {
+      pic->releaseEncodingBuffers();
+    }
   }
 }
 
@@ -1087,7 +1094,7 @@ void EncGOP::xInitPPS(PPS &pps, const SPS &sps) const
   bool bUseDQP = m_pcEncCfg->m_cuQpDeltaSubdiv > 0;
   bUseDQP |= m_pcEncCfg->m_lumaLevelToDeltaQPEnabled == 1;
   bUseDQP |= m_pcEncCfg->m_usePerceptQPA;
-  bUseDQP |= m_pcEncCfg->m_blockImportanceMapping;
+  bUseDQP |= m_pcEncCfg->hasBlockQpOffsets();
 
   if (m_pcEncCfg->m_costMode==VVENC_COST_SEQUENCE_LEVEL_LOSSLESS || m_pcEncCfg->m_costMode==VVENC_COST_LOSSLESS_CODING)
   {
@@ -1437,6 +1444,82 @@ void EncGOP::xSetupPicAps( Picture* pic )
   pic->refApsGlobal = refAps;
 }
 
+void EncGOP::xAnalyzeFilmGrain( Picture& pic )
+{
+  // Pictures come here in coding order. Analyzing them here rather than when their encoding starts keeps the choice
+  // of analyzed pictures, and the parameters each access unit signals, independent of the parallel encoding order.
+  // The analysis looks at the first picture of every GOP, which MCTF filtered for it.
+  if( !pic.m_picShared->getFgaFilteredBuf().valid() && !pic.m_picShared->fgaUsesFilteredBuf() )
+  {
+    return;
+  }
+  m_fgaTasks.emplace_back( new FgaTask );
+  FgaTask* task  = m_fgaTasks.back().get();
+  task->gop        = this;
+  task->pic        = &pic;
+  task->codingNum  = pic.gopEntry->m_codingNum;
+
+  // The result applies from the picture after the previously analysed one; when PreProcess found a scene cut in
+  // between, from the cut, so that the pictures before it keep the parameters of their scene. The first analysis
+  // applies to all pictures before it as well.
+  const bool first  = m_fgaPrevAnalysedPoc == std::numeric_limits<int>::min();
+  const int  cutPoc = pic.m_picShared->fgaSceneCut() ? pic.poc : pic.m_picShared->fgaLastSceneCutPoc();
+  task->sceneCut    = !first && cutPoc > m_fgaPrevAnalysedPoc;
+  task->startPoc    = first ? std::numeric_limits<int>::min() : task->sceneCut ? cutPoc : m_fgaPrevAnalysedPoc + 1;
+  m_fgaPrevAnalysedPoc = pic.poc;
+  const Barrier* previous = m_fgaLast ? &m_fgaLast->counter.done : nullptr;
+  m_fgaLast = task;
+
+  static auto runTask = []( int, void* param )
+  {
+    FgaTask* t = static_cast<FgaTask*>( param );
+    t->gop->xRunFgaTask( *t );
+    return true;
+  };
+  if( m_threadPool )
+  {
+    // off the encoding path: the result is only needed when the access unit of the picture is written
+    m_threadPool->addBarrierTask( runTask, task, &task->counter, nullptr, { previous } );
+  }
+  else
+  {
+    runTask( 0, task );
+  }
+}
+
+void EncGOP::xRunFgaTask( FgaTask& task )
+{
+  PicShared* shared         = task.pic->m_picShared;
+  PelStorage& fgaBuf        = shared->getFgaFilteredBuf();
+  PelStorage& residualBuf   = shared->getFgaResidualBuf();
+  const int residualWeight  = shared->fgaResidualWeight();
+  const bool ownBuf         = fgaBuf.valid();
+  const CPelUnitBuf denoised = ownBuf ? CPelUnitBuf( fgaBuf ) : CPelUnitBuf( task.pic->getFilteredOrigBuffer() );
+  if( residualWeight )
+  {
+    const CPelUnitBuf residual( residualBuf );
+    m_fgAnalyzer.estimateGrainParameters( task.pic->getOrigBuffer(), denoised, &residual, residualWeight, task.sceneCut );
+  }
+  else
+  {
+    m_fgAnalyzer.estimateGrainParameters( task.pic->getOrigBuffer(), denoised, nullptr, 0, task.sceneCut );
+  }
+  residualBuf.destroy();
+  if( ownBuf )
+  {
+    fgaBuf.destroy();
+  }
+  task.result = FilmGrainParam( m_fgAnalyzer, m_pcEncCfg->m_fgaStrength );
+}
+
+void EncGOP::xWaitFgaTasks()
+{
+  for( auto& task : m_fgaTasks )
+  {
+    task->counter.wait();
+  }
+}
+
 void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
 {
   CHECK( m_pcEncCfg->m_maxParallelFrames <= 0 && m_gopEncListInput.size() > 0,  "no frame parallel processing enabled, but multiple pics in flight" );
@@ -1493,6 +1576,11 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     if( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred )
     {
         xSetupPicAps( pic );
+    }
+
+    if( m_pcEncCfg->m_fga && !m_isPreAnalysis && m_pcRateCtrl->rcIsFinalPass )
+    {
+      xAnalyzeFilmGrain( *pic );
     }
 
     // continue with next picture
@@ -1829,8 +1917,8 @@ void EncGOP::xInitGopQpCascade( Picture& keyPic, PicList::const_iterator picList
     const int intraP = Clip3(m_pcEncCfg->m_GOPSize, 4 * VVENC_MAX_GOP, m_pcEncCfg->m_IntraPeriod);
     const int visAct = std::max(uint16_t(spVisActTL0[CH_L] >> (12 - bDepth)), keyPic.picVA.visAct); // when vaY=0
     const double apa = sqrt((m_pcEncCfg->m_internalUsePerceptQPATempFiltISlice ? 32.0 : 16.0) * double(1 << (2 * bDepth - 10)) / sqrt(resRatio4K)); // average picture activity
-    const int auxOff = (m_pcEncCfg->m_blockImportanceMapping && !keyPic.m_picShared->m_ctuBimQpOffset.empty() ? keyPic.m_picShared->m_picAuxQpOffset : 0) + dQP;
-    const int iFrmQP = std::min(MAX_QP, m_pcEncCfg->m_QP + m_pcEncCfg->m_intraQPOffset + auxOff + int(floor(3.0 * log(visAct / apa) / log(2.0) + 0.5)));
+    const int auxOff = (m_pcEncCfg->hasBlockQpOffsets() && !keyPic.m_picShared->m_ctuBimQpOffset.empty() ? keyPic.m_picShared->m_picAuxQpOffset : 0) + dQP;
+    const int iFrmQP = std::min(MAX_QP, m_pcEncCfg->m_QP + m_pcEncCfg->m_intraQPOffset + auxOff + int(floor(m_pcEncCfg->m_QPFraction + 3.0 * log(visAct / apa) / log(2.0) + 0.5)));
     const int qp32BC = int(16384.0 + 7.21875 * pow((double)spVisActTL0[CH_L], 4.0 / 3.0) + 1.46875 * pow((double)spVisActTL0[CH_C], 4.0 / 3.0)) * (isHighRes ? 96 : 24); // TODO hlm
     const int iFrmBC = int(0.5 + qp32BC * pow(2.0, (32.0 - iFrmQP) * 11.0 / 64.0) * pow(resRatio4K, 2.0 / 3.0)); // * HD tuning
     const int  shift = (gopMotEstError < 32 ? 5 - (gopMotEstError >> 4) : 3);
@@ -2027,9 +2115,17 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
   slice->picHeader->picInterSliceAllowed = sliceType != VVENC_I_SLICE;
   slice->picHeader->picIntraSliceAllowed = sliceType == VVENC_I_SLICE;
 
-  slice->deblockingFilterOverride = sliceType != VVENC_I_SLICE && (gopEntry.m_betaOffsetDiv2 || gopEntry.m_tcOffsetDiv2);
+  // the slices' deblocking control, as in VTM: a slice is deblocked as the PPS says (a decoder infers
+  // sh_deblocking_filter_disabled_flag from the PPS when the slice does not override it), and a GOP entry's offsets
+  // apply only when the PPS lets slices override its parameters (LoopFilterOffsetInPPS 0) and deblocking is enabled
+  slice->deblockingFilterDisable  = slice->pps->deblockingFilterDisabled;
+  slice->deblockingFilterOverride = slice->pps->deblockingFilterOverrideEnabled && !slice->pps->deblockingFilterDisabled
+                                    && sliceType != VVENC_I_SLICE && (gopEntry.m_betaOffsetDiv2 || gopEntry.m_tcOffsetDiv2);
 
-  if( m_pcEncCfg->m_deblockLastTLayers > 0 && slice->TLayer <= m_pcEncCfg->m_maxTLayer - m_pcEncCfg->m_deblockLastTLayers )
+  // only the highest DeblockLastTLayers temporal layers are deblocked; the signed tLayer is compared, since without
+  // temporal layers m_maxTLayer - m_deblockLastTLayers is negative and no layer is at or below it (the unsigned
+  // slice->TLayer would compare it as a huge value)
+  if( m_pcEncCfg->m_deblockLastTLayers > 0 && tLayer <= m_pcEncCfg->m_maxTLayer - m_pcEncCfg->m_deblockLastTLayers )
   {
     slice->deblockingFilterOverride = true;
     slice->deblockingFilterDisable  = true;
@@ -2129,7 +2225,6 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
   CHECK( slice->TLayer != 0 && slice->sliceType == VVENC_I_SLICE, "Unspecified error" );
 
   pic.cs->slice = slice;
-  pic.cs->allocateVectorsAtPicLevel();
   pic.isReferenced = true;
 
   pic.picApsMap.clearActive();
@@ -2434,6 +2529,141 @@ int EncGOP::xWritePictureSlices( Picture& pic, AccessUnitList& accessUnit, HLSWr
   return numBytes * 8;
 }
 
+// True when the two film grain characteristics SEI messages would be written with the same syntax element values.
+static bool sameFilmGrainCharacteristics( const SeiFgc& a, const SeiFgc& b )
+{
+  if( a.fgcCancelFlag || b.fgcCancelFlag )
+  {
+    return a.fgcCancelFlag == b.fgcCancelFlag;
+  }
+  if( a.filmGrainModelId != b.filmGrainModelId || a.separateColourDescriptionPresent != b.separateColourDescriptionPresent
+      || a.blendingModeId != b.blendingModeId || a.log2ScaleFactor != b.log2ScaleFactor || a.fgcPersistenceFlag != b.fgcPersistenceFlag )
+  {
+    return false;
+  }
+  if( a.separateColourDescriptionPresent
+      && ( a.filmGrainBitDepthLumaMinus8 != b.filmGrainBitDepthLumaMinus8 || a.filmGrainBitDepthChromaMinus8 != b.filmGrainBitDepthChromaMinus8
+           || a.filmGrainFullRangeFlag != b.filmGrainFullRangeFlag || a.filmGrainColourPrimaries != b.filmGrainColourPrimaries
+           || a.filmGrainTransferCharacteristics != b.filmGrainTransferCharacteristics || a.filmGrainMatrixCoeffs != b.filmGrainMatrixCoeffs ) )
+  {
+    return false;
+  }
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
+  {
+    const SeiFgc::CompModel& ca = a.compModel[ c ];
+    const SeiFgc::CompModel& cb = b.compModel[ c ];
+    // as in SEIWriter: a component is written as present only with intervals and model values
+    const bool presentA = ca.presentFlag && ca.numIntensityIntervals > 0 && ca.numModelValues > 0;
+    const bool presentB = cb.presentFlag && cb.numIntensityIntervals > 0 && cb.numModelValues > 0;
+    if( presentA != presentB )
+    {
+      return false;
+    }
+    if( !presentA )
+    {
+      continue;
+    }
+    if( ca.numIntensityIntervals != cb.numIntensityIntervals || ca.numModelValues != cb.numModelValues )
+    {
+      return false;
+    }
+    for( int i = 0; i < ca.numIntensityIntervals; i++ )
+    {
+      const SeiFgc::CompModelIntensityValues& va = ca.intensityValues[ i ];
+      const SeiFgc::CompModelIntensityValues& vb = cb.intensityValues[ i ];
+      if( va.intensityIntervalLowerBound != vb.intensityIntervalLowerBound || va.intensityIntervalUpperBound != vb.intensityIntervalUpperBound
+          || !std::equal( va.compModelValue.begin(), va.compModelValue.begin() + ca.numModelValues, vb.compModelValue.begin() ) )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Adds the parameter set of a finished analysis. vvdec keeps synthesizing the grain of a component that a later SEI
+// marks as absent (fixed by its pull request 414, open in October 2026), so once a component had grain, a parameter set
+// without it signals one interval with scaling factor 0 instead.
+void EncGOP::xAddFilmGrainParameters( const FgaTask& task )
+{
+  FilmGrainParam param = task.result;
+  for( int c = 0; c < MAX_NUM_COMP; c++ )
+  {
+    SeiFgc::CompModel& cm = param.compModel[ c ];
+    if( m_pcEncCfg->m_fga && !cm.presentFlag && m_fgcCompSignalled[ c ] )
+    {
+      cm.presentFlag           = true;
+      cm.numIntensityIntervals = 1;
+      cm.numModelValues        = 1;
+      cm.intensityValues.resize( 1 );
+      cm.intensityValues[ 0 ].intensityIntervalLowerBound = 0;
+      cm.intensityValues[ 0 ].intensityIntervalUpperBound = 255;
+      cm.intensityValues[ 0 ].compModelValue.assign( 1, 0 );
+    }
+    m_fgcCompSignalled[ c ] = m_fgcCompSignalled[ c ] || cm.presentFlag;
+  }
+  m_fgcByStartPoc.erase( m_fgcByStartPoc.lower_bound( task.startPoc ), m_fgcByStartPoc.end() );
+  m_fgcByStartPoc[ task.startPoc ] = param;
+  while( m_fgcByStartPoc.size() > FGC_PARAM_SETS )
+  {
+    // the oldest set is dropped; the next one then applies to all earlier pictures, all of them written long ago
+    m_fgcByStartPoc.erase( m_fgcByStartPoc.begin() );
+    FilmGrainParam oldest = m_fgcByStartPoc.begin()->second;
+    m_fgcByStartPoc.erase( m_fgcByStartPoc.begin() );
+    m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = oldest;
+  }
+}
+
+const FilmGrainParam& EncGOP::xFilmGrainParametersAt( int poc ) const
+{
+  return std::prev( m_fgcByStartPoc.upper_bound( poc ) )->second;   // the first set starts at the lowest int
+}
+
+// The film grain SEI of a parameter set; the components the configuration marks absent stay absent.
+SeiFgc EncGOP::xFilmGrainSei( const FilmGrainParam& param, ChromaFormat chromaFormat )
+{
+  SeiFgc sei;
+  m_seiEncoder.initSeiFgc( &sei );
+  sei.log2ScaleFactor = param.log2ScaleFactor;
+  for( int c = 0; c < getNumberValidComponents( chromaFormat ); c++ )
+  {
+    if( sei.compModel[ c ].presentFlag )
+    {
+      sei.compModel[ c ] = param.compModel[ c ];
+    }
+  }
+  return sei;
+}
+
+// A persistent film grain SEI message applies to its picture and the following pictures in output order, up to the next
+// picture with a message, so repeating it in every access unit (45-60 bytes, 2-3.5% of a low rate encode) is not needed:
+// a picture needs it when the picture before it in output order signals other parameters. Random access points, where
+// decoding can start, always get the message, and so does a picture with no picture before it written yet in this coded
+// layer video sequence (the leading pictures of an IDR, of which the first in output order is not known in coding
+// order). Decoding from a CRA, vvdec skips its RASL pictures but applies their messages to the next decoded picture, so
+// the first picture after RASL pictures with a message gets one as well.
+bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat )
+{
+  if( slice.isIDRorBLA() )
+  {
+    m_fgcWrittenPocs.clear();   // a new coded layer video sequence, where no earlier message persists
+  }
+  const bool rasl         = slice.nalUnitType == VVENC_NAL_UNIT_CODED_SLICE_RASL;
+  const bool randomAccess = slice.isIRAP() || slice.picHeader->gdrPic;
+  const bool firstWritten = m_fgcWrittenPocs.lower_bound( slice.poc ) == m_fgcWrittenPocs.begin();
+  const bool afterRasl    = !rasl && m_fgcRaslSeiPending;
+  const bool changed      = !sameFilmGrainCharacteristics( xFilmGrainSei( xFilmGrainParametersAt( slice.poc - 1 ), chromaFormat ), sei );
+  const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed;
+
+  m_fgcWrittenPocs.insert( slice.poc );
+  while( m_fgcWrittenPocs.size() > FGC_SEI_HISTORY )
+  {
+    m_fgcWrittenPocs.erase( m_fgcWrittenPocs.begin() );
+  }
+  m_fgcRaslSeiPending = rasl && ( m_fgcRaslSeiPending || needed );
+  return needed;
+}
+
 void EncGOP::xWriteLeadingSEIs( const Picture& pic, AccessUnitList& accessUnit )
 {
   const Slice* slice = pic.slices[ 0 ];
@@ -2479,17 +2709,22 @@ void EncGOP::xWriteLeadingSEIs( const Picture& pic, AccessUnitList& accessUnit )
   // film grain SEI
   if ( m_pcEncCfg->m_fg.m_fgcSEIEnabled && !m_pcEncCfg->m_fg.m_fgcSEIPerPictureSEI )
   {
-    SeiFgc* sei = new SeiFgc;
-    m_seiEncoder.initSeiFgc( sei );
-    sei->log2ScaleFactor = m_fgAnalyzer.getLog2scaleFactor();
-    for ( int compIdx = 0; compIdx < getNumberValidComponents(pic.chromaFormat); compIdx++ )
+    // Access units are written in coding order. An analysis result is added with the access unit of the analyzed
+    // picture, the first coded picture of its GOP, and applies from its start picture on (xAddFilmGrainParameters).
+    while( !m_fgaTasks.empty() && m_fgaTasks.front()->codingNum <= pic.gopEntry->m_codingNum )
     {
-      if ( sei->compModel[compIdx].presentFlag )
-      {  // higher importance of presentFlag is from cfg file
-        sei->compModel[compIdx] = m_fgAnalyzer.getCompModel( compIdx );
-      }
+      m_fgaTasks.front()->counter.wait();
+      xAddFilmGrainParameters( *m_fgaTasks.front() );
+      // the consumed task has run, so the task after it no longer looks at its barrier once that one has run too
+      m_fgaConsumed = std::move( m_fgaTasks.front() );
+      m_fgaTasks.pop_front();
     }
-    leadingSeiMessages.push_back( sei );
+
+    const SeiFgc sei = xFilmGrainSei( xFilmGrainParametersAt( slice->poc ), pic.chromaFormat );
+    if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat ) )
+    {
+      leadingSeiMessages.push_back( new SeiFgc( sei ) );
+    }
   }
 
   // mastering display colour volume

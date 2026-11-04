@@ -366,6 +366,7 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_numThreads                              = 0;             ///< number of worker threads
 
   c->m_QP                                      = VVENC_DEFAULT_QP;
+  c->m_QPFractionVal                           = 0;
   c->m_RCTargetBitrate                         = VVENC_RC_OFF;
   c->m_RCMaxBitrate                            = 0;
   c->m_RCInitialQP                             = 0;
@@ -638,7 +639,9 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
 
   vvenc_vvencMCTF_default( &c->m_vvencMCTF );
 
-  c->m_blockImportanceMapping                  = true;
+  c->m_blockImportanceMapping                  = 2;
+  c->m_cuTreeStrength                         = VVENC_SET_CUTREE_STRENGTH( 2.0 );
+  c->m_cuTreeBlockSize                        = -1;
 
   c->m_maxDeltaQP                              = -1;
 
@@ -655,7 +658,7 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_ifpLines                                = -1;
   c->m_ifp                                     = -1;
   c->m_mtProfile                               =  0;
-  c->m_numParallelGOPs                         =  0;
+  c->m_numParallelGOPs                         = -1;
 
   c->m_picPartitionFlag                        = false;
   memset( c->m_tileColumnWidth, 0, sizeof(c->m_tileColumnWidth) );
@@ -693,9 +696,11 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_forceScc                                = 0;
   c->m_GOPQPA                                  = -1;
 
-  c->m_fga                                     = false;
+  c->m_fga                                     = 0;
+  c->m_fgaStrengthVal                          = VVENC_SET_FGA_STRENGTH(1.0);
 
-  memset( c->m_reservedInt8, 0, sizeof(c->m_reservedInt8) );
+  memset( c->m_reservedInt8_2, 0, sizeof(c->m_reservedInt8_2) );
+  c->m_reservedInt32 = 0;
   memset( c->m_reservedDouble, 0, sizeof(c->m_reservedDouble) );
 
   // init default preset
@@ -712,6 +717,20 @@ static bool vvenc_confirmParameter ( vvenc_config *c, bool bflag, const char* me
 
   c->m_confirmFailed = true;
   return true;
+}
+
+// Without IFP, rate control or rate capping, the GOP encoder may start any queued picture whose
+// references are reconstructed, also from later GOPs. The first picture of a GOP in coding
+// order is its last one in input order, so a later GOP can only start early when all of its
+// pictures were read ahead while the current GOP is still being encoded.
+static bool canStartLaterGops( const vvenc_config *c )
+{
+  const bool rateCap = c->m_RCMaxBitrate > 0 && c->m_RCMaxBitrate < INT32_MAX && c->m_RCTargetBitrate == 0;
+  return c->m_numThreads > 0
+      && c->m_maxParallelFrames > 1
+      && c->m_ifpLines == 0
+      && c->m_RCTargetBitrate == 0
+      && ! rateCap;
 }
 
 VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
@@ -827,10 +846,15 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
       msg.log( VVENC_WARNING, "Configuration warning: Rate control is enabled since a target bitrate is specified, ignoring QP value\n\n" );
     c->m_QP = VVENC_AUTO_QP;
   }
+  if( c->m_RCTargetBitrate != VVENC_RC_OFF )
+  {
+    c->m_QPFractionVal = 0; // rate control chooses its own QPs, a fractional constant QP does not apply
+  }
 
   if( c->m_QP == VVENC_AUTO_QP ) c->m_QP = ( c->m_RCTargetBitrate != VVENC_RC_OFF ? rcQP : VVENC_DEFAULT_QP );
 
   vvenc_confirmParameter( c, c->m_RCTargetBitrate == VVENC_RC_OFF && ( c->m_QP < 0 || c->m_QP > vvenc::MAX_QP ), "QP exceeds supported range (0 to 63)" );
+  vvenc_confirmParameter( c, c->m_QPFractionVal > 0 && c->m_QP >= vvenc::MAX_QP, "Fractional QP exceeds supported range (0 to 63)" );
 
   vvenc_confirmParameter( c, c->m_RCTargetBitrate != VVENC_RC_OFF && ( c->m_RCTargetBitrate < 0 || c->m_RCTargetBitrate > 800000000 ),  "TargetBitrate must be between 0 and 800000000" );
   vvenc_confirmParameter( c, c->m_RCTargetBitrate != VVENC_RC_OFF && (int64_t) c->m_RCMaxBitrate * 2 < (int64_t) c->m_RCTargetBitrate * 3, "MaxBitrate must be at least 1.5*TargetBitrate" );
@@ -1302,7 +1326,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     for (size_t i = 0; i < qpInValsCbCr.size() - 1; i++)
     {
       c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[2][i] = qpInValsCbCr[i + 1] - qpInValsCbCr[i] - 1;
-      c->m_chromaQpMappingTableParams.m_deltaQpOutVal[2][i] = qpInValsCbCr[i + 1] - qpInValsCbCr[i];
+      c->m_chromaQpMappingTableParams.m_deltaQpOutVal[2][i] = qpOutValsCbCr[i + 1] - qpOutValsCbCr[i];
     }
   }
 
@@ -1504,13 +1528,22 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     for ( int i = 0; i < c->m_vvencMCTF.numFrames; i++ )
     {
       c->m_vvencMCTF.MCTFFrames[i] = c->m_GOPSize >> ( c->m_vvencMCTF.numFrames - i - 1 );
-      c->m_vvencMCTF.MCTFStrengths[i] = vvenc::Clip3( 0.0, 2.0, ( c->m_QP - 4.0 ) / 8.0 ) / double ( c->m_vvencMCTF.numFrames - i );
+      c->m_vvencMCTF.MCTFStrengths[i] = vvenc::Clip3( 0.0, 2.0, ( c->m_QP + c->m_QPFractionVal / 256.0 - 4.0 ) / 8.0 ) / double ( c->m_vvencMCTF.numFrames - i );
     }
-    c->m_vvencMCTF.MCTFStrengths[c->m_vvencMCTF.numFrames - 1] = vvenc::Clip3( 0.0, 1.5, ( c->m_QP - 4.0 ) * 3.0 / 32.0 );
+    c->m_vvencMCTF.MCTFStrengths[c->m_vvencMCTF.numFrames - 1] = vvenc::Clip3( 0.0, 1.5, ( c->m_QP + c->m_QPFractionVal / 256.0 - 4.0 ) * 3.0 / 32.0 );
   }
 
-  vvenc_confirmParameter( c, c->m_blockImportanceMapping && !c->m_vvencMCTF.MCTF, "BIM (block importance mapping) cannot be enabled when MCTF is disabled!" );
-  vvenc_confirmParameter( c, c->m_blockImportanceMapping && c->m_vvencMCTF.MCTFUnitSize > c->m_CTUSize, "MCTFUnitSize cannot exceed CTUSize if BIM is enabled!" );
+  if( c->m_cuTreeBlockSize == -1 )
+  {
+    // from 720p on, 32x32 blocks make the analysis much cheaper at a small quality cost (larger at 720p and 1080p
+    // than at 4K); below, 16x16 blocks
+    c->m_cuTreeBlockSize = std::min( c->m_SourceWidth, c->m_SourceHeight ) < 720 ? 16 : 32;
+  }
+
+  // BIM 2 derives the block importance from MCTF's motion error. BIM 1 (CU-tree) does its own analysis and takes only
+  // the picture-level offset from MCTF, so it also works without MCTF, with CTU offsets only.
+  vvenc_confirmParameter( c, c->m_blockImportanceMapping == 2 && !c->m_vvencMCTF.MCTF, "BIM (block importance mapping) 2 cannot be enabled when MCTF is disabled!" );
+  vvenc_confirmParameter( c, c->m_blockImportanceMapping && c->m_vvencMCTF.MCTF && c->m_vvencMCTF.MCTFUnitSize > c->m_CTUSize, "MCTFUnitSize cannot exceed CTUSize if BIM and MCTF are enabled!" );
 
   bool disableF2O = c->m_usePerceptQPATempFiltISlice < -1;
   if ( c->m_usePerceptQPATempFiltISlice < 0 )
@@ -1768,6 +1801,7 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
     }
   }
 
+  vvenc_confirmParameter( c, c->m_fga < 0 || c->m_fga > 3, "Film grain analysis (fga) must be 0, 1, 2 or 3!");
   if (c->m_fga)
   {
     vvenc_confirmParameter( c, !c->m_vvencMCTF.MCTF, "Film grain analysis cannot be enabled when MCTF is disabled!");
@@ -1823,6 +1857,13 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
 
       c->m_alfSpeed = 0;
     }
+  }
+
+  // GOP parallel processing with IFP stays off by default. Without IFP, read two GOPs ahead
+  // by default where frame parallel encoding can start later GOPs early.
+  if( c->m_numParallelGOPs == -1 )
+  {
+    c->m_numParallelGOPs = canStartLaterGops( c ) ? 2 : 0;
   }
 
   c->m_configDone = true;
@@ -2106,7 +2147,9 @@ static bool checkCfgParameter( vvenc_config *c )
 
   vvenc_confirmParameter(c, c->m_usePerceptQPA && (c->m_cuQpDeltaSubdiv > 2),                                           "MaxCuDQPSubdiv must be 2 or smaller when PerceptQPA is on" );
 
-  vvenc_confirmParameter(c, !( c->m_usePerceptQPA || c->m_blockImportanceMapping || c->m_lumaLevelToDeltaQPEnabled == 1 ) && (c->m_maxDeltaQP != -1), "MaxDeltaQP cannot be set without PerceptQPA or BIM or LumaLevelToDeltaQPMode" );
+  vvenc_confirmParameter(c, !( c->m_usePerceptQPA || c->m_blockImportanceMapping || c->m_lumaLevelToDeltaQPEnabled == 1 ) && (c->m_maxDeltaQP != -1), "MaxDeltaQP cannot be set without PerceptQPA, BIM or LumaLevelToDeltaQPMode" );
+  vvenc_confirmParameter(c, c->m_blockImportanceMapping < 0 || c->m_blockImportanceMapping > 2,                 "BIM must be 0 (off), 1 (CU-tree) or 2 (from MCTF)" );
+  vvenc_confirmParameter(c, c->m_cuTreeBlockSize != 16 && c->m_cuTreeBlockSize != 32,                            "CuTreeBlockSize must be 16, 32 or -1 (automatic)" );
   vvenc_confirmParameter(c, c->m_usePerceptQPA && (c->m_maxDeltaQP < 0 || c->m_maxDeltaQP > vvenc::MAX_QP),             "MaxDeltaQP must be in range of 0 - 63" );
   vvenc_confirmParameter(c, c->m_usePerceptQPA && c->m_lumaLevelToDeltaQPEnabled == 1,                                  "LumaLevelToDeltaQPMode cannot be enabled when PerceptQPA is on" );
 
@@ -2185,16 +2228,17 @@ static bool checkCfgParameter( vvenc_config *c )
     }
   }
 
+  vvenc_confirmParameter(c, c->m_numParallelGOPs < 0, "NumParallelGOPs must be -1 (auto) or 0 or more" );
+
   if( c->m_numParallelGOPs )
   {
     vvenc_confirmParameter(c, (c->m_RCMaxBitrate > 0 && c->m_RCMaxBitrate < INT32_MAX) || c->m_RCTargetBitrate > 0, "No support for GOP parallel processing in rate control mode" );
     vvenc_confirmParameter(c, c->m_numThreads == 0, "For GOP parallel processing, NumThreads > 0 is required" );
     vvenc_confirmParameter(c, c->m_maxParallelFrames == 0, "For GOP parallel processing MaxParallelFrames > 0 is required" );
-    vvenc_confirmParameter(c, c->m_ifpLines == 0, "For GOP parallel processing IFP > 0 is required" );
 
-    // GOP parallel profile
+    // GOP parallel profile, only with IFP; without IFP the GOPs are read ahead and help at any number of threads
     const int minNumThreadsGOPPP = getNumThreadsDefault( c ) * 2;
-    if( c->m_numThreads < minNumThreadsGOPPP )
+    if( c->m_ifpLines && c->m_numThreads < minNumThreadsGOPPP )
       msg.log( VVENC_WARNING, "Using NumParallelGOPs at low number of threads (<%d) does not provide more speedup, consider disabling NumParallelGOPs.\n", minNumThreadsGOPPP );
   }
 
@@ -2544,6 +2588,7 @@ VVENC_DECL int vvenc_init_default( vvenc_config *c, int width, int height, int f
   c->m_internalBitDepth[0] = 10;                       // internal bitdepth
 
   c->m_QP                  = qp;                       // quantization parameter 0-63
+  c->m_QPFractionVal       = 0;                        // integer QP
   c->m_usePerceptQPA       = true;                     // perceptual QP adaptation (false: off, true: on)
 
   c->m_RCTargetBitrate     = targetbitrate;            // target bitrate for rate ctrl. in bps
@@ -2671,7 +2716,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
       c->m_numRefPicsSCC                   = 0;
 
       // tools
-      c->m_blockImportanceMapping          = 1;
+      c->m_blockImportanceMapping          = 2;
       c->m_RDOQ                            = 2;
       c->m_useSelectiveRDOQ                = 2;
       c->m_SignDataHidingEnabled           = 1;
@@ -2731,7 +2776,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
       c->m_alf                             = 1;
       c->m_alfSpeed                        = 2;
       c->m_alfUnitSize                     = 128;
-      c->m_blockImportanceMapping          = 1;
+      c->m_blockImportanceMapping          = 2;
       c->m_ccalf                           = 1;
       c->m_DMVR                            = 1;
       c->m_RDOQ                            = 2;
@@ -2796,7 +2841,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
       c->m_alfSpeed                        = 1;
       c->m_alfUnitSize                     = 128;
       c->m_allowDisFracMMVD                = 1;
-      c->m_blockImportanceMapping          = 1;
+      c->m_blockImportanceMapping          = 2;
       c->m_BDOF                            = 1;
       c->m_ccalf                           = 1;
       c->m_DepQuantEnabled                 = 1;
@@ -2865,7 +2910,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
       c->m_alf                             = 1;
       c->m_alfSpeed                        = 0;
       c->m_allowDisFracMMVD                = 1;
-      c->m_blockImportanceMapping          = 1;
+      c->m_blockImportanceMapping          = 2;
       c->m_BDOF                            = 1;
       c->m_ccalf                           = 1;
       c->m_CIIP                            = 0;
@@ -2959,7 +3004,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
       c->m_alfSpeed                        = 0;
       c->m_allowDisFracMMVD                = 1;
       c->m_BCW                             = 2;
-      c->m_blockImportanceMapping          = 1;
+      c->m_blockImportanceMapping          = 2;
       c->m_BDOF                            = 1;
       c->m_ccalf                           = 1;
       c->m_CIIP                            = 1;
@@ -3033,7 +3078,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
       c->m_alfSpeed                        = 0;
       c->m_allowDisFracMMVD                = 1;
       c->m_BCW                             = 2;
-      c->m_blockImportanceMapping          = 1;
+      c->m_blockImportanceMapping          = 2;
       c->m_BDOF                            = 1;
       c->m_ccalf                           = 1;
       c->m_CIIP                            = 1;
@@ -3198,7 +3243,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     }
     else
     {
-      css << "QP " << c->m_QP;
+      css << "QP " << c->m_QP + c->m_QPFractionVal / 256.0;
     }
     if( c->m_RCMaxBitrate > 0 && c->m_RCMaxBitrate != INT32_MAX )
     {
@@ -3246,7 +3291,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << loglvl << "Max TB size                            : " << (1 << c->m_log2MaxTbSize) << "\n";
     css << loglvl << "Min CB size                            : " << (1 << c->m_log2MinCodingBlockSize) << "\n";
     css << loglvl << "Motion search range                    : " << c->m_SearchRange << "\n";
-    css << loglvl << "QP                                     : " << c->m_QP << "\n";
+    css << loglvl << "QP                                     : " << c->m_QP + c->m_QPFractionVal / 256.0 << "\n";
     css << loglvl << "Max dQP signaling subdiv               : " << c->m_cuQpDeltaSubdiv << "\n";
     css << loglvl << "Cb QP Offset (dual tree)               : " << c->m_chromaCbQpOffset << " (" << c->m_chromaCbQpOffsetDualTree << ")\n";
     css << loglvl << "Cr QP Offset (dual tree)               : " << c->m_chromaCrQpOffset << " (" << c->m_chromaCrQpOffsetDualTree << ")\n";
@@ -3262,8 +3307,8 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
       css << loglvl << "log2_sao_offset_scale_chroma           : " << c->m_log2SaoOffsetScale[ 1 ] << "\n";
     }
     css << loglvl << "Cost function                          : " << getCostFunctionStr( c->m_costMode ) << "\n";
-    css << loglvl << "Film grain analysis                    : " << (int)c->m_fga << "\n";
-    }
+    css << loglvl << "Film grain analysis                    : " << (int)c->m_fga << " (strength: " << c->m_fgaStrengthVal / 64.0 << ")\n";
+  }
 
   if( eMsgLevel >= VVENC_VERBOSE )
   {    
@@ -3342,7 +3387,8 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << "MinSearchWindow:" << c->m_minSearchWindow << " ";
     css << "EDO:" << c->m_EDO << " ";
     css << "MCTF:" << c->m_vvencMCTF.MCTF << " ";
-    css << "BIM:" << c->m_blockImportanceMapping << " ";
+    css << "BIM:" << (int)c->m_blockImportanceMapping << " ";
+    if( c->m_blockImportanceMapping == 1 ) css << "(CU-tree, strength " << c->m_cuTreeStrength / 32.0 << ", blocks " << (int)c->m_cuTreeBlockSize << ") ";
 
     css << "\n" << loglvl << "PRE-ANALYSIS CFG: ";
     css << "STA:" << (int)c->m_sliceTypeAdapt << " ";
@@ -3409,7 +3455,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     }
     else
     {
-      css << "QP:" << c->m_QP << " ";
+      css << "QP:" << c->m_QP + c->m_QPFractionVal / 256.0 << " ";
     }
     if ( c->m_RCMaxBitrate > 0 && c->m_RCMaxBitrate != INT32_MAX )
     {
@@ -3461,7 +3507,7 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
   bool bError = false;
 
   std::string n(name);
-  std::string v(value);
+  std::string v;
   std::transform( n.begin(), n.end(), n.begin(), ::tolower );
 
   if ( name[0] == '-'  || name[1] == '-' ) // name prefix given - not supported
@@ -3475,14 +3521,11 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     n.append(name);
   }
 
-  if (!value)
+  // without a value, v stays empty: the option parser switches boolean options on for an empty value
+  // and rejects it for all other options (VVENC_PARAM_BAD_VALUE)
+  if (value)
   {
-    v = "true";
-  }
-  else if (value[0] == '=')
-  {
-    value += 1;
-    v = value;
+    v = ( value[0] == '=' ) ? value + 1 : value;
   }
 
   if( n == "preset" )

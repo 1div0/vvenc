@@ -215,7 +215,7 @@ void xInvLfnstNxNCore(int *src, int *dst, const uint32_t mode, const uint32_t in
 // ====================================================================================================================
 // TrQuant class member functions
 // ====================================================================================================================
-TrQuant::TrQuant() : m_scalingListEnabled(false), m_quant( nullptr )
+TrQuant::TrQuant( bool enableOpt ) : m_scalingListEnabled(false), m_quant( nullptr )
 {
   // allocate temporary buffers
   m_plTempCoeff = ( TCoeff* ) xMalloc( TCoeff, MAX_TB_SIZEY * MAX_TB_SIZEY );
@@ -250,7 +250,10 @@ TrQuant::TrQuant() : m_scalingListEnabled(false), m_quant( nullptr )
   m_fwdLfnstNxN = xFwdLfnstNxNCore;
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_TRAFO
-  initTrQuantX86();
+  if( enableOpt )
+  {
+    initTrQuantX86();
+  }
 #endif
 }
 
@@ -665,6 +668,16 @@ void TrQuant::xITransformSkip(const CCoeffBuf& pCoeff,
   const int width = area.width;
   const int height = area.height;
 
+#if ENABLE_SIMD_TRAFO
+  if( ( width & 3 ) == 0 )
+  {
+    // the dequantized coefficients are within 16 bit, where the saturation of the SIMD copies equals the cast below
+    CHECKD( pCoeff.stride != width, "the coefficients have to be stored without padding" );
+    ( width & 7 ? g_tCoeffOps.cpyResi4 : g_tCoeffOps.cpyResi8 )( pCoeff.buf, pResidual.buf, pResidual.stride, width, height );
+    return;
+  }
+#endif
+
   for (uint32_t y = 0; y < height; y++)
   {
     for (uint32_t x = 0; x < width; x++)
@@ -735,7 +748,7 @@ void TrQuant::transformNxN(TransformUnit &tu, const ComponentID compID, const Qp
   TU::setCbfAtDepth (tu, compID, tu.depth, uiAbsSum > 0);
 }
 
-void TrQuant::checktransformsNxN( TransformUnit &tu, std::vector<TrMode> *trModes, const int maxCand, const ComponentID compID)
+void TrQuant::checktransformsNxN( TransformUnit &tu, TrModeList *trModes, const int maxCand, const ComponentID compID)
 {
   CodingStructure &cs     = *tu.cs;
   const CompArea& rect    = tu.blocks[compID];
@@ -746,8 +759,8 @@ void TrQuant::checktransformsNxN( TransformUnit &tu, std::vector<TrMode> *trMode
 
   CHECK(cs.sps->getMaxTbSize() < width, "Unsupported transformation size");
   int                           pos = 0;
-  std::vector<TrCost>           trCosts;
-  std::vector<TrMode>::iterator it      = trModes->begin();
+  TrCostList                    trCosts;
+  TrModeList::iterator          it      = trModes->begin();
   const double                  facBB[] = { 1.2, 1.3, 1.3, 1.4, 1.5 };
   while (it != trModes->end())
   {
@@ -790,7 +803,7 @@ void TrQuant::checktransformsNxN( TransformUnit &tu, std::vector<TrMode> *trMode
   }
 
   int                           numTests = 0;
-  std::vector<TrCost>::iterator itC      = trCosts.begin();
+  TrCostList::iterator          itC      = trCosts.begin();
   const double                  fac      = facBB[std::max(0, floorLog2(std::max(width, height)) - 2)];
   const double                  thr      = fac * trCosts.begin()->first;
   const double                  thrTS    = trCosts.begin()->first;
@@ -1052,6 +1065,14 @@ void TrQuant::xTransformSkip(const TransformUnit& tu, const ComponentID& compID,
   const CompArea& rect = tu.blocks[compID];
   const uint32_t width = rect.width;
   const uint32_t height = rect.height;
+
+#if ENABLE_SIMD_TRAFO
+  if( ( width & 3 ) == 0 )
+  {
+    ( width & 7 ? g_tCoeffOps.cpyCoeff4 : g_tCoeffOps.cpyCoeff8 )( resi.buf, resi.stride, psCoeff, width, height );
+    return;
+  }
+#endif
 
   for (uint32_t y = 0, coefficientIndex = 0; y < height; y++)
   {

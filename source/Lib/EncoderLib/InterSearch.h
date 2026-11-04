@@ -54,6 +54,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/RdCost.h"
 #include "CommonLib/CommonDef.h"
 #include "CommonLib/AffineGradientSearch.h"
+#include "BvSearchOps.h"
 
 #include <unordered_map>
 #include <vector>
@@ -347,6 +348,8 @@ private:
   ClpRng            m_lumaClpRng;
   Mv                m_acBVs[2 * IBC_NUM_CANDIDATES];
   unsigned int      m_numBVs;
+  BvSearchOps       m_bvSearchOps;
+  std::vector<unsigned> m_bvBits;   // the block vector bits of one line of search positions
   IbcBvCand*        m_defaultCachedBvs;
   std::unordered_map< Position, std::unordered_map< Size, BlkRecord> > m_ctuRecord;
   CompStorage       m_orgResiCb[4], m_orgResiCr[4];   // 0:std, 1-3:jointCbCr
@@ -370,6 +373,7 @@ protected:
   CtxCache*         m_CtxCache;
   DistParam         m_cDistParam;
   RdCost*           m_pcRdCost;
+  std::vector<uint32_t> m_mvBitsHor;   // xPatternSearch: the motion vector bits of each column's horizontal component
 
   Distortion        m_hevcCost;
   EncAffineMotion   m_affineMotion;
@@ -434,6 +438,11 @@ public:
   void       setAffineModeSelected  ( bool flag ) { m_affineModeSelected = flag; }
 
 private:
+  unsigned   xMergeCandLists        ( Mv* dst, unsigned dn, const unsigned dstTotalLength, const Mv* src, const unsigned sn ) const;
+  // the IBC block vector bits of the count search positions ( x0 + i * xStep, y ) or ( x, y0 + i * yStep ), valid up
+  // to the next call
+  const unsigned* xGetBvBitsRow     ( const int x0, const int xStep, const int count, const int y, const bool useIMV );
+  const unsigned* xGetBvBitsColumn  ( const int x, const int y0, const int yStep, const int count, const bool useIMV );
   void       xCalcMinDistSbt        ( CodingStructure &cs, const CodingUnit& cu, const uint8_t sbtAllowed );
   /// sub-function for motion vector refinement used in fractional-pel accuracy
   Distortion xPatternRefinement     ( const CPelBuf* pcPatternKey, Mv baseRefMv, int iFrac, Mv& rcMvFrac, Distortion& uiDistBest, int& patternId, CPelBuf* pattern, bool useAltHpelIf );
@@ -589,6 +598,7 @@ private:
   uint32_t    xCalcAffineMVBits       ( CodingUnit& cu, Mv mvCand[3], Mv mvPred[3]);
 
   Distortion  xGetSymCost             ( const CodingUnit& cu, CPelUnitBuf& origBuf, RefPicList eCurRefPicList, const MvField& cCurMvField, MvField& cTarMvField , int BcwIdx );
+  CPelUnitBuf xPredSymLuma            ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
   Distortion  xSymRefineMvSearch      ( CodingUnit& cu, CPelUnitBuf& origBuf, Mv& rcMvCurPred, Mv& rcMvTarPred, RefPicList refPicList,
                                         MvField& rCurMvField, MvField& rTarMvField, Distortion uiMinCost, int searchPattern, int nSearchStepShift, uint32_t uiMaxSearchRounds, int BcwIdx );
   void        xSymMotionEstimation    ( CodingUnit& cu, CPelUnitBuf& origBuf, Mv& rcMvCurPred, Mv& rcMvTarPred, RefPicList refPicList, MvField& rCurMvField, MvField& rTarMvField, Distortion& ruiCost, int BcwIdx );
@@ -601,6 +611,7 @@ private:
   bool xReadBufferedUniMv             ( CodingUnit& cu, RefPicList eRefPicList, int32_t iRefIdx, Mv& pcMvPred, Mv& rcMv, uint32_t& ruiBits, Distortion& ruiCost);
 
   void xExtDIFUpSamplingH             ( CPelBuf* pcPattern, bool useAltHpelIf);
+  void xFilterVerFromReference        ( const CPelBuf* pattern, int rowOffset, Pel* dst, int dstStride, int height, int quarterFrac, bool useAltHpelIf );
   void xExtDIFUpSamplingQ             ( CPelBuf* pcPatternKey, Mv halfPelRef, int& patternId );
 
   void xEncodeInterResidualQT         ( CodingStructure &cs, Partitioner &partitioner, const ComponentID compID );

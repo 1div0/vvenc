@@ -49,6 +49,9 @@ POSSIBILITY OF SUCH DAMAGE.
 #include <cmath>
 #include <iostream>
 #include <limits.h>
+#include <numeric>
+#include <random>
+#include <set>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,11 +69,14 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/MCTF.h"
 #include "CommonLib/RdCost.h"
 #include "CommonLib/SampleAdaptiveOffset.h"
+#include "CommonLib/TrQuant.h"
 #include "CommonLib/TrQuant_EMT.h"
 #include "CommonLib/TypeDef.h"
 #include "CommonLib/Unit.h"
 
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
+#include "EncoderLib/CuTree.h"
+#include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
 
 #include "apputils/ParseArg.h"
@@ -82,6 +88,7 @@ namespace po = apputils::program_options;
 #define NUM_CASES 100
 
 static bool g_fastUnitTest = false;
+static std::string g_simdExtension;   // the SIMD extension the tests run with, e.g. "AVX2" or "SCALAR"
 
 template<typename T, typename U>
 static inline U abs_diff( const T value1, const T value2 )
@@ -199,6 +206,46 @@ public:
 private:
   T m_min;
   T m_max;
+};
+
+// Produces what the first pass of a 2D luma interpolation outputs: the signed intermediate values that the second pass
+// and PelBufferOps::addAvg read. With 'extremes', most outputs come from samples that are 0 under the negative taps and
+// the maximum under the positive ones (or the other way round), so they reach the largest overshoot real edges give.
+class FirstPassGenerator
+{
+public:
+  FirstPassGenerator( unsigned bd, bool extremes ) : m_bd( bd ), m_extremes( extremes )
+  {
+  }
+
+  Pel operator()() const
+  {
+    const int maxVal = ( 1 << m_bd ) - 1;
+    const int shift  = IF_FILTER_PREC - ( IF_INTERNAL_PREC - ( int )m_bd );
+    const TFilterCoeff* coeff = InterpolationFilter::m_lumaFilter[rand() % LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS];
+    const bool up = rand() & 1;
+
+    int sum = 0;
+    for( int k = 0; k < NTAPS_LUMA; k++ )
+    {
+      int pel = rand() & maxVal;
+      if( m_extremes && ( rand() & 3 ) != 0 )
+      {
+        pel = ( ( coeff[k] > 0 ) == up ) ? maxVal : 0;
+      }
+      sum += coeff[k] * pel;
+    }
+    return ( Pel )( ( sum - ( IF_INTERNAL_OFFS << shift ) ) >> shift );
+  }
+
+  std::string input_type() const
+  {
+    return m_extremes ? "FirstPassExtremes" : "FirstPassRand";
+  }
+
+private:
+  unsigned m_bd;
+  bool m_extremes;
 };
 
 template<typename T>
@@ -633,7 +680,8 @@ static bool check_updateStatesEOS( DepQuant* ref, DepQuant* opt, unsigned num_ca
   tu.cu = &cu;
 
   DQIntern::RateEstimator rateEst;
-  rateEst.initCtx( tuPars, tu, COMP_Cb, fracBitsAccess );
+  DQIntern::RateTablesMemo rateTablesMemo;
+  rateEst.initCtx( tuPars, tu, COMP_Cb, fracBitsAccess, rateTablesMemo );
 
   commonCtx_ref.reset( tuPars, rateEst );
   commonCtx_ref.swap();
@@ -895,6 +943,406 @@ static bool check_IntraPredAngleLuma( IntraPrediction* ref, IntraPrediction* opt
   return passed;
 }
 
+// CCLM luma downsampling: random sizes (the above row is one chroma row of up to twice the block width), strides and
+// left availability; the source has a left margin because the SIMD code reads it also when the left neighbour is
+// not available. The whole destination is compared.
+static bool check_LMLumaDownsample420( IntraPrediction* ref, IntraPrediction* opt, unsigned num_cases )
+{
+  printf( "Testing IntraPrediction::LMLumaDownsample420\n" );
+  DimensionGenerator rng;
+  InputGenerator<Pel> pixels{ 10, /*is_signed=*/false };
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int  width         = rng.get( 1, 128 );
+    const int  height        = rng.get( 1, 32 );
+    const int  margin        = 8;
+    const int  srcStride     = margin + 2 * width + rng.get( 1, 16 );
+    const int  dstStride     = width + rng.get( 0, 16 );
+    const bool leftAvailable = rng.get( 0, 1 );
+
+    std::vector<Pel> src( srcStride * 2 * height );
+    if( i & 1 )
+    {
+      std::generate( src.begin(), src.end(), anyPel );
+    }
+    else
+    {
+      std::generate( src.begin(), src.end(), pixels );
+    }
+    std::vector<Pel> dstRef( dstStride * height, 0x5a5a ), dstOpt( dstStride * height, 0x5a5a );
+
+    ref->LMLumaDownsample420( src.data() + margin, srcStride, dstRef.data(), dstStride, width, height, leftAvailable );
+    opt->LMLumaDownsample420( src.data() + margin, srcStride, dstOpt.data(), dstStride, width, height, leftAvailable );
+
+    std::ostringstream sstm;
+    sstm << "LMLumaDownsample420 " << width << "x" << height << " leftAvailable=" << leftAvailable;
+    if( !compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), dstStride * height ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Reference sample smoothing, samples up to 14 bit (the documented range of the SIMD version)
+static bool check_IntraFilterRefSamples( IntraPrediction* ref, IntraPrediction* opt, unsigned num_cases )
+{
+  printf( "Testing IntraPrediction::IntraFilterRefSamples\n" );
+  DimensionGenerator rng;
+  InputGenerator<Pel> pixels{ 14, /*is_signed=*/false };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int length = rng.get( 1, 260 );
+    std::vector<Pel> src( length + 1 );
+    std::generate( src.begin(), src.end(), pixels );
+    std::vector<Pel> dstRef( length + 1, 0x5a5a ), dstOpt( length + 1, 0x5a5a );
+    ref->IntraFilterRefSamples( src.data(), dstRef.data(), length );
+    opt->IntraFilterRefSamples( src.data(), dstOpt.data(), length );
+
+    std::ostringstream sstm;
+    sstm << "IntraFilterRefSamples length=" << length;
+    if( !compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), length + 1 ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The intra kernels with the parameters the encoder gives them, for every block size and bit depth 8 and 10. Samples
+// and references are random, at the extremes (0 / max) or a smooth ramp, as in real predictions. Destinations are
+// prefilled with the same marker and compared over the whole buffer, so writes outside the block are caught too.
+static const int INTRA_LOG2_SIZES[] = { 2, 3, 4, 5, 6 };   // luma blocks 4 .. 64
+static const int INTRA_ANG_TABLE[32]     = { 0, 1, 2, 3, 4, 6, 8, 10, 12, 14, 16, 18, 20, 23, 26, 29, 32, 35, 39, 45, 51, 57, 64, 73, 86, 102, 128, 171, 256, 341, 512, 1024 };
+static const int INTRA_INV_ANG_TABLE[32] = { 0, 16384, 8192, 5461, 4096, 2731, 2048, 1638, 1365, 1170, 1024, 910, 819, 712, 630, 565,
+                                             512, 468, 420, 364, 321, 287, 256, 224, 191, 161, 128, 96, 64, 48, 32, 16 };
+
+static void fillIntraSamples( Pel* buf, size_t n, int bd, int kind )
+{
+  const int maxVal = ( 1 << bd ) - 1;
+  for( size_t i = 0; i < n; i++ )
+  {
+    buf[i] = kind == 0 ? Pel( rand() & maxVal )
+           : kind == 1 ? Pel( ( rand() & 1 ) ? maxVal : 0 )
+           :             Pel( std::min<int>( maxVal, int( i * 5 % ( maxVal + 1 ) ) / 2 + ( rand() & 15 ) ) );
+  }
+}
+
+// IntraAnglePDPC for every luma block size and mode 2 .. 66 that applies it, with the parameters of initPredIntraParams
+// and xPredIntraAng: wide-angle mapping, positive angles only, scale from the side (height, or width for horizontal
+// modes) and the block passed transposed for horizontal modes. The reference samples after the last one the scalar code
+// reads differ between the two runs (an implementation may load more, but must not use them). Bit depths 8, 10 and 12;
+// random samples, and the extremes left - dst = +-max with weight 32; destination strides of the block width and of
+// MAX_CU_SIZE in canary-filled buffers.
+static bool check_IntraAnglePDPC( IntraPrediction* ref, IntraPrediction* opt )
+{
+  printf( "Testing IntraPrediction::IntraAnglePDPC for every block size and mode\n" );
+  std::vector<Pel> sideRef( 1024 ), sideOpt( 1024 ), dstRef( MAX_CU_SIZE * MAX_CU_SIZE ), dstOpt( MAX_CU_SIZE * MAX_CU_SIZE );
+  bool passed = true;
+  for( int bd : { 8, 10, 12 } )
+  for( int log2W : INTRA_LOG2_SIZES ) for( int log2H : INTRA_LOG2_SIZES )
+  for( int mode = 2; mode < NUM_LUMA_MODE; mode++ )
+  {
+    // IntraPrediction::getWideAngle and initPredIntraParams
+    static const int modeShift[] = { 0, 6, 10, 12, 14, 15 };
+    const int deltaSize = std::abs( log2W - log2H );
+    int predMode = mode;
+    if( log2W > log2H && mode < 2 + modeShift[deltaSize] )      predMode += VDIA_IDX - 1;
+    else if( log2H > log2W && mode > VDIA_IDX - modeShift[deltaSize] ) predMode -= VDIA_IDX - 1;
+    const bool isModeVer = predMode >= DIA_IDX;
+    const int  angMode   = isModeVer ? predMode - VER_IDX : -( predMode - HOR_IDX );
+    if( angMode <= 0 )
+    {
+      continue;   // PDPC of angular modes needs a positive angle (pure HOR / VER use IntraHorVerPDPC)
+    }
+    const int inv   = INTRA_INV_ANG_TABLE[angMode];
+    const int scale = std::min( 2, ( isModeVer ? log2H : log2W ) - ( floorLog2( 3 * inv - 2 ) - 8 ) );
+    if( scale < 0 )
+    {
+      continue;
+    }
+    const int w = 1 << ( isModeVer ? log2W : log2H );   // as xPredIntraAng passes the block
+    const int h = 1 << ( isModeVer ? log2H : log2W );
+    const int n = std::min( 3 << scale, w );
+    const int validSide = ( h - 1 ) + ( ( n * inv + 256 ) >> 9 ) + 2;   // samples the scalar code reads
+    CHECK( validSide > ( int ) sideRef.size(), "reference buffer too small" );
+
+    for( int kind = 0; kind < 3; kind++ )
+    for( int stride : { w, ( int ) MAX_CU_SIZE } )
+    {
+      const int maxVal = ( 1 << bd ) - 1;
+      // 0: random; 1: dst 0, left max; 2: dst max, left 0 (the largest differences, at weight 32 in column 0)
+      for( int i = 0; i < validSide; i++ ) sideRef[i] = kind == 0 ? Pel( rand() & maxVal ) : kind == 1 ? Pel( maxVal ) : Pel( 0 );
+      std::copy( sideRef.begin(), sideRef.begin() + validSide, sideOpt.begin() );
+      for( size_t i = validSide; i < sideRef.size(); i++ )
+      {
+        sideRef[i] = Pel( rand() & maxVal );
+        sideOpt[i] = Pel( maxVal - sideRef[i] );
+      }
+      std::fill( dstRef.begin(), dstRef.end(), Pel( 0x5a5a ) );
+      for( int y = 0; y < h; y++ )
+      for( int x = 0; x < w; x++ )
+      {
+        dstRef[y * stride + x] = kind == 0 ? Pel( rand() & maxVal ) : kind == 1 ? Pel( 0 ) : Pel( maxVal );
+      }
+      dstOpt = dstRef;
+      ref->IntraAnglePDPC( dstRef.data(), stride, sideRef.data(), w, h, scale, inv );
+      opt->IntraAnglePDPC( dstOpt.data(), stride, sideOpt.data(), w, h, scale, inv );
+      std::ostringstream sstm;
+      sstm << "IntraAnglePDPC block " << ( 1 << log2W ) << "x" << ( 1 << log2H ) << " mode=" << mode << " (" << w << "x" << h
+           << " invAngle=" << inv << " scale=" << scale << ") bd=" << bd << " samples=" << kind << " stride=" << stride;
+      passed = compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), static_cast<unsigned>( dstRef.size() ) ) && passed;
+    }
+  }
+  return passed;
+}
+
+// IntraHorVerPDPC: pure horizontal / vertical modes, scale as xPredIntraAng derives it.
+static bool check_IntraHorVerPDPC( IntraPrediction* ref, IntraPrediction* opt )
+{
+  printf( "Testing IntraPrediction::IntraHorVerPDPC\n" );
+  const int stride = MAX_CU_SIZE;
+  std::vector<Pel> side( 2 * MAX_CU_SIZE + 2 ), main( 2 * MAX_CU_SIZE + 2 ), dstRef( stride * MAX_CU_SIZE ), dstOpt( stride * MAX_CU_SIZE );
+  bool passed = true;
+  for( int bd : { 8, 10 } )
+  for( int log2W : INTRA_LOG2_SIZES ) for( int log2H : INTRA_LOG2_SIZES )
+  for( int kind = 0; kind < 3; kind++ )
+  {
+    const ClpRng clpRng{ bd };
+    const int    scale = ( log2W + log2H - 2 ) >> 2;
+    fillIntraSamples( side.data(), side.size(), bd, kind );
+    fillIntraSamples( main.data(), main.size(), bd, ( kind + 2 ) % 3 );
+    std::fill( dstRef.begin(), dstRef.end(), Pel( 0x5a5a ) );
+    std::fill( dstOpt.begin(), dstOpt.end(), Pel( 0x5a5a ) );
+    ref->IntraHorVerPDPC( dstRef.data(), stride, side.data(), 1 << log2W, 1 << log2H, scale, main.data(), clpRng );
+    opt->IntraHorVerPDPC( dstOpt.data(), stride, side.data(), 1 << log2W, 1 << log2H, scale, main.data(), clpRng );
+    std::ostringstream sstm;
+    sstm << "IntraHorVerPDPC " << ( 1 << log2W ) << "x" << ( 1 << log2H ) << " bd=" << bd << " samples=" << kind;
+    passed = compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), static_cast<unsigned>( dstRef.size() ) ) && passed;
+  }
+  return passed;
+}
+
+// Planar and the planar/DC sample filter (PDPC) on a reference buffer laid out as IntraPrediction's: the above row
+// (stride 2 * width + 1) followed by the left column; widths and heights 1 .. 64 (the kernels have 1 / 2 / 4 branches),
+// bit depths 8, 10 and 12, destination strides of the block width and of MAX_CU_SIZE in canary-filled buffers.
+static bool check_IntraPlanarAndSampleFilter( IntraPrediction* ref, IntraPrediction* opt )
+{
+  printf( "Testing IntraPrediction::xPredIntraPlanar and IntraPredSampleFilter\n" );
+  std::vector<Pel> refBuf( 2 * ( 2 * MAX_CU_SIZE + 1 ) ), dstRef( MAX_CU_SIZE * MAX_CU_SIZE ), dstOpt( MAX_CU_SIZE * MAX_CU_SIZE );
+  bool passed = true;
+  for( int bd : { 8, 10, 12 } )
+  for( int log2W = 0; log2W <= 6; log2W++ ) for( int log2H = 0; log2H <= 6; log2H++ )
+  for( int stride : { 1 << log2W, ( int ) MAX_CU_SIZE } )
+  for( int kind = 0; kind < 3; kind++ )
+  {
+    const int w = 1 << log2W, h = 1 << log2H;
+    const CPelBuf src( refBuf.data(), 2 * w + 1, 2 );
+    fillIntraSamples( refBuf.data(), refBuf.size(), bd, kind );
+
+    std::fill( dstRef.begin(), dstRef.end(), Pel( 0x5a5a ) );
+    std::fill( dstOpt.begin(), dstOpt.end(), Pel( 0x5a5a ) );
+    PelBuf predRef( dstRef.data(), stride, w, h ), predOpt( dstOpt.data(), stride, w, h );
+    ref->xPredIntraPlanar( predRef, src );
+    opt->xPredIntraPlanar( predOpt, src );
+    std::ostringstream sstm;
+    sstm << "xPredIntraPlanar " << w << "x" << h << " bd=" << bd << " samples=" << kind;
+    passed = compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), static_cast<unsigned>( dstRef.size() ) ) && passed;
+
+    if( w >= 4 && h >= 4 )   // PDPC applies from 4x4 on
+    {
+      fillIntraSamples( dstRef.data(), dstRef.size(), bd, ( kind + 1 ) % 3 );
+      dstOpt = dstRef;
+      ref->IntraPredSampleFilter( predRef, src );
+      opt->IntraPredSampleFilter( predOpt, src );
+      std::ostringstream sstm2;
+      sstm2 << "IntraPredSampleFilter " << w << "x" << h << " bd=" << bd << " samples=" << kind;
+      passed = compare_values_1d( sstm2.str(), dstRef.data(), dstOpt.data(), static_cast<unsigned>( dstRef.size() ) ) && passed;
+    }
+  }
+  return passed;
+}
+
+// IntraPredAngleLuma for every luma mode 2 .. 66 of every block size (aspect ratios up to 16:1), with the angle,
+// wide-angle mapping and width / height swap of initPredIntraParams and xPredIntraAng (fractional slopes only: integer
+// slopes are copied), reference lines 0, 1 and 2 (deltaPos = angle * ( 1 + line )), negative angles reading the main
+// reference to the left. Both filters, bit depths 8, 10 and 12; random samples, alternating 0 / max (drives the cubic
+// filter beyond the range, so its clipping is tested) and a ramp. The reference samples outside the range the scalar
+// code reads differ between the two runs; destination strides of the block width and of MAX_CU_SIZE, canary-filled.
+static bool check_IntraPredAngleLumaModes( IntraPrediction* ref, IntraPrediction* opt )
+{
+  printf( "Testing IntraPrediction::IntraPredAngleLuma for every mode of every block size\n" );
+  const int origin = 2 * MAX_CU_SIZE;   // the main reference reaches from -2 * 64 to about 2 * 64 + 4
+  std::vector<Pel> refRef( 4 * MAX_CU_SIZE + 16 ), refOpt( 4 * MAX_CU_SIZE + 16 );
+  std::vector<Pel> dstRef( MAX_CU_SIZE * MAX_CU_SIZE ), dstOpt( MAX_CU_SIZE * MAX_CU_SIZE );
+  bool passed = true;
+  for( int bd : { 8, 10 } )   // the internal bit depths VVenC codes (the NEON kernel refuses more than 10)
+  for( int log2W : INTRA_LOG2_SIZES ) for( int log2H : INTRA_LOG2_SIZES )
+  for( int mode = 2; mode < NUM_LUMA_MODE; mode++ )
+  for( bool cubic : { true, false } )
+  {
+    // IntraPrediction::getWideAngle and initPredIntraParams
+    static const int modeShift[] = { 0, 6, 10, 12, 14, 15 };
+    const int deltaSize = std::abs( log2W - log2H );
+    int predMode = mode;
+    if( log2W > log2H && mode < 2 + modeShift[deltaSize] )      predMode += VDIA_IDX - 1;
+    else if( log2H > log2W && mode > VDIA_IDX - modeShift[deltaSize] ) predMode -= VDIA_IDX - 1;
+    const bool isModeVer = predMode >= DIA_IDX;
+    const int  angMode   = isModeVer ? predMode - VER_IDX : -( predMode - HOR_IDX );
+    const int  angle     = ( angMode < 0 ? -1 : 1 ) * INTRA_ANG_TABLE[std::abs( angMode )];
+    if( ( std::abs( angle ) & 31 ) == 0 )
+    {
+      continue;   // pure horizontal / vertical or an integer slope: no interpolation
+    }
+    const int w = 1 << ( isModeVer ? log2W : log2H );   // xPredIntraAng predicts horizontal modes transposed
+    const int h = 1 << ( isModeVer ? log2H : log2W );
+
+    for( int line = 0; line < 3; line++ )
+    for( int stride : { w, ( int ) MAX_CU_SIZE } )
+    {
+      const int deltaPos = angle * ( 1 + line );
+      // the scalar code reads refMain[( deltaPos_y >> 5 ) + x + k], x < w, k < 4, for the rows' deltaPos_y
+      const int first = std::min( deltaPos >> 5, ( deltaPos + ( h - 1 ) * angle ) >> 5 );
+      const int last  = std::max( deltaPos >> 5, ( deltaPos + ( h - 1 ) * angle ) >> 5 ) + w + 2;
+      CHECK( origin + first < 0 || origin + last >= ( int ) refRef.size(), "reference buffer too small" );
+
+      const int kind = ( log2W + mode + line ) % 3;   // 0: random, 1: alternating 0 / max, 2: ramp
+      const int maxVal = ( 1 << bd ) - 1;
+      for( size_t i = 0; i < refRef.size(); i++ )
+      {
+        const int idx = int( i ) - origin;
+        if( idx >= first && idx <= last )
+        {
+          refRef[i] = refOpt[i] = kind == 0 ? Pel( rand() & maxVal ) : kind == 1 ? Pel( ( i & 1 ) ? maxVal : 0 )
+                                                                       : Pel( std::min<int>( maxVal, int( i * 7 % ( maxVal + 1 ) ) ) );
+        }
+        else
+        {
+          refRef[i] = Pel( rand() & maxVal );
+          refOpt[i] = Pel( maxVal - refRef[i] );
+        }
+      }
+
+      const ClpRng clpRng{ bd };
+      std::fill( dstRef.begin(), dstRef.end(), Pel( 0x5a5a ) );
+      std::fill( dstOpt.begin(), dstOpt.end(), Pel( 0x5a5a ) );
+      ref->IntraPredAngleLuma( dstRef.data(), stride, refRef.data() + origin, w, h, deltaPos, angle, nullptr, cubic, clpRng );
+      opt->IntraPredAngleLuma( dstOpt.data(), stride, refOpt.data() + origin, w, h, deltaPos, angle, nullptr, cubic, clpRng );
+      std::ostringstream sstm;
+      sstm << "IntraPredAngleLuma " << w << "x" << h << " mode=" << mode << " angle=" << angle << " line=" << line
+           << " cubic=" << cubic << " bd=" << bd << " samples=" << kind << " stride=" << stride;
+      passed = compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), static_cast<unsigned>( dstRef.size() ) ) && passed;
+    }
+  }
+  return passed;
+}
+
+// IntraPredAngleLumaHor (horizontal luma modes in the block's own orientation) against the reference implementation's
+// IntraPredAngleLuma on the transposed block, its IntraAnglePDPC (positive angles, reference line 0) and a transpose:
+// every block width 8..64 and height 4..64 (aspect ratios up to 16:1), every horizontal mode after the wide-angle
+// mapping with a fractional |angle| <= 29, reference lines 0, 1 and 2, both filters, bit depths 8, 10 and 12. Samples:
+// random, alternating 0 / max (the cubic clip), a ramp, and the PDPC extremes (prediction 0 with side samples at max,
+// and the reverse). Main and side samples outside the ranges the scalar code reads differ between the two runs;
+// destination strides of the block width and of MAX_CU_SIZE in canary-filled buffers, compared whole.
+static bool check_IntraPredAngleLumaHor( IntraPrediction* ref, IntraPrediction* opt )
+{
+  if( !opt->IntraPredAngleLumaHor )
+  {
+    return true;   // no such kernel for this target
+  }
+  printf( "Testing IntraPrediction::IntraPredAngleLumaHor for every horizontal mode of every block size\n" );
+  const int origin = 2 * MAX_CU_SIZE;
+  std::vector<Pel> mainRef( 4 * MAX_CU_SIZE + 16 ), mainOpt( 4 * MAX_CU_SIZE + 16 ), sideRef( 1024 ), sideOpt( 1024 );
+  std::vector<Pel> tmp( MAX_CU_SIZE * MAX_CU_SIZE ), dstRef( MAX_CU_SIZE * MAX_CU_SIZE ), dstOpt( MAX_CU_SIZE * MAX_CU_SIZE );
+  const unsigned size = static_cast<unsigned>( dstRef.size() );
+  bool passed = true;
+  for( int bd : { 8, 10, 12 } )
+  for( int log2W : INTRA_LOG2_SIZES ) for( int log2H : INTRA_LOG2_SIZES )
+  for( int mode = 2; mode < NUM_LUMA_MODE; mode++ )
+  for( bool cubic : { true, false } )
+  {
+    const int w = 1 << log2W, h = 1 << log2H;   // the block
+    if( w < 8 )
+    {
+      continue;
+    }
+    // IntraPrediction::getWideAngle and initPredIntraParams
+    static const int modeShift[] = { 0, 6, 10, 12, 14, 15 };
+    const int deltaSize = std::abs( log2W - log2H );
+    int predMode = mode;
+    if( log2W > log2H && mode < 2 + modeShift[deltaSize] )      predMode += VDIA_IDX - 1;
+    else if( log2H > log2W && mode > VDIA_IDX - modeShift[deltaSize] ) predMode -= VDIA_IDX - 1;
+    if( predMode >= DIA_IDX )
+    {
+      continue;   // vertical
+    }
+    const int angMode = -( predMode - HOR_IDX );
+    const int angle   = ( angMode < 0 ? -1 : 1 ) * INTRA_ANG_TABLE[std::abs( angMode )];
+    if( ( std::abs( angle ) & 31 ) == 0 || std::abs( angle ) > 29 )
+    {
+      continue;   // pure horizontal, an integer slope or a steep wide angle: the transposed path
+    }
+    const int inv   = INTRA_INV_ANG_TABLE[std::abs( angMode )];
+    const int scale = std::min( 2, log2W - ( floorLog2( 3 * inv - 2 ) - 8 ) );
+
+    for( int line = 0; line < 3; line++ )
+    for( int stride : { w, ( int ) MAX_CU_SIZE } )
+    {
+      const bool pdpc     = angMode > 0 && scale >= 0 && line == 0;
+      const int  deltaPos = angle * ( 1 + line );
+      // the scalar code reads refMain[i_x + y + k], i_x = ( deltaPos + x * angle ) >> 5, x < w, y < h, k < 4
+      const int first = std::min( deltaPos >> 5, ( deltaPos + ( w - 1 ) * angle ) >> 5 );
+      const int last  = std::max( deltaPos >> 5, ( deltaPos + ( w - 1 ) * angle ) >> 5 ) + h + 2;
+      const int n     = pdpc ? std::min( 3 << scale, h ) : 0;
+      const int validSide = pdpc ? w + ( ( n * inv + 256 ) >> 9 ) + 1 : 0;   // refSide[x + off( y ) + 1], y < n
+      CHECK( origin + first < 0 || origin + last >= ( int ) mainRef.size() || validSide > ( int ) sideRef.size(), "reference buffer too small" );
+
+      const int kind   = ( log2W + log2H + mode + line ) % 5;   // 0 random, 1 alternating 0 / max, 2 ramp, 3 / 4 PDPC extremes
+      const int maxVal = ( 1 << bd ) - 1;
+      for( int i = 0; i < ( int ) mainRef.size(); i++ )
+      {
+        const int idx = i - origin;
+        if( idx >= first && idx <= last )
+        {
+          mainRef[i] = mainOpt[i] = kind == 0 ? Pel( rand() & maxVal ) : kind == 1 ? Pel( ( i & 1 ) ? maxVal : 0 )
+                                  : kind == 2 ? Pel( std::min( maxVal, i * 7 % ( maxVal + 1 ) ) ) : kind == 3 ? Pel( 0 ) : Pel( maxVal );
+        }
+        else
+        {
+          mainRef[i] = Pel( rand() & maxVal );
+          mainOpt[i] = Pel( maxVal - mainRef[i] );
+        }
+      }
+      for( int i = 0; i < ( int ) sideRef.size(); i++ )
+      {
+        const Pel v = kind == 3 ? Pel( maxVal ) : kind == 4 ? Pel( 0 ) : Pel( rand() & maxVal );
+        sideRef[i]  = i < validSide ? v : Pel( rand() & maxVal );
+        sideOpt[i]  = i < validSide ? sideRef[i] : Pel( maxVal - sideRef[i] );
+      }
+
+      const ClpRng clpRng{ bd };
+      std::fill( tmp.begin(), tmp.end(), Pel( 0x5a5a ) );
+      std::fill( dstRef.begin(), dstRef.end(), Pel( 0x5a5a ) );
+      std::fill( dstOpt.begin(), dstOpt.end(), Pel( 0x5a5a ) );
+      ref->IntraPredAngleLuma( tmp.data(), MAX_CU_SIZE, mainRef.data() + origin, h, w, deltaPos, angle, nullptr, cubic, clpRng );
+      if( pdpc )
+      {
+        ref->IntraAnglePDPC( tmp.data(), MAX_CU_SIZE, sideRef.data(), h, w, scale, inv );
+      }
+      for( int y = 0; y < h; y++ ) for( int x = 0; x < w; x++ ) dstRef[y * stride + x] = tmp[x * MAX_CU_SIZE + y];
+      opt->IntraPredAngleLumaHor( dstOpt.data(), stride, mainOpt.data() + origin, sideOpt.data(), w, h, angle, line, pdpc ? scale : 0, inv, cubic, pdpc, clpRng );
+      std::ostringstream sstm;
+      sstm << "IntraPredAngleLumaHor " << w << "x" << h << " mode=" << mode << " angle=" << angle << " line=" << line << " cubic=" << cubic
+           << " pdpc=" << pdpc << " scale=" << scale << " bd=" << bd << " samples=" << kind << " stride=" << stride;
+      passed = compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), size ) && passed;
+    }
+  }
+  return passed;
+}
+
 static bool test_IntraPred()
 {
   IntraPrediction ref{ /*enableOpt=*/false };
@@ -904,6 +1352,13 @@ static bool test_IntraPred()
   bool passed        = true;
 
   passed = check_IntraPredAngleLuma( &ref, &opt, num_cases ) && passed;
+  passed = check_LMLumaDownsample420( &ref, &opt, num_cases ) && passed;
+  passed = check_IntraFilterRefSamples( &ref, &opt, num_cases ) && passed;
+  passed = check_IntraAnglePDPC( &ref, &opt ) && passed;
+  passed = check_IntraHorVerPDPC( &ref, &opt ) && passed;
+  passed = check_IntraPlanarAndSampleFilter( &ref, &opt ) && passed;
+  passed = check_IntraPredAngleLumaModes( &ref, &opt ) && passed;
+  passed = check_IntraPredAngleLumaHor( &ref, &opt ) && passed;
 
   return passed;
 }
@@ -970,6 +1425,68 @@ static bool check_cpyCoeff( TCoeffOps* ref, TCoeffOps* opt, unsigned num_cases )
     sstm_subtest << " srcStride=" << srcStride << " w=" << width << " h=" << height;
 
     passed = compare_values_2d( sstm_subtest.str(), dst_ref, dst_opt, height, width ) && passed;
+  }
+
+  xFree( src );
+  xFree( dst_ref );
+  xFree( dst_opt );
+
+  return passed;
+}
+
+// The residual copies of the inverse transforms and of transform skip: the coefficients are within 16 bit, where the
+// saturating SIMD versions equal the C cast. The destination is compared including the columns beyond the block.
+static bool check_cpyResi( TCoeffOps* ref, TCoeffOps* opt, unsigned num_cases )
+{
+  DimensionGenerator dim;
+
+  static constexpr size_t buf_size = MAX_CU_SIZE * MAX_CU_SIZE;
+
+  // Use xMalloc to create aligned buffers for x86.
+  TCoeff *src     = ( TCoeff* )xMalloc( TCoeff, buf_size );
+  Pel    *dst_ref = ( Pel*    )xMalloc( Pel,    buf_size );
+  Pel    *dst_opt = ( Pel*    )xMalloc( Pel,    buf_size );
+
+  bool passed = true;
+
+  // any 16-bit value (RAND_MAX may be only 2^15 - 1)
+  auto inp_gen = []() { return TCoeff( Pel( ( rand() << 8 ) ^ rand() ) ); };
+
+  std::ostringstream sstm_test;
+  sstm_test << "TCoeffOps::cpyResi";
+  std::cout << "Testing " << sstm_test.str() << std::endl;
+
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    // Set height and width to powers of two: 4 to 128 (MAX_CU_SIZE).
+    unsigned height = 1 << dim.get( 2, 7 );
+    unsigned width = 1 << dim.get( 2, 7 );
+    const unsigned dstStride = dim.get( width, MAX_CU_SIZE );
+
+    std::generate( src, src + buf_size, inp_gen );
+    std::fill( dst_ref, dst_ref + buf_size, Pel( 0x5a5a ) );
+    std::fill( dst_opt, dst_opt + buf_size, Pel( 0x5a5a ) );
+
+    std::ostringstream sstm_subtest;
+
+    if( width % 8 == 0 )
+    {
+      ref->cpyResi8( src, dst_ref, dstStride, width, height );
+      opt->cpyResi8( src, dst_opt, dstStride, width, height );
+
+      sstm_subtest << sstm_test.str() << "8";
+    }
+    else
+    {
+      ref->cpyResi4( src, dst_ref, dstStride, width, height );
+      opt->cpyResi4( src, dst_opt, dstStride, width, height );
+
+      sstm_subtest << sstm_test.str() << "4";
+    }
+
+    sstm_subtest << " dstStride=" << dstStride << " w=" << width << " h=" << height;
+
+    passed = compare_values_2d( sstm_subtest.str(), dst_ref, dst_opt, height, dstStride ) && passed;
   }
 
   xFree( src );
@@ -1172,6 +1689,268 @@ static bool check_fastFwdCore_2D( TCoeffOps* ref, TCoeffOps* opt, unsigned num_c
   return true;
 }
 
+// The forward cores with the encoder's real matrices (DCT-II, DST-7, DCT-8) and with random 8-bit matrices, on inputs
+// at the int16 extremes (the SIMD kernels saturate to int16, the scalar core does not, so larger inputs would differ),
+// for every line / reducedLine / cutoff combination the x86 kernels accept, including reducedLine 2 and cutoff 4 and 8.
+static bool check_fastFwdCore_2D_extreme( TCoeffOps* ref, TCoeffOps* opt, unsigned idx, unsigned trSize )
+{
+  printf( "Testing TCoeffOps::fastFwdCore_2D extreme inputs, real matrices trSize=%d\n", trSize );
+  std::vector<const TMatrixCoeff*> matrices;
+  switch( trSize )
+  {
+  case  4: matrices = { g_trCoreDCT2P4 [TRANSFORM_FORWARD][0], g_trCoreDST7P4 [TRANSFORM_FORWARD][0], g_trCoreDCT8P4 [TRANSFORM_FORWARD][0] }; break;
+  case  8: matrices = { g_trCoreDCT2P8 [TRANSFORM_FORWARD][0], g_trCoreDST7P8 [TRANSFORM_FORWARD][0], g_trCoreDCT8P8 [TRANSFORM_FORWARD][0] }; break;
+  case 16: matrices = { g_trCoreDCT2P16[TRANSFORM_FORWARD][0], g_trCoreDST7P16[TRANSFORM_FORWARD][0], g_trCoreDCT8P16[TRANSFORM_FORWARD][0] }; break;
+  case 32: matrices = { g_trCoreDCT2P32[TRANSFORM_FORWARD][0], g_trCoreDST7P32[TRANSFORM_FORWARD][0], g_trCoreDCT8P32[TRANSFORM_FORWARD][0] }; break;
+  case 64: matrices = { g_trCoreDCT2P64[TRANSFORM_FORWARD][0] }; break;
+  }
+  matrices.push_back( nullptr );   // random 8-bit matrix
+
+  // int16 extremes and zero, with some random 16-bit values in between
+  auto extreme = []() -> TCoeff
+  {
+    switch( rand() % 4 )
+    {
+    case 0:  return  32767;
+    case 1:  return -32768;
+    case 2:  return  0;
+    default: return TCoeff( Pel( ( rand() << 8 ) ^ rand() ) );   // any int16 value (RAND_MAX may be only 2^15 - 1)
+    }
+  };
+  TrafoGenerator<TMatrixCoeff> random8bit{ 8 };
+  DimensionGenerator rng;
+
+  for( const TMatrixCoeff* matrix : matrices )
+  {
+    for( unsigned line : { 2, 4, 8, 16, 32, 64 } )
+    {
+      for( unsigned reducedLine = line == 2 ? 2 : 4; reducedLine <= std::min( line, 32u ); reducedLine += line == 2 ? 2 : 4 )
+      {
+        for( unsigned cutoff = 4; cutoff <= trSize; cutoff += 4 )
+        {
+          const unsigned shift = rng.get( 1, 16 );
+          auto trafo = [matrix, &random8bit, k = 0u]() mutable { return matrix ? matrix[k++] : random8bit(); };
+          if( !check_one_fastFwdCore_2D( ref, opt, idx, trSize, line, reducedLine, cutoff, shift, extreme, trafo ) )
+          {
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
+// The even/odd split of the SIMD forward DCT-II relies on the matrix symmetry T[j][N - 1 - k] = (-1)^j * T[j][k]; the
+// even rows of the N-point matrix are the N/2-point matrix (nesting).
+static bool check_dct2_matrix_symmetry()
+{
+  printf( "Testing forward DCT-II matrices: symmetry and nesting\n" );
+  const TMatrixCoeff* matrices[] = { g_trCoreDCT2P4[TRANSFORM_FORWARD][0], g_trCoreDCT2P8[TRANSFORM_FORWARD][0],
+                                     g_trCoreDCT2P16[TRANSFORM_FORWARD][0], g_trCoreDCT2P32[TRANSFORM_FORWARD][0],
+                                     g_trCoreDCT2P64[TRANSFORM_FORWARD][0] };
+  for( unsigned m = 1; m < 5; m++ )
+  {
+    const unsigned n = 4 << m;
+    const TMatrixCoeff* t    = matrices[m];
+    const TMatrixCoeff* half = matrices[m - 1];
+    for( unsigned j = 0; j < n; j++ )
+    {
+      for( unsigned k = 0; k < n / 2; k++ )
+      {
+        const int mirrored = ( j & 1 ) ? -t[j * n + n - 1 - k] : t[j * n + n - 1 - k];
+        if( t[j * n + k] != mirrored || ( !( j & 1 ) && t[j * n + k] != half[j / 2 * ( n / 2 ) + k] ) )
+        {
+          printf( "failed: DCT-II %u-point matrix, row %u column %u\n", n, j, k );
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// TCoeffOps::fastFwdDCT2[2..4] (the whole forward DCT-II 16/32/64 including the zeroed parts) against the scalar
+// matrix multiply. Inputs: residuals, the extremes of the SIMD even/odd split's range (16383, -16384), values that trip
+// its range check (16384, 32767, -32768, at one random position) and random int16; every line / reducedLine / cutoff
+// combination the callers use, plus line 1 and cutoffs the split leaves to the matrix multiply (4, 12).
+static bool check_fastFwdDCT2( TCoeffOps* ref, TCoeffOps* opt, unsigned idx, unsigned trSize )
+{
+  printf( "Testing TCoeffOps::fastFwdDCT2 trSize=%d\n", trSize );
+  const TMatrixCoeff* tc = trSize == 16 ? g_trCoreDCT2P16[TRANSFORM_FORWARD][0]
+                         : trSize == 32 ? g_trCoreDCT2P32[TRANSFORM_FORWARD][0] : g_trCoreDCT2P64[TRANSFORM_FORWARD][0];
+  const unsigned coreIdx = Log2( trSize ) - 2;   // fastFwdCore_* index of the same size
+  DimensionGenerator rng;
+
+  // aligned as the encoder's buffers (the SIMD kernels use aligned loads)
+  const unsigned size = trSize * 64;
+  TCoeff* src  = ( TCoeff* ) xMalloc( TCoeff, size );
+  TCoeff* dst0 = ( TCoeff* ) xMalloc( TCoeff, size );
+  TCoeff* dst1 = ( TCoeff* ) xMalloc( TCoeff, size );
+  bool passed  = true;
+
+  for( unsigned line : { 1, 2, 4, 8, 16, 32, 64 } )
+  {
+    for( unsigned reducedLine = line <= 2 ? line : 4; reducedLine <= line; reducedLine += line <= 2 ? line : 4 )
+    {
+      for( unsigned cutoff = 4; cutoff <= std::min( trSize, 32u ); cutoff += 4 )
+      {
+        for( int dist = 0; dist < 4; dist++ )
+        {
+          for( unsigned n = 0; n < size; n++ )
+          {
+            src[n] = dist == 0 ? int( rng.get( 0, 2047 ) ) - 1024
+              : dist == 1 ? ( rng.get( 0, 1 ) ? 16383 : -16384 )
+              : dist == 2 ? int( rng.get( 0, 32767 ) ) - 16384
+              :             TCoeff( Pel( ( rand() << 8 ) ^ rand() ) );   // any int16 value (RAND_MAX may be only 2^15 - 1)
+          }
+          if( dist == 2 )
+          {
+            const int trip[] = { 16384, 32767, -32768 };
+            src[rng.get( 0, trSize * reducedLine - 1 )] = trip[rng.get( 0, 2 )];
+          }
+          std::fill( dst0, dst0 + size, 0x5a5a5a5a );
+          std::fill( dst1, dst1 + size, 0x5a5a5a5a );
+          const int shift = rng.get( 1, 16 );
+
+          // the reference: scalar matrix multiply, then the zeroed parts
+          ref->fastFwdCore_2D[coreIdx]( tc, src, dst0, line, reducedLine, cutoff, shift );
+          fastForwardZeroSkipped( dst0, line, reducedLine, cutoff, line - reducedLine, trSize - cutoff );
+          opt->fastFwdDCT2[idx]( src, dst1, shift, line, line - reducedLine, trSize - cutoff );
+
+          std::ostringstream sstm;
+          sstm << "fastFwdDCT2 trSize=" << trSize << " line=" << line << " reducedLine=" << reducedLine << " cutoff=" << cutoff
+               << " shift=" << shift << " inputs=" << dist;
+          passed = compare_values_1d( sstm.str(), dst0, dst1, size ) && passed;   // the whole buffer: stray writes fail
+        }
+      }
+    }
+  }
+
+  xFree( src );
+  xFree( dst0 );
+  xFree( dst1 );
+
+  return passed;
+}
+
+typedef void InvTrFn( const TCoeff*, TCoeff*, int, int, int, int, const TCoeff, const TCoeff );
+typedef void FwdTrFn( const TCoeff*, TCoeff*, int, int, int, int );
+
+// Partial-butterfly 1D transforms: the whole destination (incl. the zeroed skip lines) must match; both destinations are
+// prefilled with the same marker so that writes outside the block are caught as well.
+template<typename G>
+static bool check_one_butterfly( const std::string& name, InvTrFn* refInv, InvTrFn* optInv, FwdTrFn* refFwd, FwdTrFn* optFwd,
+                                 unsigned trSize, unsigned line, unsigned skipLine, int shift, G input_generator )
+{
+  std::ostringstream sstm;
+  sstm << name << " trSize=" << trSize << " line=" << line << " skipLine=" << skipLine << " shift=" << shift << " input=" << input_generator.input_type();
+
+  const unsigned size  = trSize * line;
+  const unsigned guard = 16;
+  std::vector<TCoeff> src( size + guard );
+  std::vector<TCoeff> dst0( size + guard, 0x5a5a5a5a );
+  std::vector<TCoeff> dst1( size + guard, 0x5a5a5a5a );
+  std::generate( src.begin(), src.end(), input_generator );
+
+  if( refInv )
+  {
+    const TCoeff clipMin = -( 1 << 15 ), clipMax = ( 1 << 15 ) - 1;
+    refInv( src.data(), dst0.data(), shift, line, skipLine, 0, clipMin, clipMax );
+    optInv( src.data(), dst1.data(), shift, line, skipLine, 0, clipMin, clipMax );
+  }
+  else
+  {
+    refFwd( src.data(), dst0.data(), shift, line, skipLine, 0 );
+    optFwd( src.data(), dst1.data(), shift, line, skipLine, 0 );
+  }
+  return compare_values_1d( sstm.str(), dst0.data(), dst1.data(), size + guard );
+}
+
+static bool check_butterflies( TCoeffOps* ref, TCoeffOps* opt, unsigned num_cases )
+{
+  printf( "Testing TCoeffOps partial butterflies (fastInvDCT2, fastFwdDCT2, fastFwdDST7_4, fastFwdDCT8_4)\n" );
+  DimensionGenerator rng;
+  InputGenerator<TCoeff> g16{ 16 };
+  InputGenerator<TCoeff> g11{ 11 };
+  MinMaxGenerator<TCoeff> gmm16{ 16 };
+  MinMaxGenerator<TCoeff> gmm11{ 11 };
+
+  // minShift: the inverse transforms and the DCT-VIII code compute 1 << ( shift - 1 ) unconditionally
+  struct Kernel { const char* name; InvTrFn* refInv; InvTrFn* optInv; FwdTrFn* refFwd; FwdTrFn* optFwd; unsigned trSize; int minShift; };
+  const Kernel kernels[] = {
+    { "fastInvDCT2_B2", ref->fastInvDCT2[0], opt->fastInvDCT2[0], nullptr, nullptr, 2, 1 },
+    { "fastInvDCT2_B4", ref->fastInvDCT2[1], opt->fastInvDCT2[1], nullptr, nullptr, 4, 1 },
+    { "fastInvDCT2_B8", ref->fastInvDCT2[2], opt->fastInvDCT2[2], nullptr, nullptr, 8, 1 },
+    { "fastFwdDCT2_B2", nullptr, nullptr, ref->fastFwdDCT2[0], opt->fastFwdDCT2[0], 2, 0 },
+    { "fastFwdDCT2_B4", nullptr, nullptr, ref->fastFwdDCT2[1], opt->fastFwdDCT2[1], 4, 0 },
+    { "fastFwdDST7_4",  nullptr, nullptr, ref->fastFwdDST7_4,  opt->fastFwdDST7_4,  4, 0 },
+    { "fastFwdDCT8_4",  nullptr, nullptr, ref->fastFwdDCT8_4,  opt->fastFwdDCT8_4,  4, 1 },
+  };
+
+  for( const auto& k : kernels )
+  {
+    for( unsigned i = 0; i < num_cases; ++i )
+    {
+      const unsigned line     = 1 << rng.get( 0, 6 );
+      // zero-out of the high-frequency lines: 0, or keep 4/8/16/32 lines as the encoder does
+      const unsigned keep     = line <= 4 ? line : rng.getOneOf<unsigned>( { line, line, 4, 8, 16, 32 } );
+      const unsigned skipLine = keep >= line ? 0 : line - keep;
+      const bool     isInv    = k.refInv != nullptr;
+      const int      shift    = rng.get( k.minShift, 12 );
+      bool ok = isInv ? check_one_butterfly( k.name, k.refInv, k.optInv, nullptr, nullptr, k.trSize, line, skipLine, shift, g16 )
+                      : check_one_butterfly( k.name, nullptr, nullptr, k.refFwd, k.optFwd, k.trSize, line, skipLine, shift, g11 );
+      ok = ok && ( isInv ? check_one_butterfly( k.name, k.refInv, k.optInv, nullptr, nullptr, k.trSize, line, skipLine, shift, gmm16 )
+                         : check_one_butterfly( k.name, nullptr, nullptr, k.refFwd, k.optFwd, k.trSize, line, skipLine, shift, gmm11 ) );
+      if( !ok )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool check_fastFwdCore_1D( TCoeffOps* ref, TCoeffOps* opt, unsigned num_cases, unsigned idx, unsigned trSize )
+{
+  printf( "Testing TCoeffOps::fastFwdCore_1D trSize=%d\n", trSize );
+  InputGenerator<TCoeff> g{ 11 };
+  MinMaxGenerator<TCoeff> gmm{ 11 };
+  TrafoGenerator<TMatrixCoeff> t{ 8 };
+  DimensionGenerator rng;
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    const unsigned cutoff = rng.get( 1, trSize );
+    const unsigned shift  = rng.get( 1, 16 );
+    std::vector<TMatrixCoeff> tc( trSize * trSize );
+    std::vector<TCoeff> src( trSize );
+    std::vector<TCoeff> dst0( trSize, 0x5a5a5a5a );
+    std::vector<TCoeff> dst1( trSize, 0x5a5a5a5a );
+    std::generate( tc.begin(), tc.end(), t );
+    if( i & 1 )
+    {
+      std::generate( src.begin(), src.end(), gmm );
+    }
+    else
+    {
+      std::generate( src.begin(), src.end(), g );
+    }
+
+    ref->fastFwdCore_1D[idx]( tc.data(), src.data(), dst0.data(), 1, 1, cutoff, shift );
+    opt->fastFwdCore_1D[idx]( tc.data(), src.data(), dst1.data(), 1, 1, cutoff, shift );
+
+    std::ostringstream sstm;
+    sstm << "fastFwdCore_1D trSize=" << trSize << " cutoff=" << cutoff << " shift=" << shift;
+    if( !compare_values_1d( sstm.str(), dst0.data(), dst1.data(), trSize ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool test_TCoeffOps()
 {
   TCoeffOps ref;
@@ -1184,6 +1963,7 @@ static bool test_TCoeffOps()
   bool passed        = true;
 
   passed = check_cpyCoeff( &ref, &opt, num_cases ) && passed;
+  passed = check_cpyResi( &ref, &opt, num_cases ) && passed;
 
   for( unsigned h : { 1, 2, 4, 8, 16, 32, 64 } )
   {
@@ -1206,8 +1986,98 @@ static bool test_TCoeffOps()
   passed = check_fastFwdCore_2D( &ref, &opt, num_cases, 2, 16 ) && passed;
   passed = check_fastFwdCore_2D( &ref, &opt, num_cases, 3, 32 ) && passed;
   passed = check_fastFwdCore_2D( &ref, &opt, num_cases, 4, 64 ) && passed;
+
+  passed = check_fastFwdCore_2D_extreme( &ref, &opt, 0, 4 ) && passed;
+  passed = check_fastFwdCore_2D_extreme( &ref, &opt, 1, 8 ) && passed;
+  passed = check_fastFwdCore_2D_extreme( &ref, &opt, 2, 16 ) && passed;
+  passed = check_fastFwdCore_2D_extreme( &ref, &opt, 3, 32 ) && passed;
+  passed = check_fastFwdCore_2D_extreme( &ref, &opt, 4, 64 ) && passed;
+
+  passed = check_dct2_matrix_symmetry() && passed;
+  passed = check_fastFwdDCT2( &ref, &opt, 2, 16 ) && passed;
+  passed = check_fastFwdDCT2( &ref, &opt, 3, 32 ) && passed;
+  passed = check_fastFwdDCT2( &ref, &opt, 4, 64 ) && passed;
+
+  passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 0, 4 ) && passed;
+  passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 1, 8 ) && passed;
+  passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 2, 16 ) && passed;
+  passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 3, 32 ) && passed;
+  passed = check_fastFwdCore_1D( &ref, &opt, num_cases, 4, 64 ) && passed;
+
+  passed = check_butterflies( &ref, &opt, num_cases ) && passed;
   return passed;
 }
+// Joint Cb-Cr residual transforms: the derived residual, the untouched other buffer and the returned distortions must
+// match. The buffers are larger than the block (stride > width), so writes outside the block are caught as well.
+template<typename G>
+static bool check_one_ict( TrQuant& ref, TrQuant& opt, int mode, unsigned width, unsigned height, unsigned stride,
+                           G input_generator )
+{
+  std::ostringstream sstm;
+  sstm << "ICT mode=" << mode << " " << width << "x" << height << " stride=" << stride << " input=" << input_generator.input_type();
+
+  const unsigned size = stride * height;
+  std::vector<Pel> cb( size ), cr( size );
+  std::generate( cb.begin(), cb.end(), input_generator );
+  std::generate( cr.begin(), cr.end(), input_generator );
+
+  // forward: Cb and Cr are the inputs, the joint residual goes to C1 (modes 1, 2) or C2 (mode 3)
+  std::vector<Pel> c1Ref( size, 0x5a5a ), c2Ref( size, 0x5a5a ), c1Opt( size, 0x5a5a ), c2Opt( size, 0x5a5a );
+  const PelBuf bufCb( cb.data(), stride, width, height ), bufCr( cr.data(), stride, width, height );
+  PelBuf bufC1Ref( c1Ref.data(), stride, width, height ), bufC2Ref( c2Ref.data(), stride, width, height );
+  PelBuf bufC1Opt( c1Opt.data(), stride, width, height ), bufC2Opt( c2Opt.data(), stride, width, height );
+
+  const std::pair<int64_t, int64_t> distRef = ref.m_fwdICT[mode]( bufCb, bufCr, bufC1Ref, bufC2Ref );
+  const std::pair<int64_t, int64_t> distOpt = opt.m_fwdICT[mode]( bufCb, bufCr, bufC1Opt, bufC2Opt );
+
+  bool ok = compare_value( sstm.str() + " fwd dist1", distRef.first, distOpt.first )
+         && compare_value( sstm.str() + " fwd dist2", distRef.second, distOpt.second )
+         && compare_values_1d( sstm.str() + " fwd c1", c1Ref.data(), c1Opt.data(), size )
+         && compare_values_1d( sstm.str() + " fwd c2", c2Ref.data(), c2Opt.data(), size );
+
+  // inverse: in place, Cr is derived from Cb (modes 1, 2) or Cb from Cr (mode 3)
+  std::vector<Pel> cbRef( cb ), crRef( cr ), cbOpt( cb ), crOpt( cr );
+  PelBuf bufCbRef( cbRef.data(), stride, width, height ), bufCrRef( crRef.data(), stride, width, height );
+  PelBuf bufCbOpt( cbOpt.data(), stride, width, height ), bufCrOpt( crOpt.data(), stride, width, height );
+  ref.m_invICT[mode]( bufCbRef, bufCrRef );
+  opt.m_invICT[mode]( bufCbOpt, bufCrOpt );
+
+  return ok && compare_values_1d( sstm.str() + " inv cb", cbRef.data(), cbOpt.data(), size )
+            && compare_values_1d( sstm.str() + " inv cr", crRef.data(), crOpt.data(), size );
+}
+
+static bool check_ict( TrQuant& ref, TrQuant& opt, unsigned num_cases )
+{
+  printf( "Testing TrQuant::m_fwdICT and m_invICT\n" );
+  DimensionGenerator rng;
+  InputGenerator<Pel> residual{ 12 };    // 11-bit residuals as with 10-bit video, signed
+  MinMaxGenerator<Pel> extremes{ 16 };   // the whole Pel range
+
+  for( int mode = -3; mode <= 3; mode++ )
+  {
+    for( unsigned i = 0; i < num_cases; i++ )
+    {
+      const unsigned width  = 1 << rng.get( 1, 5 );
+      const unsigned height = 1 << rng.get( 1, 5 );
+      const unsigned stride = width + rng.get( 0, 8 );
+      if( !check_one_ict( ref, opt, mode, width, height, stride, residual )
+       || !check_one_ict( ref, opt, mode, width, height, stride, extremes ) )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+static bool test_TrQuant()
+{
+  TrQuant ref( /*enableOpt=*/false );
+  TrQuant opt( /*enableOpt=*/true );
+
+  return check_ict( ref, opt, NUM_CASES );
+}
+
 #endif // ENABLE_SIMD_TRAFO
 
 #if ENABLE_SIMD_OPT_MCTF
@@ -1317,6 +2187,61 @@ static bool check_applyBlock( MCTF* ref, MCTF* opt, unsigned num_cases, int w, i
   return true;
 }
 
+#if defined( TARGET_SIMD_X86 ) && defined( REAL_TARGET_X86 )
+// applyBlock of the current SIMD level against the SSE4.1 kernel, exactly (the C core differs by up to 1 from the
+// SIMD kernels): every block size and number of references, 8 and 10 bit, random, extreme and noisy references; the
+// whole destination buffer is compared, so writes outside the block are caught.
+static bool check_applyBlockExact( MCTF* sse, MCTF* opt, unsigned num_cases )
+{
+  printf( "Testing MCTF::applyBlock against SSE4.1, exactly\n" );
+  DimensionGenerator rng;
+  for( int w : { 4, 8, 12, 16, 24, 32 } )
+  for( int h : { 4, 8, 16, 32 } )
+  for( int bitDepth : { 8, 10 } )
+  for( int numRefs = 0; numRefs <= 2 * VVENC_MCTF_RANGE; numRefs++ )
+  for( unsigned c = 0; c < std::max( 1u, num_cases / 8 ); c++ )
+  {
+    const int maxVal   = ( 1 << bitDepth ) - 1;
+    const int kind     = rng.get( 0, 2 );   // 0: random, 1: extremes 0 / max, 2: references close to the source
+    const unsigned srcStride = rng.get( w + 2, 128 );
+    const unsigned dstStride = rng.get( w + 2, 128 );
+    std::vector<Pel> srcBuf( srcStride * ( h + 2 ) );
+    for( auto& v : srcBuf ) v = Pel( kind == 1 ? ( rng.get( 0, 1 ) ? maxVal : 0 ) : rng.get( 0, maxVal ) );
+    std::vector<Pel> refBuf( std::max( 1, numRefs ) * w * h + w );
+    for( size_t i = 0; i < refBuf.size(); i++ )
+    {
+      const int s = srcBuf[srcStride + ( i % ( w * h ) ) / w * srcStride + i % w];
+      refBuf[i] = Pel( kind == 1 ? ( rng.get( 0, 1 ) ? maxVal : 0 ) : kind == 2 ? Clip3( 0, maxVal, s + int( rng.get( 0, 8 ) ) - 4 ) : rng.get( 0, maxVal ) );
+    }
+    const Pel* correctedPics[2 * VVENC_MCTF_RANGE];
+    int verror[2 * VVENC_MCTF_RANGE];
+    double refStrengths[2 * VVENC_MCTF_RANGE];
+    for( int i = 0; i < 2 * VVENC_MCTF_RANGE; i++ )
+    {
+      correctedPics[i] = refBuf.data() + ( i < numRefs ? i * w * h : 0 );
+      verror[i]        = rng.get( 0, 200 );   // both sides of the 50 / 100 error thresholds
+      refStrengths[i]  = 0.2 + 0.1 * rng.get( 0, 10 );
+    }
+    const double weightScaling = 0.2 + 0.05 * rng.get( 0, 20 );
+    const double sigmaSq       = 400.0 + 100.0 * rng.get( 0, 50 );
+
+    std::vector<Pel> dstSse( dstStride * ( h + 2 ), Pel( 0x5a5a ) ), dstOpt( dstStride * ( h + 2 ), Pel( 0x5a5a ) );
+    CPelBuf src( srcBuf.data() + srcStride, srcStride, w, h );
+    PelBuf  dstS( dstSse.data() + dstStride, dstStride, w, h ), dstO( dstOpt.data() + dstStride, dstStride, w, h );
+    const CompArea blk( COMP_Y, VVENC_CHROMA_420, Area( 0, 0, w, h ) );
+    const ClpRng clpRng{ bitDepth };
+    sse->m_applyBlock( src, dstS, blk, clpRng, correctedPics, numRefs, verror, refStrengths, weightScaling, sigmaSq );
+    opt->m_applyBlock( src, dstO, blk, clpRng, correctedPics, numRefs, verror, refStrengths, weightScaling, sigmaSq );
+    if( dstSse != dstOpt )
+    {
+      printf( "FAILED applyBlock exact w=%d h=%d bitDepth=%d numRefs=%d kind=%d\n", w, h, bitDepth, numRefs, kind );
+      return false;
+    }
+  }
+  return true;
+}
+#endif
+
 template<ChannelType Ch, int NumTaps, typename G>
 static bool check_one_applyFrac( MCTF* ref, MCTF* opt, unsigned orgStride, unsigned dstStride, int w, int h,
                                  int xFilterIndex, int yFilterIndex, int bitDepth, G input_generator )
@@ -1332,8 +2257,9 @@ static bool check_one_applyFrac( MCTF* ref, MCTF* opt, unsigned orgStride, unsig
   const int centreTapOffset = 3;
 
   std::vector<Pel> orgBuf( orgStride * ( h + 3 * centreTapOffset ) );
-  std::vector<Pel> dst_ref( dstStride * h );
-  std::vector<Pel> dst_opt( dstStride * h );
+  // the same canary in both destinations, compared over the whole stride, catches writes past the block
+  std::vector<Pel> dst_ref( dstStride * h, Pel( 0x5a5a ) );
+  std::vector<Pel> dst_opt( dstStride * h, Pel( 0x5a5a ) );
 
   std::generate( orgBuf.begin(), orgBuf.end(), input_generator );
 
@@ -1356,7 +2282,7 @@ static bool check_one_applyFrac( MCTF* ref, MCTF* opt, unsigned orgStride, unsig
     opt->m_applyFrac[channelIndex][0]( org, orgStride, dst_opt.data(), dstStride, w, h, xFilter, yFilter, bitDepth );
   }
 
-  return compare_values_2d( sstm.str(), dst_ref.data(), dst_opt.data(), h, w, dstStride );
+  return compare_values_2d( sstm.str(), dst_ref.data(), dst_opt.data(), h, dstStride, dstStride );
 }
 
 template<ChannelType Ch, int NumTaps>
@@ -1495,9 +2421,10 @@ static bool check_motionErrorLumaFrac8( MCTF* ref, MCTF* opt, int w, int h )
   constexpr unsigned motionVectorFactor = 16;
   constexpr unsigned bitDepth = 10;
 
-  for( unsigned xIndex = 1; xIndex < motionVectorFactor; ++xIndex )
+  // index 0 is a full-sample position: the kernels are called with at most one of the two at 0
+  for( unsigned xIndex = 0; xIndex < motionVectorFactor; ++xIndex )
   {
-    for( unsigned yIndex = 1; yIndex < motionVectorFactor; ++yIndex )
+    for( unsigned yIndex = xIndex ? 0 : 1; yIndex < motionVectorFactor; ++yIndex )
     {
       // Stride is often the width of a video frame, so use the width of 8K as an upper bound.
       unsigned orgStride = rng.get( w, g_fastUnitTest ? 512 : 8192 );
@@ -1511,6 +2438,108 @@ static bool check_motionErrorLumaFrac8( MCTF* ref, MCTF* opt, int w, int h )
     }
   }
 
+  return true;
+}
+
+// One case of the column kernel against the per-vector 4-tap kernel of the reference (exact errors, no early exit).
+static bool check_one_motionErrorLumaFracColumn( MCTF* ref, MCTF* opt, const Pel* org, unsigned orgStride, const Pel* buff, unsigned bufStride,
+                                                 int w, int h, int bitDepth, const int16_t* xFilter, int num, const int16_t* const* yFilter,
+                                                 const int* rowOffset )
+{
+  int error[4];
+  opt->m_motionErrorLumaFracColumn( org, orgStride, buff, bufStride, w, h, xFilter, num, yFilter, rowOffset, bitDepth, error );
+  for( int i = 0; i < num; i++ )
+  {
+    std::ostringstream sstm;
+    sstm << "motionErrorLumaFracColumn w=" << w << " h=" << h << " bitDepth=" << bitDepth << " vector " << i << " of " << num;
+    const int expected = ref->m_motionErrorLumaFrac8[1]( org, orgStride, buff + rowOffset[i] * bufStride, bufStride, w, h, xFilter, yFilter[i],
+                                                         bitDepth, INT_MAX );
+    if( !compare_value( sstm.str(), expected, error[i] ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// The column kernel against the per-vector 4-tap kernel of the reference: up to 4 vectors with their own vertical
+// filter and row offset, 8- and 10-bit, inputs outside the sample range.
+static bool check_motionErrorLumaFracColumn( MCTF* ref, MCTF* opt, unsigned num_cases )
+{
+  if( !opt->m_motionErrorLumaFracColumn )
+  {
+    return true;
+  }
+  printf( "Testing MCTF::motionErrorLumaFracColumn\n" );
+
+  // Always the extremes: the largest block, four vectors one row down (the most buffered rows), every horizontal filter,
+  // samples at both ends of the sample range and beyond it.
+  {
+    constexpr int      w = 32, h = 32;
+    constexpr unsigned stride = 64;
+    const Pel extremes[4] = { 0, 1023, -512, 1535 };
+    std::vector<Pel> org( stride * h ), buf( stride * ( h + 8 ) );
+    for( int y = 0; y < h; y++ )
+    {
+      for( int x = 0; x < (int) stride; x++ )
+      {
+        org[y * stride + x] = extremes[( x + y ) & 3];
+      }
+    }
+    for( int y = 0; y < h + 8; y++ )
+    {
+      for( int x = 0; x < (int) stride; x++ )
+      {
+        buf[y * stride + x] = extremes[( x + 2 * y ) & 3];
+      }
+    }
+    const Pel*     buff         = buf.data() + 2 * stride + 2;
+    const int16_t* yFilter[4]   = { MCTF::m_interpolationFilter4[0], MCTF::m_interpolationFilter4[5], MCTF::m_interpolationFilter4[8], MCTF::m_interpolationFilter4[11] };
+    const int      rowOffset[4] = { 1, 1, 1, 1 };
+    for( int bitDepth : { 8, 10 } )
+    {
+      for( int xIndex = 1; xIndex < 16; xIndex++ )
+      {
+        if( !check_one_motionErrorLumaFracColumn( ref, opt, org.data(), stride, buff, stride, w, h, bitDepth, MCTF::m_interpolationFilter4[xIndex], 4,
+                                                  yFilter, rowOffset ) )
+        {
+          return false;
+        }
+      }
+    }
+  }
+
+  InputGenerator<TCoeff> g{ 10 };
+  DimensionGenerator rng;
+
+  for( unsigned c = 0; c < num_cases; c++ )
+  {
+    const int w        = rng.get( 1, 2 ) * 16;
+    const int h        = rng.get( 1, 4 ) * 8;
+    const int bitDepth = rng.get( 0, 1 ) ? 10 : 8;
+    const int num      = rng.get( 1, 4 );
+    const unsigned orgStride = rng.get( w, 512 );
+    const unsigned bufStride = rng.get( w, 512 );
+
+    std::vector<Pel> org( orgStride * h );
+    std::vector<Pel> buf( bufStride * ( h + 10 ) + 3 );
+    std::generate( org.begin(), org.end(), g );
+    std::generate( buf.begin(), buf.end(), g );
+    const Pel* buff = buf.data() + 3 * bufStride + 3;
+
+    const int16_t* xFilter = MCTF::m_interpolationFilter4[rng.get( 1, 15 )];
+    const int16_t* yFilter[4];
+    int rowOffset[4];
+    for( int i = 0; i < num; i++ )
+    {
+      yFilter[i]   = MCTF::m_interpolationFilter4[rng.get( 0, 15 )];
+      rowOffset[i] = rng.get( 0, 1 );
+    }
+    if( !check_one_motionErrorLumaFracColumn( ref, opt, org.data(), orgStride, buff, bufStride, w, h, bitDepth, xFilter, num, yFilter, rowOffset ) )
+    {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1556,6 +2585,31 @@ static bool check_motionErrorLumaInt8( MCTF* ref, MCTF* opt, unsigned num_cases,
     }
   }
 
+  // The early exit: with besterror at the error of the first r rows (and one below and above), the kernel must return
+  // the exact error when it is not above besterror and a value above besterror otherwise.
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    const unsigned orgStride = rng.get( w, 128 );
+    const unsigned bufStride = rng.get( w, 128 );
+    std::vector<Pel> org( orgStride * h );
+    std::vector<Pel> buf( bufStride * h );
+    std::generate( org.begin(), org.end(), g );
+    std::generate( buf.begin(), buf.end(), g );
+    const int exact = ref->m_motionErrorLumaInt8( org.data(), orgStride, buf.data(), bufStride, w, h, INT_MAX );
+    for( int rows = 1; rows <= h; rows++ )
+    {
+      const int prefix = ref->m_motionErrorLumaInt8( org.data(), orgStride, buf.data(), bufStride, w, rows, INT_MAX );
+      for( int besterror : { prefix - 1, prefix, prefix + 1 } )
+      {
+        const int error = opt->m_motionErrorLumaInt8( org.data(), orgStride, buf.data(), bufStride, w, h, besterror );
+        if( exact <= besterror ? error != exact : error <= besterror )
+        {
+          printf( "FAILED motionErrorLumaInt8 early exit w=%d h=%d besterror=%d: exact %d, returned %d\n", w, h, besterror, exact, error );
+          return false;
+        }
+      }
+    }
+  }
   return true;
 }
 
@@ -1605,6 +2659,16 @@ static bool test_MCTF()
       passed = check_applyBlock( &ref, &opt, num_cases, w, h ) && passed;
     }
   }
+#if defined( TARGET_SIMD_X86 ) && defined( REAL_TARGET_X86 )
+  {
+    if( g_simdExtension != "SSE41" && g_simdExtension != "SCALAR" && vvenc_set_SIMD_extension( "SSE41" ) )
+    {
+      MCTF sse{ /*enableOpt=*/true };
+      vvenc_set_SIMD_extension( g_simdExtension.c_str() );
+      passed = check_applyBlockExact( &sse, &opt, num_cases ) && passed;
+    }
+  }
+#endif
 
   for( unsigned w : sizes )
   {
@@ -1642,6 +2706,7 @@ static bool test_MCTF()
       passed = check_motionErrorLumaInt8( &ref, &opt, num_cases, w, h ) && passed;
     }
   }
+  passed = check_motionErrorLumaFracColumn( &ref, &opt, num_cases ) && passed;
 
   for( int w : { 8, 16, 32, 64 } )
   {
@@ -1722,6 +2787,118 @@ static bool check_biDirOptFlow( InterPredInterpolation* ref, InterPredInterpolat
     }
   }
 
+  return true;
+}
+
+// xApplyBDOF on predictions as xPredInterBlk leaves them (unpadded one-sample border); 16-wide blocks take
+// xFpBDOF16 (gradients, sums and average in one pass) where it is set
+class BDOFTester : public InterPredInterpolation
+{
+public:
+  void apply( const std::vector<Pel> pred[2], int width, int height, Pel* dst, int dstStride, const ClpRng& clpRng )
+  {
+    // copied for every call: the gradient path pads the predictions in place
+    for( int list = 0; list < 2; list++ )
+    {
+      std::copy( pred[list].begin(), pred[list].end(), m_filteredBlockTmp[2 + list][COMP_Y] );
+    }
+    PelBuf dstBuf( dst, dstStride, width, height );
+    xApplyBDOF( dstBuf, clpRng );
+  }
+};
+
+// a prediction (block and border) of one of the patterns: random, smooth ramp + small noise (unclipped motion), flat
+// (zero gradient sums), flat in one direction, extreme values
+static void fillBdofPrediction( std::vector<Pel>& pred, int stride, int pattern )
+{
+  const int gx = rand() % 401 - 200, gy = rand() % 401 - 200, base = rand() % 12001 - 6000;
+  for( size_t i = 0; i < pred.size(); i++ )
+  {
+    const int x = int( i % stride ), y = int( i / stride );
+    switch( pattern )
+    {
+    case 0:  pred[i] = Pel( rand() % 32768 - 16384 ); break;
+    case 1:  pred[i] = Pel( base + gx * x + gy * y + rand() % 7 - 3 ); break;
+    case 2:  pred[i] = Pel( base ); break;
+    case 3:  pred[i] = Pel( base + gx * x ); break;
+    default: pred[i] = rand() & 1 ? Pel( 32767 - rand() % 4 ) : Pel( -32768 + rand() % 4 ); break;
+    }
+  }
+}
+
+static bool check_BDOF16( unsigned num_cases, int width, int height )
+{
+  printf( "Testing InterPred::xApplyBDOF w=%d h=%d\n", width, height );
+  BDOFTester ref, opt;
+  ref.init( /*enableOpt=*/false );
+  opt.init( /*enableOpt=*/true );
+
+  const int predStride = width + 2 * BDOF_EXTEND_SIZE + 2;
+  std::vector<Pel> pred[2] = { std::vector<Pel>( predStride * ( height + 4 ) ), std::vector<Pel>( predStride * ( height + 4 ) ) };
+  const int dstStride = 128;
+  std::vector<Pel> dstRef( dstStride * height ), dstOpt( dstStride * height );
+
+  for( unsigned i = 0; i < num_cases; ++i )
+  {
+    for( int pattern = 0; pattern < 5; pattern++ )
+    {
+      for( int bitDepth : { 8, 10 } )
+      {
+        fillBdofPrediction( pred[0], predStride, pattern );
+        fillBdofPrediction( pred[1], predStride, pattern );
+        const ClpRng clpRng{ bitDepth };
+        ref.apply( pred, width, height, dstRef.data(), dstStride, clpRng );
+        opt.apply( pred, width, height, dstOpt.data(), dstStride, clpRng );
+
+        std::ostringstream sstm;
+        sstm << "xApplyBDOF width=" << width << " height=" << height << " pattern=" << pattern << " bitDepth=" << bitDepth;
+        if( !compare_values_2d( sstm.str(), dstRef.data(), dstOpt.data(), height, width, dstStride ) )
+        {
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// A bi-predicted block whose predictions are black and white (10-bit 0 and 1023, a flash between the references) on a
+// ramp seen in list 0 only: every 6x6 window sum of dI is 36 * 1023, above 16 bits, and the refinement moves the result.
+static bool check_biDirOptFlow_blackWhite( InterPredInterpolation* ref, InterPredInterpolation* opt, int width, int height )
+{
+  printf( "Testing InterPred::xFpBiDirOptFlow black/white w=%d h=%d\n", width, height );
+  const int srcStride  = width + 2 * BDOF_EXTEND_SIZE + 2;
+  const int gradStride = width + 2 * BDOF_EXTEND_SIZE;
+
+  std::vector<Pel> srcY0 ( srcStride  * ( height + 2 ) + 2, -8192 );
+  std::vector<Pel> srcY1 ( srcStride  * ( height + 2 ) + 2,  8176 );
+  std::vector<Pel> gradX0( gradStride * ( height + 2 ) + 2,    64 );
+  std::vector<Pel> gradY0( gradX0 );
+  std::vector<Pel> gradX1( gradStride * ( height + 2 ) + 2,     0 );
+  std::vector<Pel> gradY1( gradX1 );
+  const ptrdiff_t  dstStride = width;
+  std::vector<Pel> dstYref( dstStride * height );
+  std::vector<Pel> dstYopt( dstStride * height );
+
+  for( int bitDepth : { 8, 10 } )
+  {
+    const unsigned shift  = IF_INTERNAL_PREC + 1 - bitDepth;
+    const int      offset = ( 1 << ( shift - 1 ) ) + 2 * IF_INTERNAL_OFFS;
+    const int      limit  = ( 1 << 4 ) - 1;
+    ClpRng clpRng{ bitDepth };
+
+    ref->xFpBiDirOptFlow( srcY0.data(), srcY1.data(), gradX0.data(), gradX1.data(), gradY0.data(), gradY1.data(), width,
+                          height, dstYref.data(), dstStride, shift, offset, limit, clpRng, bitDepth );
+    opt->xFpBiDirOptFlow( srcY0.data(), srcY1.data(), gradX0.data(), gradX1.data(), gradY0.data(), gradY1.data(), width,
+                          height, dstYopt.data(), dstStride, shift, offset, limit, clpRng, bitDepth );
+
+    std::ostringstream sstm;
+    sstm << "biDirOptFlow black/white width=" << width << " height=" << height << " bitDepth=" << bitDepth;
+    if( !compare_values_2d( sstm.str(), dstYref.data(), dstYopt.data(), height, (unsigned) dstStride ) )
+    {
+      return false;
+    }
+  }
   return true;
 }
 
@@ -1837,6 +3014,193 @@ static bool check_padDmvr( InterPredInterpolation* ref, InterPredInterpolation* 
   return true;
 }
 
+// The unfused PROF path of xPredAffineBlk: border copy into a 6x6 window, then xFpProfGradFilter and
+// xFpApplyPROF of the given implementation.
+static void affinePROF4x4_unfused( InterPredInterpolation* ip, Pel* dst, int dstStride, const Pel* pred, int predStride,
+                                   const Pel* ref, int refStride, int borderShift, const int16_t* dMvXY, bool bi,
+                                   int shiftNum, Pel offset, const ClpRng& clpRng )
+{
+  const int extStride = 8, gradStride = 6;
+  Pel ext[6 * extStride], gradX[6 * gradStride], gradY[6 * gradStride];
+  int dMvX[16], dMvY[16];
+  for( int y = -1; y < 5; y++ )
+  {
+    for( int x = -1; x < 5; x++ )
+    {
+      const bool inside = x >= 0 && x < 4 && y >= 0 && y < 4;
+      ext[( y + 1 ) * extStride + x + 1] =
+        inside ? pred[y * predStride + x] : Pel( ( ref[y * refStride + x] << borderShift ) - IF_INTERNAL_OFFS );
+    }
+  }
+  for( int i = 0; i < 16; i++ )
+  {
+    dMvX[i] = dMvXY[2 * i];
+    dMvY[i] = dMvXY[2 * i + 1];
+  }
+  ip->xFpProfGradFilter( ext, extStride, 6, 6, gradStride, gradX, gradY, clpRng.bd );
+  ip->xFpApplyPROF( dst, dstStride, ext + extStride + 1, extStride, 4, 4, gradX + gradStride + 1, gradY + gradStride + 1,
+                    gradStride, dMvX, dMvY, 4, bi, shiftNum, offset, clpRng );
+}
+
+// The per-sub-block luma loop that xFpAffineLumaCU replaces (xPredAffineBlk): MV per sub-block, m_if's 4x4 filters by
+// case, then the unfused PROF of the given implementation (its gradient filter and PROF).
+static void affineLumaCU_perSubblock( InterPredInterpolation* ip, InterpolationFilter& filter, const InterPredInterpolation::AffineLumaCU& cu,
+                                      bool prof, bool bi )
+{
+  const bool isLast = !prof && !bi;
+  Pel ext[8 * 6];
+  for( int h = 0; h < cu.height; h += 4 )
+  {
+    for( int w = 0; w < cu.width; w += 4 )
+    {
+      const int x = 2 + w, y = 2 + h;
+      int mvHor = cu.mvScaleHor + cu.dMvHorX * x + cu.dMvVerX * y;
+      int mvVer = cu.mvScaleVer + cu.dMvHorY * x + cu.dMvVerY * y;
+      roundAffineMv( mvHor, mvVer, cu.roundShift );
+      Mv mv( mvHor, mvVer );
+      mv.clipToStorageBitDepth();
+      cu.storedMv[( h / 4 ) * cu.storedMvStride + w / 4] = mv;
+      mvHor = std::min( cu.horMax, std::max( cu.horMin, mv.hor ) );
+      mvVer = std::min( cu.verMax, std::max( cu.verMin, mv.ver ) );
+      const int  xFrac = mvHor & 15, yFrac = mvVer & 15;
+      const Pel* ref   = cu.ref + ( h + ( mvVer >> 4 ) ) * cu.refStride + w + ( mvHor >> 4 );
+      Pel*       dst   = prof ? ext + 8 + 1 : cu.dst + h * cu.dstStride + w;
+      const int  dstStride = prof ? 8 : cu.dstStride;
+      if( xFrac && yFrac )
+        filter.filter4x4( COMP_Y, ref, cu.refStride, dst, dstStride, 4, 4, xFrac, yFrac, isLast, CHROMA_420, cu.clpRng );
+      else if( !yFrac )
+        filter.filterHor( COMP_Y, ref, cu.refStride, dst, dstStride, 4, 4, xFrac, isLast, CHROMA_420, cu.clpRng );
+      else
+        filter.filterVer( COMP_Y, ref, cu.refStride, dst, dstStride, 4, 4, yFrac, true, isLast, CHROMA_420, cu.clpRng );
+      const Pel* refNearest = ref + ( yFrac >> 3 ) * cu.refStride + ( xFrac >> 3 );
+      if( prof )
+        affinePROF4x4_unfused( ip, cu.dst + h * cu.dstStride + w, cu.dstStride, dst, 8, refNearest, cu.refStride, cu.shiftNum, cu.dMvXY,
+                               bi, cu.shiftNum, cu.offset, cu.clpRng );
+    }
+  }
+}
+
+static bool check_affineLumaCU( InterPredInterpolation* ref, InterPredInterpolation* opt )
+{
+  if( !opt->xFpAffineLumaCU[0][0] )
+  {
+    return true; // No CU kernel at this SIMD level: xPredAffineBlk keeps the per-sub-block loop.
+  }
+  printf( "Testing InterPred::xFpAffineLumaCU\n" );
+  InterpolationFilter filterOpt, filterRef;
+  filterOpt.initInterpolationFilter( true );
+  filterRef.initInterpolationFilter( false );
+  DimensionGenerator rng;
+
+  // A 256x256 picture with the encoder's margin for CTU 128 (CTUSize + 16), so every read of the MV clip window is in
+  // the buffer; MVs reach well past the window on every side.
+  const int picSize = 256, margin = 128 + 16, stride = picSize + 2 * margin;
+  std::vector<Pel> pic( stride * ( picSize + 2 * margin ) );
+  std::vector<Pel> dstOpt( 128 * 128 ), dstSimd( 128 * 128 ), dstScalar( 128 * 128 );
+  std::vector<Mv>  mvOpt( 32 * 32 ), mvSimd( 32 * 32 ), mvScalar( 32 * 32 );
+  int16_t dMvXY[32];
+
+  for( int content = 0; content < 4; content++ )   // random, all 0, all maximum, 0 / maximum checkerboard
+  {
+    for( int bitDepth : { 8, 10 } )
+    {
+      const int maxVal = ( 1 << bitDepth ) - 1;
+      for( int i = 0; i < int( pic.size() ); i++ )
+      {
+        pic[i] = Pel( content == 0 ? rand() & maxVal : content == 1 ? 0 : content == 2 ? maxVal : ( ( i + i / stride ) & 1 ) * maxVal );
+      }
+      for( int log2W = 3; log2W <= 7; log2W++ )
+      {
+        for( int log2H = 3; log2H <= 7; log2H++ )
+        {
+          for( int prof = 0; prof < 2; prof++ )
+          {
+            for( bool bi : { false, true } )
+            {
+              InterPredInterpolation::AffineLumaCU cu;
+              const int width = 1 << log2W, height = 1 << log2H;
+              const int x0 = rng.get( 0, picSize - width, 8 ), y0 = rng.get( 0, picSize - height, 8 );
+              cu.ref       = pic.data() + ( margin + y0 ) * stride + margin + x0;
+              cu.refStride = stride;
+              cu.dstStride = 128;
+              cu.width     = width;
+              cu.height    = height;
+              // control-point MVs in 1/16 sample, up to 400 samples away, so the window clip acts on every side; a 64x64
+              // CU takes the four-parameter model with mvLT (0, 0) and mvRT (16, 0) instead: its sub-block in column c
+              // and row r gets the MV (c, r), so the 256 sub-blocks cover every fraction pair once
+              auto randMv = [&] { return Mv( int( rand() % 12801 ) - 6400, int( rand() % 12801 ) - 6400 ); };
+              const bool everyFraction = log2W == 6 && log2H == 6;
+              const Mv mvLT = everyFraction ? Mv( 0, 0 ) : randMv();
+              const Mv mvRT = everyFraction ? Mv( 16, 0 ) : mvLT + Mv( int( rand() % 257 ) - 128, int( rand() % 257 ) - 128 );
+              const Mv mvLB = mvLT + Mv( int( rand() % 257 ) - 128, int( rand() % 257 ) - 128 );
+              const bool sixParam = !everyFraction && ( rand() & 1 );
+              cu.dMvHorX = ( mvRT - mvLT ).hor * ( 1 << ( MAX_CU_DEPTH - log2W ) );
+              cu.dMvHorY = ( mvRT - mvLT ).ver * ( 1 << ( MAX_CU_DEPTH - log2W ) );
+              cu.dMvVerX = sixParam ? ( mvLB - mvLT ).hor * ( 1 << ( MAX_CU_DEPTH - log2H ) ) : -cu.dMvHorY;
+              cu.dMvVerY = sixParam ? ( mvLB - mvLT ).ver * ( 1 << ( MAX_CU_DEPTH - log2H ) ) : cu.dMvHorX;
+              cu.mvScaleHor      = mvLT.hor * ( 1 << MAX_CU_DEPTH );
+              cu.mvScaleVer      = mvLT.ver * ( 1 << MAX_CU_DEPTH );
+              cu.roundShift      = MAX_CU_DEPTH - 4 + MV_FRACTIONAL_BITS_INTERNAL;
+              cu.horMin          = ( -128 - 8 - x0 + 1 ) * 16;
+              cu.horMax          = ( picSize + 8 - x0 - 1 ) * 16;
+              cu.verMin          = ( -128 - 8 - y0 + 1 ) * 16;
+              cu.verMax          = ( picSize + 8 - y0 - 1 ) * 16;
+              cu.storedMvStride  = 32;
+              std::generate( dMvXY, dMvXY + 32, [] { return int16_t( rand() % 63 - 31 ); } );
+              cu.dMvXY           = dMvXY;
+              cu.shiftNum        = std::max<int>( 2, IF_INTERNAL_PREC - bitDepth );
+              cu.offset          = ( 1 << ( cu.shiftNum - 1 ) ) + IF_INTERNAL_OFFS;
+              cu.clpRng          = ClpRng{ bitDepth };
+
+              InterPredInterpolation::AffineLumaCU a = cu, b = cu, c = cu;
+              a.dst = dstOpt.data();    a.storedMv = mvOpt.data();
+              b.dst = dstSimd.data();   b.storedMv = mvSimd.data();
+              c.dst = dstScalar.data(); c.storedMv = mvScalar.data();
+              const Pel guard = 0x5a5a;   // the kernel must write nothing outside the CU
+              std::fill( dstOpt.begin(), dstOpt.end(), guard );
+              opt->xFpAffineLumaCU[prof][bi]( a );
+              affineLumaCU_perSubblock( opt, filterOpt, b, prof, bi );
+              affineLumaCU_perSubblock( ref, filterRef, c, prof, bi );
+
+              std::ostringstream sstm;
+              sstm << "affineLumaCU " << width << "x" << height << " bd=" << bitDepth << " prof=" << prof << " bi=" << bi
+                   << " content=" << content << " sixParam=" << sixParam;
+              bool outsideKept = true;
+              for( int i = 0; i < int( dstOpt.size() ); i++ )
+              {
+                outsideKept &= ( i / 128 < height && i % 128 < width ) || dstOpt[i] == guard;
+              }
+              if( everyFraction )
+              {
+                std::set<int> fractionPairs;   // the test's own check: every pair once
+                for( int i = 0; i < 256; i++ )
+                {
+                  fractionPairs.insert( ( mvOpt[( i / 16 ) * 32 + i % 16].hor & 15 ) + 16 * ( mvOpt[( i / 16 ) * 32 + i % 16].ver & 15 ) );
+                }
+                CHECK( fractionPairs.size() != 256, "the 64x64 CU does not cover every fraction pair" );
+              }
+              if( !outsideKept )
+              {
+                printf( "%s: written outside the CU\n", sstm.str().c_str() );
+                return false;
+              }
+              if( !compare_values_2d( sstm.str() + " vs per-sub-block SIMD", dstSimd.data(), dstOpt.data(), height, width, 128 )
+                  || !compare_values_2d( sstm.str() + " vs per-sub-block scalar", dstScalar.data(), dstOpt.data(), height, width, 128 )
+                  || !compare_values_2d( sstm.str() + " MVs", ( const int* ) mvSimd.data(), ( const int* ) mvOpt.data(), height / 4,
+                                         2 * width / 4, 2 * 32 ) )
+              {
+                return false;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return true;
+}
+
 static bool test_InterPred()
 {
   InterPredInterpolation ref;
@@ -1852,6 +3216,14 @@ static bool test_InterPred()
   passed = check_biDirOptFlow( &ref, &opt, num_cases, 16, 8 ) && passed;
   passed = check_biDirOptFlow( &ref, &opt, num_cases, 16, 16 ) && passed;
 
+  passed = check_BDOF16( num_cases, 16, 16 ) && passed;
+  passed = check_BDOF16( num_cases, 16, 8 ) && passed;
+  passed = check_BDOF16( num_cases, 8, 16 ) && passed;
+
+  passed = check_biDirOptFlow_blackWhite( &ref, &opt, 8, 16 ) && passed;
+  passed = check_biDirOptFlow_blackWhite( &ref, &opt, 16, 8 ) && passed;
+  passed = check_biDirOptFlow_blackWhite( &ref, &opt, 16, 16 ) && passed;
+
   for( unsigned w : { 4, 8, 16, 32 } )
   {
     for( unsigned h : { 4, 8, 16, 32 } )
@@ -1859,6 +3231,8 @@ static bool test_InterPred()
       passed = check_gradFilter( &ref, &opt, num_cases, w, h ) && passed;
     }
   }
+
+  passed = check_affineLumaCU( &ref, &opt ) && passed;
 
   // padSize=1
   for( unsigned width : { 7, 11 } )
@@ -1958,6 +3332,51 @@ static bool check_SAD( RdCost* ref, RdCost* opt, unsigned num_cases, int width, 
     Distortion sum_ref = ref->m_afpDistortFunc[0][index]( dtParam );
     Distortion sum_opt = opt->m_afpDistortFunc[0][index]( dtParam );
     passed = compare_value( sstm.str(), sum_ref, sum_opt ) && passed;
+
+    // only the generic C function, which DF_SAD2 replaces, stops early; the SIMD versions sum all rows. A result above
+    // the threshold has to stay above it, which is all the callers check.
+    if( width == 2 )
+    {
+      dtParam.maximumDistortionForEarlyExit = rng.get( 0, 2 * 1023 * height );
+      const bool exitRef = ref->m_afpDistortFunc[0][index]( dtParam ) > dtParam.maximumDistortionForEarlyExit;
+      const bool exitOpt = opt->m_afpDistortFunc[0][index]( dtParam ) > dtParam.maximumDistortionForEarlyExit;
+      passed = compare_value( sstm.str() + " above maximumDistortionForEarlyExit", exitRef, exitOpt ) && passed;
+    }
+  }
+  return passed;
+}
+
+static bool check_SSE( RdCost* ref, RdCost* opt, unsigned num_cases, int width, int height )
+{
+  std::ostringstream sstm;
+  sstm << "RdCost::m_afpDistortFunc[0][DF_SSE" << width << "] "
+       << " w=" << width << " h=" << height;
+  printf( "Testing %s\n", sstm.str().c_str() );
+
+  DimensionGenerator rng;
+  InputGenerator<Pel> g10{ 10, /*is_signed=*/false };
+
+  bool passed = true;
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int org_stride = rng.get( width, g_fastUnitTest ? 256 : 1024 );
+    const int cur_stride = rng.get( width, g_fastUnitTest ? 256 : 1024 );
+    std::vector<Pel> orgBuf( org_stride * height );
+    std::vector<Pel> curBuf( cur_stride * height );
+    std::generate( orgBuf.begin(), orgBuf.end(), g10 );
+    std::generate( curBuf.begin(), curBuf.end(), g10 );
+
+    DistParam dtParam;
+    dtParam.org.buf    = orgBuf.data();
+    dtParam.org.stride = org_stride;
+    dtParam.cur.buf    = curBuf.data();
+    dtParam.cur.stride = cur_stride;
+    dtParam.org.width  = width;
+    dtParam.org.height = height;
+    dtParam.bitDepth   = 10;
+
+    const int index = DF_SSE + log2( width );
+    passed = compare_value( sstm.str(), ref->m_afpDistortFunc[0][index]( dtParam ), opt->m_afpDistortFunc[0][index]( dtParam ) ) && passed;
   }
   return passed;
 }
@@ -2158,6 +3577,56 @@ static bool check_SADwMask( RdCost* ref, RdCost* opt, unsigned num_cases, int wi
   return passed;
 }
 
+// The IBC block vector bits of a line of search positions: the SIMD line against the C line, and the column (whose
+// predictors and coordinates are transposed) against getBitsMultiplePredsIBC per vector. The predictors and positions
+// cover the 18 bits of an Mv component, multiples of 4 for the sample-precision candidates, and both orders of the two
+// predictor costs.
+static bool check_bvBitsLineIBC( RdCost* ref, RdCost* opt, unsigned num_cases )
+{
+  printf( "Testing RdCost::m_bvBitsLineIBC\n" );
+  DimensionGenerator rng;
+  auto anyComponent = [&rng]( const int range ) { return int( rng.get( 0, 2 * range ) ) - range; };
+  std::vector<unsigned> bitsRef( 300 ), bitsOpt( 300 );
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int range = rng.getOneOf<int>( { 8, 64, 1 << 12, ( 1 << 17 ) - 1 } );
+    Mv predictors[2] = { Mv( anyComponent( range ), anyComponent( range ) ), Mv( anyComponent( range ), anyComponent( range ) ) };
+    if( i & 1 )
+    {
+      predictors[0] = Mv( predictors[0].hor & ~3, predictors[0].ver & ~3 );
+    }
+    ref->setPredictorsIBC( predictors );
+    opt->setPredictorsIBC( predictors );
+
+    const int  count  = rng.get( 1, unsigned( bitsRef.size() ) );
+    const int  step   = rng.getOneOf<int>( { 1, -1, 2, 4, -4, 8 } );
+    const int  x0     = anyComponent( range );
+    const int  y      = i % 3 ? anyComponent( range ) & ~3 : anyComponent( range );
+    const bool useIMV = i % 4 != 0;
+
+    std::ostringstream sstm;
+    sstm << "bvBitsLine x0=" << x0 << " step=" << step << " count=" << count << " y=" << y << " imv=" << useIMV;
+    ref->getBvBitsRowIBC( x0, step, count, y, useIMV, bitsRef.data() );
+    opt->getBvBitsRowIBC( x0, step, count, y, useIMV, bitsOpt.data() );
+    if( !compare_values_1d( sstm.str() + " row", bitsRef.data(), bitsOpt.data(), count ) )
+    {
+      return false;
+    }
+
+    opt->getBvBitsColumnIBC( y, x0, step, count, useIMV, bitsOpt.data() );
+    for( int k = 0; k < count; k++ )
+    {
+      bitsRef[k] = ref->getBitsMultiplePredsIBC( y, x0 + k * step, useIMV );
+    }
+    if( !compare_values_1d( sstm.str() + " column", bitsRef.data(), bitsOpt.data(), count ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
 static bool test_RdCost()
 {
   RdCost ref;
@@ -2167,6 +3636,7 @@ static bool test_RdCost()
 
   unsigned num_cases = NUM_CASES;
   bool passed = true;
+  passed = check_bvBitsLineIBC( &ref, &opt, 10 * num_cases ) && passed;
   std::array<int, 8> widths = { 1, 2, 4, 8, 16, 32, 64, 128 };
   std::array<int, 7> heights = { 2, 4, 8, 16, 32, 64, 128 };
 
@@ -2179,6 +3649,8 @@ static bool test_RdCost()
 
       if( w >= 2 )
       {
+        passed = check_SSE( &ref, &opt, num_cases, w, h ) && passed;
+
         for( bool generic : { false, true } )
         {
           passed = check_HADs( &ref, &opt, num_cases, w, h, /*fast=*/true, generic ) && passed;
@@ -2299,7 +3771,16 @@ static bool check_addAvg( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cas
   static constexpr unsigned bd = 10;
   ClpRng clpRng{ bd };
   DimensionGenerator dim;
-  InputGenerator<Pel> inp_gen{ bd, /*is_signed=*/false }; // unsigned 10-bit
+  // The inputs are unclipped predictions: signed, beyond the sample range at edges. Alternate first-pass outputs with
+  // overshoot and random values over the whole signed 16-bit range.
+  FirstPassGenerator first_pass_gen{ bd, /*extremes=*/true };
+  InputGenerator<Pel> int16_gen{ 16, /*is_signed=*/true };
+  auto fill = [&]( Pel* buf, size_t size, unsigned n ) {
+    if( n & 1 )
+      std::generate( buf, buf + size, int16_gen );
+    else
+      std::generate( buf, buf + size, first_pass_gen );
+  };
 
   const unsigned shiftNum = std::max<int>( 2, ( IF_INTERNAL_PREC - bd ) ) + 1;
   const int      offset   = ( 1 << ( shiftNum - 1 ) ) + 2 * IF_INTERNAL_OFFS;
@@ -2323,9 +3804,8 @@ static bool check_addAvg( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cas
 
     for( unsigned n = 0; n < num_cases; n++ )
     {
-      // Fill input buffers with unsigned 10-bit data from generator.
-      std::generate( src0, src0 + buf_size, inp_gen );
-      std::generate( src1, src1 + buf_size, inp_gen );
+      fill( src0, buf_size, n );
+      fill( src1, buf_size, n );
 
       // Clear output blocks.
       memset( dest_ref, 0, buf_size * sizeof( Pel ) );
@@ -2354,9 +3834,8 @@ static bool check_addAvg( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cas
         const int src1Stride = dim.get( width, MAX_CU_SIZE );
         const int destStride = dim.get( width, MAX_CU_SIZE );
 
-        // Fill input buffers with unsigned 10-bit data from generator.
-        std::generate( src0, src0 + buf_size, inp_gen );
-        std::generate( src1, src1 + buf_size, inp_gen );
+        fill( src0, buf_size, n );
+        fill( src1, buf_size, n );
 
         // Clear output blocks.
         memset( dest_ref, 0, buf_size * sizeof( Pel ) );
@@ -2451,6 +3930,471 @@ static bool check_reco( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases
   return passed;
 }
 
+// The plane checksum of the decoded picture hash SEI: widths and heights beyond 256, where the high bytes of the
+// positions enter the mask, any Pel values (the arithmetic shift of negative values) and both sample sizes.
+static bool check_pictureChecksum( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::pictureChecksum\n" );
+  DimensionGenerator rng;
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const bool tall   = i % 4 == 0;
+    const int  width  = tall ? rng.get( 1, 40 ) : rng.get( 1, 600 );
+    const int  height = tall ? rng.get( 250, 600 ) : rng.get( 1, 20 );
+    const int  stride = width + rng.get( 0, 16 );
+    std::vector<Pel> plane( stride * height );
+    std::generate( plane.begin(), plane.end(), anyPel );
+
+    for( bool twoBytes : { false, true } )
+    {
+      std::ostringstream sstm;
+      sstm << "pictureChecksum " << width << "x" << height << " stride=" << stride << " twoBytes=" << twoBytes;
+      if( !compare_value( sstm.str(), ref->pictureChecksum( plane.data(), stride, width, height, twoBytes ),
+                                      opt->pictureChecksum( plane.data(), stride, width, height, twoBytes ) ) )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// reco2, sub2 and copyClip2 on blocks 2 wide with any Pel values (the SIMD versions equal C for all of them), heights
+// 1 to 64 and padded strides; the whole destination is compared, so that writes beyond the block are found
+static bool check_width2Ops( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::reco2, sub2, copyClip2\n" );
+  DimensionGenerator rng;
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int    height = rng.get( 1, 64 );
+    const int    stride = 2 + rng.get( 0, 6 );
+    const ClpRng clpRng{ int( rng.getOneOf<unsigned>( { 8, 10 } ) ) };
+    std::vector<Pel> src0( stride * height ), src1( stride * height );
+    std::generate( src0.begin(), src0.end(), anyPel );
+    std::generate( src1.begin(), src1.end(), anyPel );
+    std::vector<Pel> dstRef( stride * height, 0x5a5a ), dstOpt( stride * height, 0x5a5a );
+
+    std::ostringstream sstm;
+    sstm << " 2x" << height << " stride=" << stride << " bd=" << clpRng.bd;
+
+    ref->reco2( src0.data(), stride, src1.data(), stride, dstRef.data(), stride, 2, height, clpRng );
+    opt->reco2( src0.data(), stride, src1.data(), stride, dstOpt.data(), stride, 2, height, clpRng );
+    bool ok = compare_values_1d( "reco2" + sstm.str(), dstRef.data(), dstOpt.data(), stride * height );
+
+    ref->sub2( src0.data(), stride, src1.data(), stride, dstRef.data(), stride, 2, height );
+    opt->sub2( src0.data(), stride, src1.data(), stride, dstOpt.data(), stride, 2, height );
+    ok = ok && compare_values_1d( "sub2" + sstm.str(), dstRef.data(), dstOpt.data(), stride * height );
+
+    ref->copyClip2( src0.data(), stride, dstRef.data(), stride, 2, height, clpRng );
+    opt->copyClip2( src0.data(), stride, dstOpt.data(), stride, 2, height, clpRng );
+    ok = ok && compare_values_1d( "copyClip2" + sstm.str(), dstRef.data(), dstOpt.data(), stride * height );
+    if( !ok )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Block statistics: sumSquaredError, sum and sumAndSumSquares over random sizes and strides; sample values up to
+// 15 bit (the documented range of the SIMD sums of squares), and signed 16-bit values for the sums.
+static bool check_blockStatistics( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::sumSquaredError, sum, sumAndSumSquares\n" );
+  DimensionGenerator rng;
+  InputGenerator<Pel> pixels{ 15, /*is_signed=*/false };
+  // any Pel value (RAND_MAX may be only 2^15 - 1)
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+  MinMaxGenerator<Pel> extremePixels{ 15, /*is_signed=*/false };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    // half of the cases are up to 8 wide, where the SIMD versions pack several rows per vector or use C
+    const int width  = i % 2 ? rng.get( 1, 160 ) : rng.get( 1, 8 );
+    const int height = rng.get( 1, 70 );
+    const int stride = width + rng.get( 0, 40 );
+    std::vector<Pel> a( stride * height ), b( stride * height );
+    if( i % 3 == 2 )
+    {
+      std::generate( a.begin(), a.end(), extremePixels );
+      std::generate( b.begin(), b.end(), extremePixels );
+    }
+    else
+    {
+      std::generate( a.begin(), a.end(), pixels );
+      std::generate( b.begin(), b.end(), pixels );
+    }
+
+    std::ostringstream sstm;
+    sstm << "w=" << width << " h=" << height << " stride=" << stride;
+
+    bool ok = compare_value( "sumSquaredError " + sstm.str(), ref->sumSquaredError( a.data(), stride, b.data(), stride, width, height ),
+                                                              opt->sumSquaredError( a.data(), stride, b.data(), stride, width, height ) );
+
+    int64_t sumRef = 0, sumSqRef = 0, sumOpt = 0, sumSqOpt = 0;
+    ref->sumAndSumSquares( a.data(), stride, width, height, sumRef, sumSqRef );
+    opt->sumAndSumSquares( a.data(), stride, width, height, sumOpt, sumSqOpt );
+    ok = ok && compare_value( "sumAndSumSquares sum " + sstm.str(), sumRef, sumOpt )
+            && compare_value( "sumAndSumSquares squares " + sstm.str(), sumSqRef, sumSqOpt );
+
+    // the plain sum is exact for any Pel
+    std::generate( a.begin(), a.end(), anyPel );
+    ok = ok && compare_value( "sum " + sstm.str(), ref->sum( a.data(), stride, width, height ), opt->sum( a.data(), stride, width, height ) );
+    if( !ok )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// padHorizontal: the whole buffer is compared, so writes outside the margins are caught as well
+static bool check_padHorizontal( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::padHorizontal\n" );
+  DimensionGenerator rng;
+  InputGenerator<Pel> pixels{ 10, /*is_signed=*/false };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int width       = rng.get( 1, 128 );
+    const int height      = rng.get( 1, 20 );
+    const int marginLeft  = rng.get( 0, 160 );
+    const int marginRight = rng.get( 0, 160 );
+    const int stride      = marginLeft + width + marginRight + rng.get( 0, 8 );
+    std::vector<Pel> bufRef( stride * height );
+    std::generate( bufRef.begin(), bufRef.end(), pixels );
+    std::vector<Pel> bufOpt( bufRef );
+
+    ref->padHorizontal( bufRef.data() + marginLeft, stride, width, height, marginLeft, marginRight );
+    opt->padHorizontal( bufOpt.data() + marginLeft, stride, width, height, marginLeft, marginRight );
+
+    std::ostringstream sstm;
+    sstm << "padHorizontal w=" << width << " h=" << height << " margins=" << marginLeft << "," << marginRight;
+    if( !compare_values_1d( sstm.str(), bufRef.data(), bufOpt.data(), stride * height ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool check_downsample2x2( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::downsample2x2\n" );
+  DimensionGenerator rng;
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+  MinMaxGenerator<Pel> extremes{ 16, /*is_signed=*/true };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int dstWidth  = rng.get( 1, 100 );
+    const int dstHeight = rng.get( 1, 20 );
+    const int srcStride = 2 * dstWidth + rng.get( 0, 16 );
+    const int dstStride = dstWidth + rng.get( 0, 16 );
+    std::vector<Pel> src( srcStride * 2 * dstHeight );
+    if( i & 1 )
+    {
+      std::generate( src.begin(), src.end(), extremes );
+    }
+    else
+    {
+      std::generate( src.begin(), src.end(), anyPel );
+    }
+    std::vector<Pel> dstRef( dstStride * dstHeight, 0x5a5a ), dstOpt( dstStride * dstHeight, 0x5a5a );
+
+    ref->downsample2x2( src.data(), srcStride, dstRef.data(), dstStride, dstWidth, dstHeight );
+    opt->downsample2x2( src.data(), srcStride, dstOpt.data(), dstStride, dstWidth, dstHeight );
+
+    std::ostringstream sstm;
+    sstm << "downsample2x2 " << dstWidth << "x" << dstHeight;
+    if( !compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), dstStride * dstHeight ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// MIP upsampling: all reduced sizes and factors, 12-bit samples (the documented range of the SIMD version). The
+// vertical pass is also run in place, with its source rows inside the destination as in MatrixIntraPrediction::predBlock.
+static bool check_mipUpsampling( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::mipUpsampleHor, mipUpsampleVer\n" );
+  DimensionGenerator rng;
+  InputGenerator<Pel> samples{ 12, /*is_signed=*/false };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const SizeType predSize   = rng.getOneOf<SizeType>( { 4, 8 } );
+    const unsigned log2Factor = rng.get( 1, 3 );
+    const SizeType factor     = 1 << log2Factor;
+
+    // horizontal
+    {
+      const SizeType dstStride = predSize * factor + rng.get( 0, 16 );
+      const SizeType bndryStep = rng.get( 1, 4 );
+      std::vector<Pel> src( predSize * predSize ), bndry( bndryStep * predSize );
+      std::generate( src.begin(), src.end(), samples );
+      std::generate( bndry.begin(), bndry.end(), samples );
+      std::vector<Pel> dstRef( dstStride * predSize, 0x5a5a ), dstOpt( dstStride * predSize, 0x5a5a );
+      ref->mipUpsampleHor( dstRef.data(), src.data(), bndry.data(), dstStride, bndryStep, predSize, log2Factor );
+      opt->mipUpsampleHor( dstOpt.data(), src.data(), bndry.data(), dstStride, bndryStep, predSize, log2Factor );
+
+      std::ostringstream sstm;
+      sstm << "mipUpsampleHor predSize=" << predSize << " factor=" << factor << " dstStride=" << dstStride;
+      if( !compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), dstStride * predSize ) )
+      {
+        return false;
+      }
+    }
+
+    // vertical, from a separate source and in place
+    for( bool inPlace : { false, true } )
+    {
+      const SizeType outWidth  = rng.getOneOf<SizeType>( { 4, 8, 16, 32, 64 } );
+      const SizeType outHeight = predSize * factor;
+      std::vector<Pel> bndry( outWidth ), src( outWidth * outHeight );
+      std::generate( bndry.begin(), bndry.end(), samples );
+      std::generate( src.begin(), src.end(), samples );
+      std::vector<Pel> dstRef( outWidth * outHeight ), dstOpt( outWidth * outHeight );
+      std::generate( dstRef.begin(), dstRef.end(), samples );
+      dstOpt = dstRef;
+
+      // in place: the source rows are the output rows k * factor + factor - 1
+      const SizeType srcStep = inPlace ? outWidth * factor : outWidth;
+      const Pel* srcRef = inPlace ? dstRef.data() + ( factor - 1 ) * outWidth : src.data();
+      const Pel* srcOpt = inPlace ? dstOpt.data() + ( factor - 1 ) * outWidth : src.data();
+      ref->mipUpsampleVer( dstRef.data(), srcRef, bndry.data(), outWidth, srcStep, predSize, log2Factor );
+      opt->mipUpsampleVer( dstOpt.data(), srcOpt, bndry.data(), outWidth, srcStep, predSize, log2Factor );
+
+      std::ostringstream sstm;
+      sstm << "mipUpsampleVer inHeight=" << predSize << " factor=" << factor << " outWidth=" << outWidth << ( inPlace ? " in place" : "" );
+      if( !compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), outWidth * outHeight ) )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// High-pass correlation of the joint Cb-Cr sign decision: random sizes and strides, 10-bit samples (the SIMD range)
+// and 12-bit samples (the C fallback); the 3x3 filter reads one sample around the block.
+static bool check_highPassCorrelation( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::highPassCorrelation\n" );
+  DimensionGenerator rng;
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int bitDepth = i & 1 ? 12 : 10;
+    InputGenerator<Pel> pixels{ unsigned( bitDepth ), /*is_signed=*/false };
+    const int width  = rng.get( 1, 100 );
+    const int height = rng.get( 1, 20 );
+    const int stride = width + 2 + rng.get( 0, 16 );
+    std::vector<Pel> cb( stride * ( height + 2 ) ), cr( stride * ( height + 2 ) );
+    std::generate( cb.begin(), cb.end(), pixels );
+    std::generate( cr.begin(), cr.end(), pixels );
+
+    const Pel* pCb = cb.data() + stride + 1;
+    const Pel* pCr = cr.data() + stride + 1;
+    std::ostringstream sstm;
+    sstm << "highPassCorrelation " << width << "x" << height << " bitDepth=" << bitDepth;
+    if( !compare_value( sstm.str(), ref->highPassCorrelation( pCb, stride, pCr, stride, width, height, bitDepth ),
+                                    opt->highPassCorrelation( pCb, stride, pCr, stride, width, height, bitDepth ) ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// 4x4 block statistics of the screen content detection: random block counts and strides, 10-bit samples (the SIMD
+// range, including extreme values) and 12-bit samples (the C fallback).
+static bool check_blockStats4x4( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::blockStats4x4\n" );
+  DimensionGenerator rng;
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int bitDepth  = i % 3 == 2 ? 12 : 10;
+    InputGenerator<Pel> pixels{ unsigned( bitDepth ), /*is_signed=*/false };
+    MinMaxGenerator<Pel> extremes{ unsigned( bitDepth ), /*is_signed=*/false };
+    const int numBlocks = rng.get( 1, 64 );
+    const int stride    = 4 * numBlocks + rng.get( 0, 16 );
+    std::vector<Pel> src( 4 * stride );
+    if( i % 3 == 1 )
+    {
+      std::generate( src.begin(), src.end(), extremes );
+    }
+    else
+    {
+      std::generate( src.begin(), src.end(), pixels );
+    }
+
+    std::vector<int> sumRef( numBlocks + 1, -1 ), devRef( numBlocks + 1, -1 ), sumOpt( numBlocks + 1, -1 ), devOpt( numBlocks + 1, -1 );
+    ref->blockStats4x4( src.data(), stride, numBlocks, bitDepth, sumRef.data(), devRef.data() );
+    opt->blockStats4x4( src.data(), stride, numBlocks, bitDepth, sumOpt.data(), devOpt.data() );
+
+    std::ostringstream sstm;
+    sstm << "blockStats4x4 numBlocks=" << numBlocks << " bitDepth=" << bitDepth;
+    if( !compare_values_1d( sstm.str() + " sum", sumRef.data(), sumOpt.data(), numBlocks + 1 )
+     || !compare_values_1d( sstm.str() + " absDev", devRef.data(), devOpt.data(), numBlocks + 1 ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Directional gradient sums of the CU split decision: square and non-square sizes 2 ... 128 (the SIMD version starts
+// at width 16), random strides, 10-bit and 15-bit samples.
+static bool check_absGradientSums( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::absGradientSums\n" );
+  DimensionGenerator rng;
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    InputGenerator<Pel> pixels{ i & 1 ? 15u : 10u, /*is_signed=*/false };
+    const int width  = rng.get( 2, 128 );
+    const int height = rng.get( 2, 128 );
+    const int stride = width + rng.get( 0, 16 );
+    std::vector<Pel> src( stride * height );
+    std::generate( src.begin(), src.end(), pixels );
+
+    int sumsRef[4], sumsOpt[4];
+    ref->absGradientSums( src.data(), stride, width, height, sumsRef );
+    opt->absGradientSums( src.data(), stride, width, height, sumsOpt );
+
+    std::ostringstream sstm;
+    sstm << "absGradientSums " << width << "x" << height;
+    if( !compare_values_1d( sstm.str(), sumsRef, sumsOpt, 4 ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Sum of absolute deviations from a value: random sizes, strides, 10-bit and 15-bit samples and values
+static bool check_sumAbsDeviation( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::sumAbsDeviation\n" );
+  DimensionGenerator rng;
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const unsigned bits = i & 1 ? 15 : 10;
+    InputGenerator<Pel> pixels{ bits, /*is_signed=*/false };
+    const int width  = rng.get( 1, 128 );
+    const int height = rng.get( 1, 64 );
+    const int stride = width + rng.get( 0, 16 );
+    const int value  = pixels();
+    std::vector<Pel> src( stride * height );
+    std::generate( src.begin(), src.end(), pixels );
+
+    std::ostringstream sstm;
+    sstm << "sumAbsDeviation " << width << "x" << height << " value=" << value;
+    if( !compare_value( sstm.str(), ref->sumAbsDeviation( src.data(), stride, width, height, value ),
+                                    opt->sumAbsDeviation( src.data(), stride, width, height, value ) ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Test supported SIMD counts; check destination guards against the sentinel,
+// not just ref-vs-opt equality.
+static bool check_copyClip( PelBufferOps* ref, PelBufferOps* opt, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::copyClip\n" );
+  (void)num_cases;
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+  const Pel sentinel = Pel( 0x5a5a );
+
+  static const int sizes[] = { 0, 4, 8, 16, 24, 32, 40, 48, 56, 64,
+                                120, 128, 136, 192, 248, 256 };
+  static const int guard = 16;
+
+  for( const unsigned bd : { 8u, 10u } )
+  {
+    const ClpRng clpRng{ int( bd ) };
+    for( const int numSamples : sizes )
+    {
+      std::vector<Pel> src( numSamples );
+      std::generate( src.begin(), src.end(), anyPel );
+      std::vector<Pel> dstRef( numSamples + guard, sentinel ), dstOpt( numSamples + guard, sentinel );
+
+      ref->copyClip( src.data(), dstRef.data(), numSamples, clpRng );
+      opt->copyClip( src.data(), dstOpt.data(), numSamples, clpRng );
+
+      std::ostringstream sstm;
+      sstm << "copyClip N=" << numSamples << " bd=" << bd;
+      if( !compare_values_1d( sstm.str(), dstRef.data(), dstOpt.data(), numSamples + guard ) )
+      {
+        return false;
+      }
+      for( int i = numSamples; i < numSamples + guard; i++ )
+      {
+        if( dstRef[i] != sentinel || dstOpt[i] != sentinel )
+        {
+          printf( "failed: %s guard sample %d was overwritten (ref=%d opt=%d)\n", sstm.str().c_str(), i, dstRef[i], dstOpt[i] );
+          return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+// Test scalar counts unsupported by SIMD, including sentinel tail
+// preservation; dstExpected is built independently of ref.
+static bool check_copyClipScalarTail( PelBufferOps* ref, unsigned num_cases )
+{
+  printf( "Testing PelBufferOps::copyClip scalar tail handling\n" );
+  (void)num_cases;
+  auto anyPel = []() { return Pel( ( rand() << 8 ) ^ rand() ); };
+  const Pel sentinel = Pel( 0x5a5a );
+
+  static const int sizes[] = { 1, 2, 3, 5, 6, 7, 9, 10, 11, 12, 13, 14, 15,
+                                17, 18, 19, 20, 23, 30, 31, 33, 63, 65, 127, 255 };
+  static const int guard = 16;
+
+  for( const unsigned bd : { 8u, 10u } )
+  {
+    const ClpRng clpRng{ int( bd ) };
+    for( const int numSamples : sizes )
+    {
+      std::vector<Pel> src( numSamples );
+      std::generate( src.begin(), src.end(), anyPel );
+      std::vector<Pel> dstRef( numSamples + guard, sentinel ), dstExpected( numSamples + guard, sentinel );
+
+      ref->copyClip( src.data(), dstRef.data(), numSamples, clpRng );
+      for( int i = 0; i < numSamples; i++ )
+      {
+        dstExpected[i] = ClipPel( src[i], clpRng );
+      }
+
+      std::ostringstream sstm;
+      sstm << "copyClip tail N=" << numSamples << " bd=" << bd;
+      if( !compare_values_1d( sstm.str(), dstExpected.data(), dstRef.data(), numSamples + guard ) )
+      {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 static bool test_PelBufferOps()
 {
   PelBufferOps ref;
@@ -2459,17 +4403,63 @@ static bool test_PelBufferOps()
   ref.initPelBufOps( /*enableOpt=*/false );
   opt.initPelBufOps( /*enableOpt=*/true  );
 
+  // initPelBufOps() has to set up the object it is called on, else the checks below compare the C code with itself
+  if( g_simdExtension != "SCALAR" && opt.addAvg == ref.addAvg )
+  {
+    printf( "failed: PelBufferOps::initPelBufOps did not install the SIMD functions in the object\n" );
+    return false;
+  }
+
   unsigned num_cases = NUM_CASES;
   bool passed = true;
 
   passed = check_addAvg( &ref, &opt, num_cases ) && passed;
   passed = check_reco( &ref, &opt, num_cases ) && passed;
+  passed = check_copyClip( &ref, &opt, num_cases ) && passed;
+  passed = check_copyClipScalarTail( &ref, num_cases ) && passed;
+  passed = check_width2Ops( &ref, &opt, num_cases ) && passed;
+  passed = check_pictureChecksum( &ref, &opt, num_cases ) && passed;
+  passed = check_blockStatistics( &ref, &opt, num_cases ) && passed;
+  passed = check_padHorizontal( &ref, &opt, num_cases ) && passed;
+  passed = check_downsample2x2( &ref, &opt, num_cases ) && passed;
+  passed = check_mipUpsampling( &ref, &opt, num_cases ) && passed;
+  passed = check_highPassCorrelation( &ref, &opt, num_cases ) && passed;
+  passed = check_blockStats4x4( &ref, &opt, num_cases ) && passed;
+  passed = check_absGradientSums( &ref, &opt, num_cases ) && passed;
+  passed = check_sumAbsDeviation( &ref, &opt, num_cases ) && passed;
 
   return passed;
 }
 #endif // ENABLE_SIMD_OPT_BUFFER
 
 #if ENABLE_SIMD_OPT_MCIF
+// The last passes' clip coverage of check_filter, per filter and bit depth (8, 10): bit 0 set when an extremes case
+// had an unclipped output below 0, bit 1 when one had an output above the maximum sample. check_filterClipCoverage
+// requires both, so the kernels' clipping is compared in both directions.
+template<int N, bool isVertical, bool isFirst, bool isLast>
+static unsigned& filterClipHits( unsigned bd )
+{
+  static unsigned hits[2] = { 0, 0 };
+  return hits[bd == 10];
+}
+
+template<int N, bool isVertical, bool isFirst, bool isLast>
+static bool check_filterClipCoverage()
+{
+  static_assert( isLast, "only last passes clip" );
+  bool passed = true;
+  for( unsigned bd : { 8, 10 } )
+  {
+    if( filterClipHits<N, isVertical, isFirst, isLast>( bd ) != 3 )
+    {
+      std::cout << "failed: InterpolationFilter::filter" << ( isVertical ? "Ver" : "Hor" ) << "_N" << N << "[" << isFirst
+                << "][" << isLast << "] bitDepth=" << bd << ": the extremes cases never clipped both below 0 and above the maximum\n";
+      passed = false;
+    }
+  }
+  return passed;
+}
+
 template<int N, bool isVertical, bool isFirst, bool isLast>
 static bool check_filter( InterpolationFilter* ref, InterpolationFilter* opt, unsigned width, unsigned height )
 {
@@ -2477,10 +4467,7 @@ static bool check_filter( InterpolationFilter* ref, InterpolationFilter* opt, un
 
   std::string str_VerHor = isVertical ? "Ver" : "Hor";
 
-  static constexpr unsigned bd = 10; // default bit-depth
-  ClpRng clpRng{ ( int )bd };
   DimensionGenerator dim;
-  InputGenerator<Pel> inp_gen{ bd, /*is_signed=*/false };
 
   // Max buffer size is ( height + 8 ) * srcStride.
   static constexpr unsigned BUF_SIZE = ( MAX_CU_SIZE + 8 ) * ( MAX_CU_SIZE + 8 );
@@ -2493,67 +4480,103 @@ static bool check_filter( InterpolationFilter* ref, InterpolationFilter* opt, un
             << " width=" << width << " height=" << height;
   std::cout << "Testing " << sstm_test.str() << std::endl;
 
-  unsigned srcStride = dim.get( width, MAX_CU_SIZE + 8 );
-  unsigned dstStride = dim.get( width, MAX_CU_SIZE + 8 );
+  bool passed = true;
 
-  // Fill input buffers with unsigned data.
-  std::generate( src.begin(), src.end(), inp_gen );
-
-  // Clear output blocks.
-  std::fill( dst_ref.begin(), dst_ref.end(), 0 );
-  std::fill( dst_opt.begin(), dst_opt.end(), 0 );
-
-  int cStride = isVertical ? srcStride : 1;
-  ptrdiff_t src_offset = ( N / 2 - 1 ) * cStride;
-
-  unsigned frac, tapIdx;
-  const TFilterCoeff* pCoeff;
-
-  if( N == 8 )
+  // The x86 kernels take their shifts as immediates per bit depth: test both of VVenC's internal bit depths.
+  // A first pass reads samples: random ones, then 0 or the maximum. A second pass reads what a first pass outputs.
+  for( unsigned bd : { 8, 10 } )
+  for( bool extremes : { false, true } )
   {
-    tapIdx = 0;
-    frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS );
-    pCoeff = InterpolationFilter::m_lumaFilter[frac];
-  }
-  else if( N == 6 )
-  {
-    tapIdx = 3;
-    frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS + 1 );
-    pCoeff = frac == 17 ? InterpolationFilter::m_lumaAltHpelIFilter : InterpolationFilter::m_lumaFilter4x4[frac];
-    src_offset += cStride; // some of the 6-tap filter impementations use 8-tap
-  }
-  else if( N == 4 )
-  {
-    tapIdx = 1;
-    frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS );
-    pCoeff = InterpolationFilter::m_chromaFilter[frac << 1];
-  }
-  else // N == 2
-  {
-    tapIdx = 2;
-    frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS - 1 );
-    pCoeff = InterpolationFilter::m_bilinearFilterPrec4[frac];
+    ClpRng clpRng{ ( int )bd };
+    unsigned srcStride = dim.get( width, MAX_CU_SIZE + 8 );
+    unsigned dstStride = dim.get( width, MAX_CU_SIZE + 8 );
+
+    if( isFirst && !extremes )
+      std::generate( src.begin(), src.end(), InputGenerator<Pel>{ bd, /*is_signed=*/false } );
+    else if( isFirst )
+      std::generate( src.begin(), src.end(), MinMaxGenerator<Pel>{ bd, /*is_signed=*/false } );
+    else
+      std::generate( src.begin(), src.end(), FirstPassGenerator{ bd, extremes } );
+
+    // The same canary in both outputs, compared over the whole stride, catches writes past the block.
+    std::fill( dst_ref.begin(), dst_ref.end(), Pel( 0x5a5a ) );
+    std::fill( dst_opt.begin(), dst_opt.end(), Pel( 0x5a5a ) );
+
+    int cStride = isVertical ? srcStride : 1;
+    ptrdiff_t src_offset = ( N / 2 - 1 ) * cStride;
+
+    unsigned frac, tapIdx;
+    const TFilterCoeff* pCoeff;
+
+    if( N == 8 )
+    {
+      tapIdx = 0;
+      frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS );
+      pCoeff = InterpolationFilter::m_lumaFilter[frac];
+    }
+    else if( N == 6 )
+    {
+      tapIdx = 3;
+      frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS + 1 );
+      pCoeff = frac == 17 ? InterpolationFilter::m_lumaAltHpelIFilter : InterpolationFilter::m_lumaFilter4x4[frac];
+      src_offset += cStride; // some of the 6-tap filter impementations use 8-tap
+    }
+    else if( N == 4 )
+    {
+      tapIdx = 1;
+      frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS );
+      pCoeff = InterpolationFilter::m_chromaFilter[frac << 1];
+    }
+    else // N == 2
+    {
+      tapIdx = 2;
+      frac = dim.get( 0, LUMA_INTERPOLATION_FILTER_SUB_SAMPLE_POSITIONS - 1 );
+      pCoeff = InterpolationFilter::m_bilinearFilterPrec4[frac];
+    }
+
+    if( isVertical )
+    {
+      ref->m_filterVer[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_ref.data(),
+                                                 ( int )dstStride, ( int )width, ( int )height, pCoeff );
+      opt->m_filterVer[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_opt.data(),
+                                                 ( int )dstStride, ( int )width, ( int )height, pCoeff );
+    }
+    else // Horizontal
+    {
+      ref->m_filterHor[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_ref.data(),
+                                                 ( int )dstStride, ( int )width, ( int )height, pCoeff );
+      opt->m_filterHor[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_opt.data(),
+                                                 ( int )dstStride, ( int )width, ( int )height, pCoeff );
+    }
+
+    std::ostringstream sstm_subtest;
+    sstm_subtest << sstm_test.str() << " bitDepth=" << bd << " srcStride=" << srcStride << " dstStride=" << dstStride
+                 << " frac=" << frac << " extremes=" << extremes;
+
+    passed = compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, dstStride ) && passed;
+
+    if( isLast && extremes )
+    {
+      // The output before ClipPel, with the scalar last pass's shift and offset (N != 2)
+      const int shift  = IF_FILTER_PREC + ( isFirst ? 0 : std::max<int>( 2, IF_INTERNAL_PREC - ( int )bd ) );
+      const int offset = ( 1 << ( shift - 1 ) ) + ( isFirst ? 0 : IF_INTERNAL_OFFS << IF_FILTER_PREC );
+      const Pel* firstTap = src.data() + src_offset - ( N / 2 - 1 ) * cStride;
+      const TFilterCoeff* taps = pCoeff + ( N == 6 ? 1 : 0 );   // the 6-tap tables keep their taps in entries 1..6
+      for( unsigned y = 0; y < height; y++ )
+      {
+        for( unsigned x = 0; x < width; x++ )
+        {
+          int sum = 0;
+          for( int k = 0; k < N; k++ )
+            sum += firstTap[y * srcStride + x + k * cStride] * taps[k];
+          const int v = ( sum + offset ) >> shift;
+          filterClipHits<N, isVertical, isFirst, isLast>( bd ) |= ( v < 0 ? 1 : 0 ) | ( v > clpRng.max() ? 2 : 0 );
+        }
+      }
+    }
   }
 
-  if( isVertical )
-  {
-    ref->m_filterVer[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_ref.data(),
-                                               ( int )dstStride, ( int )width, ( int )height, pCoeff );
-    opt->m_filterVer[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_opt.data(),
-                                               ( int )dstStride, ( int )width, ( int )height, pCoeff );
-  }
-  else // Horizontal
-  {
-    ref->m_filterHor[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_ref.data(),
-                                               ( int )dstStride, ( int )width, ( int )height, pCoeff );
-    opt->m_filterHor[tapIdx][isFirst][isLast]( clpRng, src.data() + src_offset, ( int )srcStride, dst_opt.data(),
-                                               ( int )dstStride, ( int )width, ( int )height, pCoeff );
-  }
-
-  std::ostringstream sstm_subtest;
-  sstm_subtest << sstm_test.str() << " srcStride=" << srcStride << " dstStride=" << dstStride << " frac=" << frac;
-
-  return compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, dstStride );
+  return passed;
 }
 
 template<bool isLast, unsigned width>
@@ -2610,9 +4633,9 @@ static bool check_filterWxH_N8( InterpolationFilter* ref, InterpolationFilter* o
       // Fill input buffers with unsigned data.
       std::generate( src.begin(), src.end(), inp_gen );
 
-      // Clear output blocks.
-      std::fill( dst_ref.begin(), dst_ref.end(), 0 );
-      std::fill( dst_opt.begin(), dst_opt.end(), 0 );
+      // The same canary in both outputs, compared over the whole stride, catches writes past the block.
+      std::fill( dst_ref.begin(), dst_ref.end(), Pel( 0x5a5a ) );
+      std::fill( dst_opt.begin(), dst_opt.end(), Pel( 0x5a5a ) );
 
       ptrdiff_t src_offset = 3 * ( 1 + srcStride );
 
@@ -2642,7 +4665,7 @@ static bool check_filterWxH_N8( InterpolationFilter* ref, InterpolationFilter* o
       sstm_subtest << sstm_test.str() << " srcStride=" << srcStride << " dstStride=" << dstStride;
 
       passed =
-          compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, width, dstStride ) && passed;
+          compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, dstStride, dstStride ) && passed;
     }
   }
 
@@ -2687,9 +4710,9 @@ static bool check_filterWxH_N4( InterpolationFilter* ref, InterpolationFilter* o
       // Fill input buffers with unsigned data.
       std::generate( src.begin(), src.end(), inp_gen );
 
-      // Clear output blocks.
-      std::fill( dst_ref.begin(), dst_ref.end(), 0 );
-      std::fill( dst_opt.begin(), dst_opt.end(), 0 );
+      // The same canary in both outputs, compared over the whole stride, catches writes past the block.
+      std::fill( dst_ref.begin(), dst_ref.end(), Pel( 0x5a5a ) );
+      std::fill( dst_opt.begin(), dst_opt.end(), Pel( 0x5a5a ) );
 
       ptrdiff_t src_offset = 1 + srcStride;
 
@@ -2719,7 +4742,7 @@ static bool check_filterWxH_N4( InterpolationFilter* ref, InterpolationFilter* o
       sstm_subtest << sstm_test.str() << " srcStride=" << srcStride << " dstStride=" << dstStride;
 
       passed =
-          compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, width, dstStride ) && passed;
+          compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, dstStride, dstStride ) && passed;
     }
   }
 
@@ -2739,7 +4762,7 @@ static bool check_filterCopy( InterpolationFilter* ref, InterpolationFilter* opt
 
   bool passed = true;
 
-  // Test unsigned 8-bit and 10-bit.
+  // Test 8-bit and 10-bit.
   for( unsigned bd : { 8, 10 } )
   {
     ClpRng clpRng{ ( int )bd };
@@ -2753,16 +4776,22 @@ static bool check_filterCopy( InterpolationFilter* ref, InterpolationFilter* opt
     for( unsigned n = 0; n < num_cases; n++ )
     {
       unsigned height    = dim.get( 1, MAX_CU_SIZE );
-      unsigned width     = dim.get( 1, MAX_CU_SIZE );
+      // DMVR's bilinear search copies blocks of its width + 4: test 20, 36 and 68 first
+      static const unsigned dmvrWidths[3] = { 20, 36, 68 };
+      unsigned width     = biMCForDMVR && n < 3 ? dmvrWidths[n] : dim.get( 1, MAX_CU_SIZE );
       unsigned srcStride = dim.get( width, MAX_CU_SIZE );
       unsigned dstStride = dim.get( width, MAX_CU_SIZE );
 
-      // Fill input buffers with unsigned data.
-      std::generate( src.begin(), src.end(), inp_gen );
+      // filterCopy[0][1] reads what a first filter pass outputs, with overshoot in every other case. The other copies
+      // read samples ([0][0] is not used by the encoder).
+      if( isFirst || !isLast )
+        std::generate( src.begin(), src.end(), inp_gen );
+      else
+        std::generate( src.begin(), src.end(), FirstPassGenerator{ bd, ( n & 1 ) != 0 } );
 
-      // Clear output blocks.
-      std::fill( dst_ref.begin(), dst_ref.end(), 0 );
-      std::fill( dst_opt.begin(), dst_opt.end(), 0 );
+      // The same canary in both outputs, compared over the whole stride, catches writes past the block.
+      std::fill( dst_ref.begin(), dst_ref.end(), Pel( 0x5a5a ) );
+      std::fill( dst_opt.begin(), dst_opt.end(), Pel( 0x5a5a ) );
 
       ref->m_filterCopy[isFirst][isLast]( clpRng, src.data(), ( int )srcStride, dst_ref.data(), ( int )dstStride,
                                           ( int )width, ( int )height, biMCForDMVR );
@@ -2774,7 +4803,7 @@ static bool check_filterCopy( InterpolationFilter* ref, InterpolationFilter* opt
                    << " h=" << height;
 
       passed =
-          compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, width, dstStride ) && passed;
+          compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), height, dstStride, dstStride ) && passed;
     }
   }
 
@@ -2890,10 +4919,7 @@ static bool check_xWeightedGeoBlk( InterpolationFilter* ref, InterpolationFilter
 static bool check_filterN2_2D( InterpolationFilter* ref, InterpolationFilter* opt, unsigned width, unsigned height,
                                unsigned num_cases )
 {
-  static constexpr unsigned bd = 10;
-  ClpRng clpRng{ ( int )bd };
   DimensionGenerator dim;
-  InputGenerator<Pel> inp_gen{ bd, /*is_signed=*/false };
   const int w = width + 4;  // Input width is the CU width + 4.
   const int h = height + 4; // Input height is the CU height + 4.
 
@@ -2908,8 +4934,12 @@ static bool check_filterN2_2D( InterpolationFilter* ref, InterpolationFilter* op
   sstm_test << "InterpolationFilter::filterN2_2D " << width << "x" << height;
   std::cout << "Testing " << sstm_test.str() << std::endl;
 
+  // the first pass's shift depends on the bit depth: test 8 and 10 bit
+  for( unsigned bd : { 8, 10 } )
   for( unsigned n = 0; n < num_cases; n++ )
   {
+    ClpRng clpRng{ ( int )bd };
+    InputGenerator<Pel> inp_gen{ bd, /*is_signed=*/false };
     unsigned srcStride = dim.get( w, MAX_CU_SIZE + 4 );
     unsigned dstStride = dim.get( w, MAX_CU_SIZE + 4 );
 
@@ -2919,19 +4949,101 @@ static bool check_filterN2_2D( InterpolationFilter* ref, InterpolationFilter* op
     const TFilterCoeff* cv = InterpolationFilter::m_bilinearFilterPrec4[fracY];
 
     std::generate( src.begin(), src.end(), inp_gen );
-    std::fill( dst_ref.begin(), dst_ref.end(), 0 );
-    std::fill( dst_opt.begin(), dst_opt.end(), 0 );
+    // the same canary in both outputs, compared over the whole stride, catches writes past the block
+    std::fill( dst_ref.begin(), dst_ref.end(), Pel( 0x5a5a ) );
+    std::fill( dst_opt.begin(), dst_opt.end(), Pel( 0x5a5a ) );
 
     ref->m_filterN2_2D( clpRng, src.data(), ( int )srcStride, dst_ref.data(), ( int )dstStride, w, h, ch, cv );
     opt->m_filterN2_2D( clpRng, src.data(), ( int )srcStride, dst_opt.data(), ( int )dstStride, w, h, ch, cv );
 
     std::ostringstream sstm_subtest;
-    sstm_subtest << sstm_test.str() << " width=" << w << " height=" << h << " srcStride=" << srcStride
+    sstm_subtest << sstm_test.str() << " bitDepth=" << bd << " width=" << w << " height=" << h << " srcStride=" << srcStride
                  << " dstStride=" << dstStride << " fracX=" << fracX << " fracY=" << fracY;
 
-    passed = compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), h, w, dstStride ) && passed;
+    passed = compare_values_2d( sstm_subtest.str(), dst_ref.data(), dst_opt.data(), h, dstStride ) && passed;
   }
 
+  return passed;
+}
+
+// filterAffineLumaBlock must equal the 4x4 subblock calls of xPredAffineBlk (filter4x4, filterHor and filterVer) that
+// it replaces: fraction pairs incl. 0, isLast both, 8 and 10 bits, random and extreme samples.
+static bool check_filterAffineLumaBlock( InterpolationFilter* filter, const char* name )
+{
+  const int pad       = 8;   // the 6-tap filters read 2 samples before the block and 3 after it
+  const int srcStride = MAX_CU_SIZE + 2 * pad;
+  std::vector<Pel> src( srcStride * ( MAX_CU_SIZE + 2 * pad ) );
+  std::vector<Pel> block( MAX_CU_SIZE * MAX_CU_SIZE ), subblocks( MAX_CU_SIZE * MAX_CU_SIZE );
+  std::vector<Pel> tmp( MAX_CU_SIZE * ( MAX_CU_SIZE + 5 ) );
+  const Pel* org = src.data() + pad * srcStride + pad;
+
+  std::cout << "Testing InterpolationFilter::filterAffineLumaBlock (" << name << ")" << std::endl;
+  bool passed = true;
+  for( int bd : { 8, 10 } )
+  {
+    const ClpRng clpRng{ bd };
+    for( bool extreme : { false, true } )
+    {
+      if( extreme )
+      {
+        std::generate( src.begin(), src.end(), MinMaxGenerator<Pel>( bd, /*is_signed=*/false ) );
+      }
+      else
+      {
+        std::generate( src.begin(), src.end(), InputGenerator<Pel>( bd, /*is_signed=*/false ) );
+      }
+      for( const Size& size : { Size( 8, 8 ), Size( 16, 8 ), Size( 8, 16 ), Size( 32, 32 ), Size( 128, 128 ) } )
+      {
+        const int width  = size.width;
+        const int height = size.height;
+        // Every fraction pair (x in the low 4 bits) at the small sizes, which already run every kernel the larger
+        // sizes use (their column loops do not depend on the fraction); at the larger sizes, which add the extent,
+        // strides and the tmp offset, a few pairs of each kind: both 0, x only, y only, both.
+        std::vector<int> fracPairs = { 0x00, 0x07, 0x70, 0x5B, 0xF1, 0x8F, 0x18, 0xFF };
+        if( width * height <= 128 )
+        {
+          fracPairs.resize( 256 );
+          std::iota( fracPairs.begin(), fracPairs.end(), 0 );
+        }
+        for( int fracPair : fracPairs )
+        {
+          const int fracX = fracPair & 15;
+          const int fracY = fracPair >> 4;
+          for( bool isLast : { false, true } )
+          {
+            filter->filterAffineLumaBlock( org, srcStride, block.data(), width, tmp.data(), width, height, fracX, fracY,
+                                           isLast, CHROMA_420, clpRng );
+            for( int y = 0; y < height; y += 4 )
+            {
+              for( int x = 0; x < width; x += 4 )
+              {
+                const Pel* s = org + y * srcStride + x;
+                Pel*       d = subblocks.data() + y * width + x;
+                if( fracX && fracY )
+                {
+                  filter->filter4x4( COMP_Y, s, srcStride, d, width, 4, 4, fracX, fracY, isLast, CHROMA_420, clpRng );
+                }
+                else if( !fracY )
+                {
+                  filter->filterHor( COMP_Y, s, srcStride, d, width, 4, 4, fracX, isLast, CHROMA_420, clpRng );
+                }
+                else
+                {
+                  filter->filterVer( COMP_Y, s, srcStride, d, width, 4, 4, fracY, true, isLast, CHROMA_420, clpRng );
+                }
+              }
+            }
+            if( !std::equal( block.begin(), block.begin() + width * height, subblocks.begin() ) )
+            {
+              printf( "filterAffineLumaBlock %dx%d frac %d %d isLast %d bd %d extreme %d: differs from the 4x4 calls\n",
+                      width, height, fracX, fracY, isLast, bd, extreme );
+              passed = false;
+            }
+          }
+        }
+      }
+    }
+  }
   return passed;
 }
 
@@ -2944,7 +5056,8 @@ static bool test_InterpolationFilter()
   opt.initInterpolationFilter( /*enable=*/true );
 
   unsigned num_cases = NUM_CASES;
-  bool passed = true;
+  bool passed = check_filterAffineLumaBlock( &ref, "C" );
+  passed      = check_filterAffineLumaBlock( &opt, "SIMD" ) && passed;
 
   for( int height : { 4, 8, 16, 32, 64 } )
   {
@@ -3001,6 +5114,11 @@ static bool test_InterpolationFilter()
       passed = check_filter<2, 1, 1, 0>( &ref, &opt, width + 4, height + 4 ) && passed;
     }
   }
+
+  // every last pass clipped below 0 and above the maximum at both bit depths in some extremes case
+  passed = check_filterClipCoverage<6, 0, 1, 1>() && check_filterClipCoverage<6, 1, 0, 1>() && check_filterClipCoverage<6, 1, 1, 1>() && passed;
+  passed = check_filterClipCoverage<8, 0, 1, 1>() && check_filterClipCoverage<8, 1, 0, 1>() && check_filterClipCoverage<8, 1, 1, 1>() && passed;
+  passed = check_filterClipCoverage<4, 0, 1, 1>() && check_filterClipCoverage<4, 1, 0, 1>() && check_filterClipCoverage<4, 1, 1, 1>() && passed;
 
   // The width = 4 case is only called with height = 4.
   passed = check_filterWxH_N8<false, 4>( &ref, &opt, 4, num_cases ) && passed;
@@ -3331,6 +5449,27 @@ static bool test_AlfCovariance( unsigned num_cases )
   return passed;
 }
 
+static bool compare_AlfCovariance( const std::string& name, const AlfCovariance& covRef, const AlfCovariance& covOpt )
+{
+  bool passed = compare_value( name + " pixAcc", covRef.pixAcc, covOpt.pixAcc, alf_float_t( 0 ), alf_float_t( 0 ),
+                               alf_float_t( 0 ) );
+  passed = compare_values_2d( name + " y", &covRef.y[0][0], &covOpt.y[0][0], covRef.numBins, covRef.numCoeff,
+                              MAX_NUM_ALF_LUMA_COEFF, alf_float_t( 0 ), alf_float_t( 0 ), alf_float_t( 0 ) ) &&
+           passed;
+
+  for( int b0 = 0; b0 < covRef.numBins; ++b0 )
+  {
+    for( int b1 = 0; b1 < covRef.numBins; ++b1 )
+    {
+      passed = compare_values_2d( name + " E b0=" + std::to_string( b0 ) + " b1=" + std::to_string( b1 ),
+                                  &covRef.E[b0][b1][0][0], &covOpt.E[b0][b1][0][0], covRef.numCoeff, covRef.numCoeff,
+                                  MAX_NUM_ALF_LUMA_COEFF, alf_float_t( 0 ), alf_float_t( 0 ), alf_float_t( 0 ) ) &&
+               passed;
+    }
+  }
+  return passed;
+}
+
 static bool check_getPreBlkStatsAccum( EncAdaptiveLoopFilter* ref, EncAdaptiveLoopFilter* opt, int filterSize,
                                        int numBins, unsigned num_cases )
 {
@@ -3378,25 +5517,80 @@ static bool check_getPreBlkStatsAccum( EncAdaptiveLoopFilter* ref, EncAdaptiveLo
     std::ostringstream sstm;
     sstm << "EncAdaptiveLoopFilter::getPreBlkStatsAccum filterSize=" << filterSize << " numBins=" << numBins;
 
-    passed = compare_value( sstm.str() + " pixAcc", covRef.pixAcc, covOpt.pixAcc, alf_float_t( 0 ), alf_float_t( 0 ),
-                           alf_float_t( 0 ) ) &&
-             passed;
-    passed = compare_values_2d( sstm.str() + " y", &covRef.y[0][0], &covOpt.y[0][0], covRef.numBins, covRef.numCoeff,
-                                MAX_NUM_ALF_LUMA_COEFF, alf_float_t( 0 ), alf_float_t( 0 ), alf_float_t( 0 ) ) &&
-             passed;
+    passed = compare_AlfCovariance( sstm.str(), covRef, covOpt ) && passed;
+  }
 
-    for( int b0 = 0; b0 < covRef.numBins; ++b0 )
+  covRef.destroy();
+  covOpt.destroy();
+
+  return passed;
+}
+
+// For every pattern of equal neighbouring clipping bins: the kernels for equal bins (scalar, and the optimised one where
+// it exists) must give exactly the result of the scalar kernel for all bins.
+static bool check_getPreBlkStatsAccumEqualBins( EncAdaptiveLoopFilter* ref, EncAdaptiveLoopFilter* opt, int filterSize,
+                                                unsigned num_cases )
+{
+  std::cout << "Testing EncAdaptiveLoopFilter::getPreBlkStatsAccumEqualBins" << " filterSize=" << filterSize << '\n';
+
+  constexpr int numBins = AdaptiveLoopFilter::AlfNumClippingValues;
+  constexpr int binSize = MAX_NUM_ALF_LUMA_COEFF << 4;   // Pels of one bin in ELocal
+  bool passed = true;
+
+  InputGenerator<Pel> g8{ 8, /*is_signed=*/true };
+  InputGenerator<Pel> g10{ 10, /*is_signed=*/true };
+  FloatGenerator fg( -1000.0f, 1000.0f );
+  FloatGenerator fgPix( 0.0f, 1000.0f );
+
+  AlfFilterShape shape( filterSize );
+  AlfCovariance covInit, covRef, covOpt;
+  covInit.create( shape.numCoeff, numBins );
+  covRef.create( shape.numCoeff, numBins );
+  covOpt.create( shape.numCoeff, numBins );
+
+  Pel y[4][4];
+  std::vector<Pel> e( numBins * binSize );
+
+  for( int equalBinsMask = 1; equalBinsMask < ( 1 << ( numBins - 1 ) ); equalBinsMask++ )
+  {
+    for( unsigned i = 0; i < num_cases; ++i )
     {
-      for( int b1 = 0; b1 < covRef.numBins; ++b1 )
+      std::generate_n( &y[0][0], 4 * 4, g8 );
+      std::generate( e.begin(), e.end(), g10 );
+      for( int b = 0; b + 1 < numBins; b++ )
       {
-        passed = compare_values_2d( sstm.str() + " E b0=" + std::to_string( b0 ) + " b1=" + std::to_string( b1 ),
-                                    &covRef.E[b0][b1][0][0], &covOpt.E[b0][b1][0][0], covRef.numCoeff, covRef.numCoeff,
-                                    MAX_NUM_ALF_LUMA_COEFF, alf_float_t( 0 ), alf_float_t( 0 ), alf_float_t( 0 ) ) &&
-                 passed;
+        if( ( equalBinsMask >> b ) & 1 )
+        {
+          std::copy_n( &e[b * binSize], binSize, &e[( b + 1 ) * binSize] );   // whole bin, centre row included
+        }
+      }
+
+      for( int b = 0; b < numBins; ++b )
+      {
+        std::generate_n( &covInit.E[b][0][0][0], numBins * MAX_NUM_ALF_LUMA_COEFF * MAX_NUM_ALF_LUMA_COEFF, fg );
+      }
+      std::generate_n( &covInit.y[0][0], numBins * MAX_NUM_ALF_LUMA_COEFF, fg );
+      covInit.pixAcc = fgPix();
+
+      std::ostringstream sstm;
+      sstm << "EncAdaptiveLoopFilter::getPreBlkStatsAccumEqualBins filterSize=" << filterSize << " mask=" << equalBinsMask;
+
+      covRef = covInit;
+      ref->m_getPreBlkStatsAccum( covRef, shape, e.data(), y, numBins );
+
+      for( EncAdaptiveLoopFilter* alf : { ref, opt } )
+      {
+        if( alf->m_getPreBlkStatsAccumEqualBins )
+        {
+          covOpt = covInit;
+          alf->m_getPreBlkStatsAccumEqualBins( covOpt, shape, e.data(), y, equalBinsMask );
+          passed = compare_AlfCovariance( sstm.str() + ( alf == ref ? " scalar" : " opt" ), covRef, covOpt ) && passed;
+        }
       }
     }
   }
 
+  covInit.destroy();
   covRef.destroy();
   covOpt.destroy();
 
@@ -3415,6 +5609,10 @@ static bool test_EncAdaptiveLoopFilter( unsigned num_cases )
     {
       passed = check_getPreBlkStatsAccum( &ref, &opt, filterSize, numBin, num_cases ) && passed;
     }
+  }
+  for( int filterSize : { 5, 7 } )
+  {
+    passed = check_getPreBlkStatsAccumEqualBins( &ref, &opt, filterSize, num_cases ) && passed;
   }
 
   return passed;
@@ -3614,106 +5812,134 @@ static bool test_LoopFilterPandQ()
 
 #if ENABLE_SIMD_OPT_FGA
 
-static bool test_FGAnalyzer()
+// The row and block kernels of the film grain analysis, as FGAnalyzer::initKernels() selects them for this CPU,
+// against the scalar kernels, on random rows of widths 1..70 and two large widths, with extreme values. Nothing may be
+// written past the row.
+static bool test_FGAnalyzerKernels()
 {
-  printf( "Testing FGAnalyzer::calcVar / calcMean\n" );
+  printf( "Testing the film grain analysis kernels\n" );
 
-  vvenc::FGAnalyzer ref{ /*enableOpt=*/false };
-  vvenc::FGAnalyzer opt{ /*enableOpt=*/true };
+  vvenc::FgaRowKernels k;
+  vvenc::FGAnalyzer::initKernels( k );
 
-  bool                passed    = true;
-  InputGenerator<Pel> gen{ 10, /*is_signed=*/false };
-  unsigned            num_cases = g_fastUnitTest ? 10 : NUM_CASES;
-
-  const int sizes[] = { 8, 16, 32, 64 };
-
-  for( unsigned i = 0; i < num_cases; ++i )
+  std::mt19937 rng( 7 );
+  long long    bad = 0;
+  std::vector<int> widths;
+  for( int w = 1; w <= 70; w++ )
   {
-    for( int w : sizes )
-    {
-      for( int h : sizes )
-      {
-        const ptrdiff_t  stride = w + 8;
-        std::vector<Pel> buf( stride * h );
-        std::generate( buf.begin(), buf.end(), gen );
-
-        std::ostringstream ctx;
-        ctx << "calcVar/calcMean w=" << w << " h=" << h;
-
-        const double varRef = ref.calcVar( buf.data(), stride, w, h );
-        const double varOpt = opt.calcVar( buf.data(), stride, w, h );
-        passed = compare_value( ctx.str() + " var", varRef, varOpt ) && passed;
-
-        const int meanRef = ref.calcMean( buf.data(), stride, w, h );
-        const int meanOpt = opt.calcMean( buf.data(), stride, w, h );
-        passed = compare_value( ctx.str() + " mean", meanRef, meanOpt ) && passed;
-      }
-    }
+    widths.push_back( w );
   }
-  return passed;
-}
+  widths.push_back( 963 );
+  widths.push_back( 1920 );
 
-static bool test_MorphDilation()
-{
-  printf( "Testing Morph::dilation\n" );
-  vvenc::Morph ref{ /*enableOpt=*/false };
-  vvenc::Morph opt{ /*enableOpt=*/true };
-
-  bool     passed    = true;
-  unsigned num_cases = g_fastUnitTest ? 5 : NUM_CASES;
-
-  const int widths[]     = { 4, 8, 16, 24, 32, 44, 64 };
-  const int heights[]    = { 1, 4, 8, 33, 44, 64 };
-  const int iters_list[] = { 1, 2, 3, 4 };
-  const int bitDepth     = 10;
-  const Pel strongPel    = ( (Pel)1 << bitDepth ) - 1;
-  const Pel values[]     = { strongPel, 0 };
-
-  for( unsigned c = 0; c < num_cases; ++c )
+  for( int bd : { 8, 10 } )   // VVenC's internal bit depth is at most 10
   {
+    const Pel maxVal = (Pel) ( ( 1 << bd ) - 1 );
+    std::uniform_int_distribution<int> d( 0, maxVal );
+    // random samples, or only 0 and maxVal, or values close to maxVal
+    auto randomRow = [&]( int n, int mode )
+    {
+      std::vector<Pel> r( n + 64 );
+      for( auto& v : r )
+      {
+        const int x = d( rng );
+        v = (Pel) ( mode == 0 ? x : mode == 1 ? ( x & 1 ? maxVal : 0 ) : maxVal - ( x & 7 ) );
+      }
+      return r;
+    };
     for( int w : widths )
     {
-      for( int h : heights )
+      for( int rep = 0; rep < ( g_fastUnitTest ? 3 : 12 ); rep++ )
       {
-        for( int numIter : iters_list )
+        const int mode = rep % 3;
+        auto a = randomRow( w, mode ), c = randomRow( w, mode ), b = randomRow( w, mode );
+
+        // edge detection: Sobel and non-maximum suppression
+        std::vector<Pel> m1( w + 32, -1 ), d1( w + 32, -1 ), m2( w + 32, -1 ), d2( w + 32, -1 );
+        vvenc::fgaSobelCore( a.data(), c.data(), b.data(), w, 0, w, maxVal, m1.data(), d1.data() );
+        k.sobel( a.data(), c.data(), b.data(), w, maxVal, m2.data(), d2.data() );
+        bad += m1 != m2 || d1 != d2;
+        std::vector<Pel> dir( w );
+        for( auto& v : dir )
         {
-          for( Pel value : values )
-          {
-            // Input buffers need margin >= 1 (extendBorderPel requirement). Output/working
-            // buffers use margin 0, matching real call sites (m_maskBuf vs m_dilationBuf).
-            vvenc::PelStorage buffRef, buffOpt, wbufRef, wbufOpt;
-            buffRef.create( VVENC_CHROMA_400, Area( 0, 0, w, h ), 0, 2, 0, false );
-            buffOpt.create( VVENC_CHROMA_400, Area( 0, 0, w, h ), 0, 2, 0, false );
-            wbufRef.create( VVENC_CHROMA_400, Area( 0, 0, w, h ) );
-            wbufOpt.create( VVENC_CHROMA_400, Area( 0, 0, w, h ) );
+          v = (Pel) ( 45 * ( d( rng ) & 3 ) );
+        }
+        std::vector<Pel> n1( w + 32, -1 ), n2( w + 32, -1 );
+        vvenc::fgaNonMaxCore( a.data(), c.data(), b.data(), dir.data(), w, 0, w, n1.data() );
+        k.nonMax( a.data(), c.data(), b.data(), dir.data(), w, n2.data() );
+        bad += n1 != n2;
 
-            InputGenerator<Pel> gen{ (unsigned)bitDepth, /*is_signed=*/false };
-            for( int y = 0; y < h; y++ )
-            {
-              for( int x = 0; x < w; x++ )
-              {
-                Pel v = gen();
-                if( ( rand() % 16 ) == 0 ) v = value;   // sprinkle strong pixels
-                buffRef.getBuf( COMP_Y ).at( x, y ) = v;
-                buffOpt.getBuf( COMP_Y ).at( x, y ) = v;
-              }
-            }
+        // morphology
+        for( bool dilate : { true, false } )
+        {
+          std::vector<Pel> r1( w + 32, -1 ), r2( w + 32, -1 ), c1( w + 32, -1 ), c2( w + 32, -1 );
+          vvenc::fgaMorphRowCore( c.data(), w, 0, w, dilate, r1.data() );
+          k.morphRow( c.data(), w, dilate, r2.data() );
+          vvenc::fgaMorphColCore( a.data(), c.data(), b.data(), 0, w, dilate, c1.data() );
+          k.morphCol( a.data(), c.data(), b.data(), w, dilate, c2.data() );
+          bad += r1 != r2 || c1 != c2;
+        }
 
-            int rRef = ref.dilation( &buffRef, &wbufRef, bitDepth, COMP_Y, numIter, 0, value );
-            int rOpt = opt.dilation( &buffOpt, &wbufOpt, bitDepth, COMP_Y, numIter, 0, value );
+        // row maximum, double threshold, positions of a value
+        bad += vvenc::fgaRowMaxCore( c.data(), w ) != k.rowMax( c.data(), w );
+        std::vector<Pel> t1 = c, t2 = c;
+        const Pel low = (Pel) ( d( rng ) / 2 ), high = (Pel) std::min<int>( maxVal, 3 * low );
+        vvenc::fgaClassifyCore( t1.data(), w, low, high, (Pel) ( maxVal >> 1 ), maxVal );
+        k.classify( t2.data(), w, low, high, (Pel) ( maxVal >> 1 ), maxVal );
+        bad += t1 != t2;
+        std::vector<int> p1( w + 1, -7 ), p2( w + 1, -7 );
+        const int e1 = vvenc::fgaFindEqualCore( c.data(), w, c[ w / 2 ], p1.data() );
+        const int e2 = k.findEqual( c.data(), w, c[ w / 2 ], p2.data() );
+        bad += e1 != e2 || p1 != p2;
 
-            std::ostringstream ctx;
-            ctx << "Morph::dilation w=" << w << " h=" << h << " numIter=" << numIter << " value=" << value;
-            passed = compare_value( ctx.str() + " ret", rRef, rOpt ) && passed;
-            passed = compare_values_2d( ctx.str(), buffRef.getBuf( COMP_Y ).bufAt( 0, 0 ),
-                                        buffOpt.getBuf( COMP_Y ).bufAt( 0, 0 ), h, w,
-                                        buffRef.getBuf( COMP_Y ).stride ) && passed;
-          }
+        // temporal residual: 4x downsampling and 4x4 SADs of w / 4 blocks over four rows, residual rows
+        const int n = w / 4 + 1, stride = 4 * n + 8;
+        auto s4 = randomRow( 4 * stride, mode ), r4 = randomRow( 4 * stride + 3, mode );
+        std::vector<Pel> q1( n + 16, -1 ), q2( n + 16, -1 );
+        vvenc::fgaDownsample4Core( s4.data(), stride, n, q1.data() );
+        k.downsample4( s4.data(), stride, n, q2.data() );
+        bad += q1 != q2;
+        std::vector<int> sad1( n + 16, -1 ), sad2( n + 16, -1 );
+        vvenc::fgaSad4x4RowCore( s4.data(), stride, r4.data(), stride + 1, n, sad1.data() );
+        k.sad4x4Row( s4.data(), stride, r4.data(), stride + 1, n, sad2.data() );
+        bad += sad1 != sad2;
+        for( bool two : { true, false } )
+        {
+          std::vector<Pel> e1r( w + 32, -1 ), e2r( w + 32, -1 );
+          vvenc::fgaResidualRowCore( c.data(), a.data(), two ? b.data() : nullptr, w, e1r.data() );
+          k.residualRow( c.data(), a.data(), two ? b.data() : nullptr, w, e2r.data() );
+          bad += e1r != e2r;
         }
       }
     }
+
+    // 16x16 block kernels, on grain-like blocks of +-3 * maxVal (the temporal residual) and on special blocks
+    for( int rep = 0; rep < ( g_fastUnitTest ? 100 : 1000 ); rep++ )
+    {
+      const int stride = 16 + rep % 37;
+      std::vector<Pel> blk( 16 * stride + 16 );
+      std::uniform_int_distribution<int> g( -3 * maxVal, 3 * maxVal );
+      const int mode = rep % 4;
+      for( auto& v : blk )
+      {
+        v = (Pel) ( mode == 0 ? g( rng ) : mode == 1 ? ( g( rng ) > 0 ? 3 * maxVal : -3 * maxVal ) : mode == 2 ? g( rng ) / 64 : 0 );
+      }
+      if( mode == 3 && rep % 8 == 3 )
+      {
+        blk[ ( rep % 16 ) * stride + ( rep / 16 ) % 16 ] = 1;   // a single non-zero sample
+      }
+      bad += vvenc::fgaIsZeroBlockCore( blk.data(), stride ) != k.isZeroBlock( blk.data(), stride );
+      int64_t s1, sq1, s2, sq2;
+      vvenc::fgaBlockSumsCore( blk.data(), stride, s1, sq1 );
+      k.blockSums( blk.data(), stride, s2, sq2 );
+      bad += s1 != s2 || sq1 != sq2;
+      std::vector<double> dct1( 256, 0.5 ), dct2( 256, 0.5 );
+      vvenc::fgaSquaredDct16Core( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct1.data() );
+      k.squaredDct16( blk.data(), stride, ( 1 << ( bd + 4 ) ) - 1, dct2.data() );
+      bad += dct1 != dct2;
+    }
   }
-  return passed;
+  return compare_value( "film grain analysis kernels, mismatching cases", 0, (int) bad );
 }
 
 #endif // ENABLE_SIMD_OPT_FGA
@@ -4156,6 +6382,377 @@ static bool check_dequant( Quant* ref, Quant* opt, unsigned num_cases )
   return passed;
 }
 
+// The BDPCM residuals: the forward residual in place in both directions and the vertical inverse, with any 16-bit
+// values (wrap-around and saturation), widths 2 to 32 (2 uses the C version) and padded strides; the whole buffers are
+// compared, so that writes beyond the block are found.
+static bool check_resDPCM( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  printf( "Testing Quant::xFwdResDPCM, xInvResDPCMVer\n" );
+  DimensionGenerator rng;
+  auto anyCoeff = []() { return TCoeffSig( ( rand() << 8 ) ^ rand() ); };
+
+  for( unsigned i = 0; i < num_cases; i++ )
+  {
+    const int width  = 1 << rng.get( 1, 5 );
+    const int height = rng.get( 1, 32 );
+    const int stride = width + rng.get( 0, 8 );
+    std::vector<TCoeffSig> coef( stride * height );
+    std::generate( coef.begin(), coef.end(), anyCoeff );
+
+    for( bool vertical : { false, true } )
+    {
+      std::ostringstream sstm;
+      sstm << ( vertical ? " vertical " : " horizontal " ) << width << "x" << height << " stride=" << stride;
+      std::vector<TCoeffSig> fwdRef( coef ), fwdOpt( coef );
+      ref->xFwdResDPCM( fwdRef.data(), stride, width, height, vertical );
+      opt->xFwdResDPCM( fwdOpt.data(), stride, width, height, vertical );
+      if( !compare_values_1d( "xFwdResDPCM" + sstm.str(), fwdRef.data(), fwdOpt.data(), stride * height ) )
+      {
+        return false;
+      }
+    }
+
+    std::vector<TCoeffSig> invRef( stride * height, 0x5a5a ), invOpt( stride * height, 0x5a5a );
+    ref->xInvResDPCMVer( coef.data(), stride, invRef.data(), stride, width, height );
+    opt->xInvResDPCMVer( coef.data(), stride, invOpt.data(), stride, width, height );
+    std::ostringstream sstm;
+    sstm << "xInvResDPCMVer " << width << "x" << height << " stride=" << stride;
+    if( !compare_values_1d( sstm.str(), invRef.data(), invOpt.data(), stride * height ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+
+// xQuant takes a TransformUnit by value, not flat buffers, so the test
+// needs the object graph it reads from: tu.block(compID) and
+// tu.cs->sps->getMaxLog2TrDynamicRange() go to CoeffCodingContext's
+// constructor (ContextModelling.cpp), tu.cu->lfnstIdx goes straight to
+// xQuant (QuantCore/QuantCoreSIMD/quantNeon). Hence an SPS, a
+// CodingStructure pointing at it, a CodingUnit carrying lfnstIdx, and a
+// TransformUnit built from a 1- or 3-CompArea UnitArea. tu.idx/tu.prev
+// aren't read but are copied with the rest of the by-value TU, so they're
+// set explicitly since TransformUnit::initData() leaves them alone.
+static bool check_quant( Quant* ref, Quant* opt, unsigned num_cases )
+{
+  std::cout << "Testing Quant::quant\n";
+
+  DimensionGenerator rng;
+  InputGenerator<TCoeff> coeffGen{ 16 }; // matches the real +-2^15 transform coefficient range
+
+  // g_quantScales values (Rom.cpp): both rows (no-sqrt-adjustment and
+  // sqrt-adjustment) flattened into their 9 distinct values -- always
+  // positive, always < 2^15.
+  static const std::vector<int> quantScales{ 10280, 11651, 13107, 14564, 16384, 18396, 20560, 23302, 26214 };
+
+  // SPS carries fixed-size subpicture arrays sized by MAX_NUM_SUB_PICS
+  // (1<<16), making sizeof(SPS) ~1.2MB -- larger than Windows' default 1MB
+  // main-thread stack, so it must be heap-allocated rather than a local.
+  auto sps = std::make_unique<SPS>();
+  XUCache xuCache;
+  std::mutex csMutex;
+  CodingStructure cs{ xuCache, &csMutex };
+  cs.sps = sps.get();
+  CodingUnit cu{};
+
+  auto makeTU = [&]( int w, int h, ComponentID compID, int lfnstIdx ) -> TransformUnit {
+    cu.lfnstIdx = lfnstIdx;
+    TransformUnit tu( compID == COMP_Y
+                           ? UnitArea( CHROMA_400, CompArea( COMP_Y, CHROMA_400, Area( 0, 0, w, h ) ) )
+                           : UnitArea( CHROMA_420,
+                                       CompArea( COMP_Y, CHROMA_420, Area( 0, 0, 2 * w, 2 * h ) ),
+                                       CompArea( COMP_Cb, CHROMA_420, Area( 0, 0, w, h ) ),
+                                       CompArea( COMP_Cr, CHROMA_420, Area( 0, 0, w, h ) ) ) );
+    tu.cs   = &cs;
+    tu.cu   = &cu;
+    tu.idx  = 0;
+    tu.prev = nullptr;
+    return tu;
+  };
+
+  // Mirrors QuantCore/QuantCoreSIMD's initial-scan-position derivation
+  // (Quant.cpp): the highest in-domain scan position for a shape. CGs are
+  // 4 coefficients, not 16, for 2x2/2x4/4x2, so this is per-shape, not a
+  // fixed 15/63/etc.
+  auto maxScanPosFor = [&]( int w, int h, ComponentID compID, int lfnstIdx ) -> int {
+    TransformUnit    tu( makeTU( w, h, compID, lfnstIdx ) );
+    CoeffCodingContext cctx( tu, compID, false );
+    const int         log2CGSize = (int)cctx.log2CGSize();
+    const int         iCGNum =
+        lfnstIdx > 0 ? 1 : ( std::min( 32, w ) * std::min( 32, h ) ) >> log2CGSize;
+    int pos = ( iCGNum << log2CGSize ) - 1;
+    if( lfnstIdx > 0 && ( ( w == 4 && h == 4 ) || ( w == 8 && h == 8 ) ) )
+      pos = 7;
+    return pos;
+  };
+
+  auto run_one = [&]( int w, int h, ComponentID compID, int lfnstIdx, int scale, int iQBits, bool isIRAP,
+                       bool signHiding, TCoeff thrVal, const std::vector<TCoeff>& coeffIn,
+                       const std::string& label ) -> bool {
+    TransformUnit tu( makeTU( w, h, compID, lfnstIdx ) );
+    const CCoeffBuf piCoef( const_cast<TCoeff*>( coeffIn.data() ), w, h );
+    const int64_t   iAdd = int64_t( isIRAP ? 171 : 85 ) << int64_t( iQBits - 9 );
+
+    std::vector<TCoeffSig> qRefBuf( (size_t)w * h ), qOptBuf( (size_t)w * h );
+    CoeffSigBuf             qRef( qRefBuf.data(), w, h );
+    CoeffSigBuf             qOpt( qOptBuf.data(), w, h );
+
+    TCoeff uiAbsSumRef = 0, uiAbsSumOpt = 0;
+    int    lastScanPosRef = -1, lastScanPosOpt = -1;
+
+    // Poisoned, not zeroed: xQuant only writes deltaU up to its own
+    // lastScanPos (see the write-set note on the comparison below), so a
+    // read past that would otherwise read this sentinel rather than 0.
+    // Quant::quant/xSignBitHidingHDQ itself can read past lastScanPos
+    // under BDPCM, unrelated to xQuant.
+    std::vector<TCoeff> deltaURef( MAX_TB_SIZEY * MAX_TB_SIZEY, TCoeff( 0xCDCDCDCD ) );
+    std::vector<TCoeff> deltaUOpt( MAX_TB_SIZEY * MAX_TB_SIZEY, TCoeff( 0xCDCDCDCD ) );
+
+    ref->xQuant( tu, compID, piCoef, qRef, uiAbsSumRef, lastScanPosRef, deltaURef.data(), scale, iQBits, iAdd,
+                 -32768, 32767, signHiding, thrVal );
+    opt->xQuant( tu, compID, piCoef, qOpt, uiAbsSumOpt, lastScanPosOpt, deltaUOpt.data(), scale, iQBits, iAdd,
+                 -32768, 32767, signHiding, thrVal );
+
+    std::ostringstream sstm;
+    sstm << "Quant::quant " << label << " w=" << w << " h=" << h << " compID=" << (int)compID
+         << " lfnst=" << lfnstIdx << " scale=" << scale << " iQBits=" << iQBits << " isIRAP=" << isIRAP
+         << " signHiding=" << signHiding << " thrVal=" << thrVal;
+
+    bool ok = compare_values_2d( sstm.str(), qRefBuf.data(), qOptBuf.data(), h, w );
+    ok      = compare_value( sstm.str() + " uiAbsSum", uiAbsSumRef, uiAbsSumOpt ) && ok;
+    ok      = compare_value( sstm.str() + " lastScanPos", lastScanPosRef, lastScanPosOpt ) && ok;
+
+    // deltaU is written unconditionally by the scalar path but only when
+    // signHiding is set by SIMD; that's fine since its only reader,
+    // xSignBitHidingHDQ, is itself only called when signHiding is set and
+    // never reads past lastScanPos. Compare just that range, and only here.
+    if( signHiding )
+    {
+      CoeffCodingContext cctx( tu, compID, signHiding );
+      for( int s = 0; s <= lastScanPosRef; s++ )
+      {
+        uint32_t blkPos = cctx.blockPos( s );
+        ok = compare_value( sstm.str() + " deltaU s=" + std::to_string( s ), deltaURef[blkPos], deltaUOpt[blkPos] ) &&
+             ok;
+      }
+    }
+    return ok;
+  };
+
+  // Shapes reachable from Quant::quant: ordinary square/rectangular
+  // power-of-two transforms, ISP-degenerate 1xN/Nx1 and 2xN/Nx2 luma, and
+  // narrow 4:2:0 chroma including 2x2 (SBT-halved).
+  std::vector<std::tuple<int, int, ComponentID>> ordinaryShapes;
+  for( int w : { 4, 8, 16, 32, 64 } )
+    for( int h : { 4, 8, 16, 32, 64 } )
+      ordinaryShapes.emplace_back( w, h, COMP_Y );
+  static const std::vector<std::tuple<int, int, ComponentID>> ispShapes{
+      { 1, 16, COMP_Y }, { 1, 32, COMP_Y }, { 1, 64, COMP_Y }, { 16, 1, COMP_Y }, { 32, 1, COMP_Y },
+      { 64, 1, COMP_Y }, { 2, 16, COMP_Y }, { 2, 32, COMP_Y }, { 2, 64, COMP_Y }, { 16, 2, COMP_Y },
+      { 32, 2, COMP_Y }, { 64, 2, COMP_Y },
+  };
+  static const std::vector<std::tuple<int, int, ComponentID>> chromaShapes{
+      { 2, 2, COMP_Cb }, { 2, 4, COMP_Cb }, { 4, 2, COMP_Cb }, { 2, 8, COMP_Cb },  { 8, 2, COMP_Cb },
+      { 2, 16, COMP_Cb }, { 16, 2, COMP_Cb }, { 2, 32, COMP_Cb }, { 32, 2, COMP_Cb },
+  };
+  std::vector<std::tuple<int, int, ComponentID>> allShapes = ordinaryShapes;
+  allShapes.insert( allShapes.end(), ispShapes.begin(), ispShapes.end() );
+  allShapes.insert( allShapes.end(), chromaShapes.begin(), chromaShapes.end() );
+
+  bool passed = true;
+
+  // Random sweep: shape, scale, iQBits, lfnstIdx, signHiding, isIRAP
+  // sampled independently from their real-reachable sets.
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    const auto& shape     = allShapes[rng.get( 0, (unsigned)allShapes.size() - 1 )];
+    const int   w         = std::get<0>( shape );
+    const int   h         = std::get<1>( shape );
+    const ComponentID compID = std::get<2>( shape );
+    const int  scale      = rng.getOneOf( quantScales );
+    const int  iQBits     = (int)rng.get( 13, 30 );
+    const bool canLfnst   = std::min( w, h ) >= 4;
+    const int  lfnstIdx   = canLfnst ? (int)rng.get( 0, 2 ) : 0;
+    const bool signHiding = rng.get( 0, 1 ) != 0;
+    const bool isIRAP     = rng.get( 0, 1 ) != 0;
+
+    std::vector<TCoeff> coeff( (size_t)w * h );
+    std::generate( coeff.begin(), coeff.end(), coeffGen );
+
+    passed = run_one( w, h, compID, lfnstIdx, scale, iQBits, isIRAP, signHiding, TCoeff( 8 ), coeff, "random" ) &&
+             passed;
+  }
+
+  // Directed cases over a representative subset of shapes, using a real
+  // scale so the extremes always reach the entropy clip and vqmovn_s32
+  // narrowing-saturation path.
+  static const std::vector<std::tuple<int, int, ComponentID>> directedShapes{
+      { 4, 4, COMP_Y },  { 8, 8, COMP_Y },   { 16, 16, COMP_Y }, { 32, 32, COMP_Y },
+      { 8, 4, COMP_Y },  { 4, 8, COMP_Y },   { 1, 16, COMP_Y },  { 16, 1, COMP_Y },
+      { 2, 4, COMP_Cb }, { 4, 2, COMP_Cb },  { 2, 2, COMP_Cb },  { 8, 2, COMP_Cb },
+  };
+  for( auto& shape : directedShapes )
+  {
+    const int   w         = std::get<0>( shape );
+    const int   h         = std::get<1>( shape );
+    const ComponentID compID = std::get<2>( shape );
+    for( int iQBits : { 13, 21, 30 } )
+    {
+      for( bool signHiding : { false, true } )
+      {
+        for( bool isIRAP : { false, true } )
+        {
+          const int maxPos = maxScanPosFor( w, h, compID, 0 );
+
+          // all-zero
+          {
+            std::vector<TCoeff> coeff( (size_t)w * h, TCoeff( 0 ) );
+            passed = run_one( w, h, compID, 0, quantScales.back(), iQBits, isIRAP, signHiding, TCoeff( 8 ), coeff,
+                              "all-zero" ) &&
+                     passed;
+          }
+
+          // extremes, all positions, both signs; and a distinguishable
+          // alternating-small pattern, since uniform/extreme buffers can
+          // hide a lane/position mixup that clipping or saturation
+          // coincidentally masks.
+          for( TCoeff extreme : { TCoeff( 32767 ), TCoeff( -32768 ) } )
+          {
+            std::vector<TCoeff> coeff( (size_t)w * h, extreme );
+            passed =
+                run_one( w, h, compID, 0, quantScales.back(), iQBits, isIRAP, signHiding, TCoeff( 8 ), coeff,
+                        "all-extreme " + std::to_string( extreme ) ) &&
+                passed;
+          }
+          {
+            std::vector<TCoeff> coeff( (size_t)w * h );
+            for( size_t i = 0; i < coeff.size(); i++ )
+              coeff[i] = TCoeff( ( i % 3 == 0 ) ? 0 : ( i & 1 ) ? -TCoeff( 100 + i ) : TCoeff( 100 + i ) );
+            passed = run_one( w, h, compID, 0, quantScales.back(), iQBits, isIRAP, signHiding, TCoeff( 8 ), coeff,
+                              "distinguishable-small" ) &&
+                     passed;
+          }
+
+          // last non-zero at 0, the shape's own max, and (for shapes
+          // with more than one CG) the group boundary, using this shape's
+          // own group size rather than a hardcoded 15 so narrow shapes
+          // like 2x4/4x2 (4-coefficient CGs) are covered too.
+          std::vector<int> positions{ 0, maxPos };
+          {
+            TransformUnit      tuTmp( makeTU( w, h, compID, 0 ) );
+            CoeffCodingContext cctxTmp( tuTmp, compID, false );
+            const int          groupSize = 1 << cctxTmp.log2CGSize();
+            if( groupSize - 1 < maxPos )
+              positions.push_back( groupSize - 1 );
+            if( groupSize <= maxPos )
+              positions.push_back( groupSize );
+          }
+          for( int p : positions )
+          {
+            std::vector<TCoeff> coeff( (size_t)w * h, TCoeff( 0 ) );
+            TransformUnit       tu( makeTU( w, h, compID, 0 ) );
+            CoeffCodingContext   cctx( tu, compID, signHiding );
+            coeff[cctx.blockPos( p )] = TCoeff( 12345 );
+            passed = run_one( w, h, compID, 0, quantScales.back(), iQBits, isIRAP, signHiding, TCoeff( 8 ), coeff,
+                              "last-nonzero pos=" + std::to_string( p ) ) &&
+                     passed;
+          }
+        }
+      }
+    }
+  }
+
+  // CG threshold-skip: fill the top CG(s) with coefficients at/under
+  // useThres (same operation order as QuantCore, narrowing to TCoeff before
+  // the division) so they're skipped, then stop at the next CG; also an
+  // isolated per-row check (only the skip-candidate CG's last row exceeds
+  // useThres) and the useThres<=0 case (int32 truncation of thres at high
+  // iQBits) on an active multi-CG shape, where the correct behaviour is
+  // zero skips: the first (highest) CG holds the last real non-zero
+  // coefficient, so it's never below a <=0 threshold. Covers both a small
+  // (8x8) and a large (32x32, several skipped groups) shape, and both
+  // signHiding states.
+  for( int w : { 8, 32 } )
+  {
+    const int h = w, compID_i = COMP_Y;
+    for( int iQBits : { 13, 21, 28 } )
+    {
+      for( TCoeff thrVal : { TCoeff( 8 ), TCoeff( 0 ), TCoeff( 1 ), TCoeff( 16 ) } )
+      {
+        for( bool signHiding : { false, true } )
+        {
+          const int scale        = 26214;
+          const TCoeff thres      = iQBits ? TCoeff( ( int64_t( thrVal ) << ( iQBits - 1 ) ) )
+                                            : TCoeff( ( int64_t( thrVal >> 1 ) << iQBits ) );
+          const TCoeff useThres   = thres / ( scale << 2 );
+
+          TransformUnit       tu( makeTU( w, h, COMP_Y, 0 ) );
+          CoeffCodingContext   cctx( tu, COMP_Y, signHiding );
+          const int            groupSize = 1 << cctx.log2CGSize();
+
+          // Top two CGs at/under useThres (or, if useThres<=0, just small
+          // values, to confirm zero CGs get skipped in that case), then a
+          // real coefficient in the third CG from the top.
+          std::vector<TCoeff> coeff( (size_t)w * h, TCoeff( 0 ) );
+          const int maxPos = maxScanPosFor( w, h, COMP_Y, 0 );
+          const int topCG  = maxPos >> cctx.log2CGSize();
+          TCoeff fillVal   = useThres > 0 ? useThres : TCoeff( 1 );
+          if( topCG >= 1 )
+            for( int n = 0; n < groupSize; n++ )
+              coeff[cctx.blockPos( ( topCG << cctx.log2CGSize() ) + n )] = fillVal;
+          if( topCG >= 2 )
+            coeff[cctx.blockPos( ( ( topCG - 1 ) << cctx.log2CGSize() ) )] = fillVal;
+          if( topCG >= 2 )
+            coeff[cctx.blockPos( ( ( topCG - 2 ) << cctx.log2CGSize() ) )] = TCoeff( 12345 );
+
+          passed = run_one( w, h, ComponentID( compID_i ), 0, scale, iQBits, false, signHiding, thrVal, coeff,
+                            "threshold-skip useThres=" + std::to_string( useThres ) ) &&
+                   passed;
+
+          // per-row isolated: only the last row of the top CG exceeds
+          // useThres, forcing that specific row's SIMD load to be checked.
+          if( topCG >= 1 && useThres > 0 )
+          {
+            std::vector<TCoeff> coeffRow( (size_t)w * h, TCoeff( 0 ) );
+            coeffRow[cctx.blockPos( ( topCG << cctx.log2CGSize() ) + groupSize - 1 )] = TCoeff( useThres + 1 );
+            passed = run_one( w, h, COMP_Y, 0, scale, iQBits, false, signHiding, thrVal, coeffRow,
+                              "threshold-skip-row" ) &&
+                     passed;
+          }
+        }
+      }
+    }
+  }
+
+  // LFNST: square 4x4/8x8 forced to scan pos<=7; rectangular (4x8/8x4)
+  // and 16x16 get a full CG (pos<=15) with no override.
+  {
+    struct LfnstCase { int w, h, pos; };
+    static const std::vector<LfnstCase> lfnstCases{
+        { 4, 4, 7 }, { 8, 8, 7 }, { 4, 8, 14 }, { 8, 4, 14 }, { 4, 8, 15 }, { 8, 4, 15 }, { 16, 16, 15 },
+    };
+    for( auto& lc : lfnstCases )
+    {
+      for( int lfnstIdx : { 1, 2 } )
+      {
+        for( bool signHiding : { false, true } )
+        {
+          std::vector<TCoeff> coeff( (size_t)lc.w * lc.h, TCoeff( 0 ) );
+          TransformUnit        tu( makeTU( lc.w, lc.h, COMP_Y, lfnstIdx ) );
+          CoeffCodingContext    cctx( tu, COMP_Y, signHiding );
+          coeff[cctx.blockPos( lc.pos )] = TCoeff( 777 );
+          passed = run_one( lc.w, lc.h, COMP_Y, lfnstIdx, 26214, 21, false, signHiding, TCoeff( 8 ), coeff,
+                            "lfnst pos=" + std::to_string( lc.pos ) ) &&
+                   passed;
+        }
+      }
+    }
+  }
+
+  return passed;
+}
+
 static bool test_Quant()
 {
   Quant ref( /*other=*/nullptr, /*useScalingLists=*/false, /*enableOpt=*/false );
@@ -4164,9 +6761,313 @@ static bool test_Quant()
   unsigned num_cases = NUM_CASES;
   bool     passed    = check_needRdoq( &ref, &opt, num_cases );
   passed             = check_dequant( &ref, &opt, num_cases ) && passed;
+  passed             = check_resDPCM( &ref, &opt, num_cases ) && passed;
+  passed             = check_quant( &ref, &opt, num_cases ) && passed;
   return passed;
 }
 #endif // ENABLE_SIMD_OPT_QUANT
+
+#if ENABLE_SIMD_OPT
+// The CU-tree look-ahead's TPL block coder of N x N blocks: transform, quantization, distortion, bits and reconstruction.
+template<int N, typename G>
+static bool check_tplCodeBlock( TplCodeBlockFn opt, unsigned num_cases, const G& residualGen )
+{
+  const int maxVal = 1023;
+  InputGenerator<Pel> pelGen( 10, /*is_signed=*/false );
+  bool passed = true;
+
+  constexpr int STRIDE = 2 * N;
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    Pel org[N * STRIDE], pred[N * N], reconRef[N * STRIDE], reconOpt[N * STRIDE];
+    for( int i = 0; i < N * N; i++ )
+    {
+      pred[i] = pelGen();
+      org[( i / N ) * STRIDE + i % N] = Pel( Clip3( 0, maxVal, pred[i] + residualGen() ) );
+    }
+    // steps from QP -12 to 63 at 10 bits, as CuTree's BlockCoder makes them
+    const double step = N * std::pow( 2.0, ( rand() % 76 - 16 ) / 6.0 ) * 4 / 2;
+    const TplQuant quant = { int32_t( std::lround( 65536.0 / step ) ), ( rand() & 1 ) ? 21845 : 10923, int32_t( std::lround( 16.0 * step ) ) };
+    const bool withRecon = rand() & 1;
+
+    int64_t distRef = 0, distOpt = 0;
+    int bitsRef = 0, bitsOpt = 0;
+    tplCodeBlockCore<N>( org, STRIDE, pred, withRecon ? reconRef : nullptr, STRIDE, quant, maxVal, distRef, bitsRef );
+    opt                ( org, STRIDE, pred, withRecon ? reconOpt : nullptr, STRIDE, quant, maxVal, distOpt, bitsOpt );
+
+    std::ostringstream ctx;
+    ctx << "tplCodeBlock" << N << " " << residualGen.input_type() << " step=" << step << " case=" << n;
+    passed = compare_value( ctx.str() + " dist", distRef, distOpt ) && passed;
+    passed = compare_value( ctx.str() + " bits", bitsRef, bitsOpt ) && passed;
+    if( withRecon )
+    {
+      passed = compare_values_2d( ctx.str() + " recon", reconRef, reconOpt, N, N, STRIDE ) && passed;
+    }
+  }
+  return passed;
+}
+
+// The CU-tree look-ahead's bilinear motion compensation of an N x N analysis block.
+template<int N>
+static bool check_tplPredBlock( TplPredBlockFn opt, unsigned num_cases )
+{
+  InputGenerator<Pel> pelGen( 10, /*is_signed=*/false );
+  MinMaxGenerator<Pel> extremeGen( 10, /*is_signed=*/false );
+  bool passed = true;
+
+  constexpr int STRIDE = N + 16;
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    Pel src[( N + 1 ) * STRIDE], dstRef[N * N], dstOpt[N * N];
+    for( int i = 0; i < ( N + 1 ) * STRIDE; i++ )
+    {
+      src[i] = ( n & 1 ) ? extremeGen() : pelGen();
+    }
+    const int fx = rand() & 15, fy = rand() & 15;
+    tplPredBlockCore<N>( src, STRIDE, fx, fy, dstRef );
+    opt                ( src, STRIDE, fx, fy, dstOpt );
+
+    std::ostringstream ctx;
+    ctx << "tplPredBlock" << N << " fx=" << fx << " fy=" << fy << " case=" << n;
+    passed = compare_values_1d( ctx.str(), dstRef, dstOpt, N * N ) && passed;
+  }
+  return passed;
+}
+
+// The CU-tree look-ahead's 2x2 down-sampling of one row.
+static bool check_tplDownsampleRow( TplDownsampleRowFn opt, unsigned num_cases )
+{
+  InputGenerator<Pel> pelGen( 10, /*is_signed=*/false );
+  bool passed = true;
+  for( unsigned n = 0; n < num_cases; n++ )
+  {
+    const int width = 1 + rand() % 100;
+    std::vector<Pel> src( 2 * 2 * width ), dstRef( width ), dstOpt( width );
+    for( auto& v : src ) v = pelGen();
+    tplDownsampleRowCore( src.data(), 2 * width, dstRef.data(), width );
+    opt                 ( src.data(), 2 * width, dstOpt.data(), width );
+    passed = compare_values_1d( "tplDownsampleRow width=" + std::to_string( width ), dstRef.data(), dstOpt.data(), width ) && passed;
+  }
+  return passed;
+}
+
+static bool test_CuTree()
+{
+  CuTree cuTree;
+#if defined( TARGET_SIMD_X86 )
+  cuTree.initCuTree_X86();
+#endif
+  unsigned num_cases = NUM_CASES;
+  bool passed = true;
+  passed = check_tplCodeBlock<8> ( cuTree.m_codeBlock[TPL_BLK_8],  num_cases, InputGenerator<int>( 11 ) ) && passed;
+  passed = check_tplCodeBlock<8> ( cuTree.m_codeBlock[TPL_BLK_8],  num_cases, InputGenerator<int>( 4 ) ) && passed;
+  passed = check_tplCodeBlock<8> ( cuTree.m_codeBlock[TPL_BLK_8],  num_cases, MinMaxGenerator<int>( 11 ) ) && passed;
+  passed = check_tplCodeBlock<16>( cuTree.m_codeBlock[TPL_BLK_16], num_cases, InputGenerator<int>( 11 ) ) && passed;
+  passed = check_tplCodeBlock<16>( cuTree.m_codeBlock[TPL_BLK_16], num_cases, InputGenerator<int>( 4 ) ) && passed;
+  passed = check_tplCodeBlock<16>( cuTree.m_codeBlock[TPL_BLK_16], num_cases, MinMaxGenerator<int>( 11 ) ) && passed;
+  passed = check_tplPredBlock<8> ( cuTree.m_predBlock[TPL_BLK_8],  num_cases ) && passed;
+  passed = check_tplPredBlock<16>( cuTree.m_predBlock[TPL_BLK_16], num_cases ) && passed;
+  passed = check_tplDownsampleRow( cuTree.m_downsampleRow, num_cases ) && passed;
+  return passed;
+}
+
+// BvSearchOps::containsMv on block vector lists of up to 2 * IBC_NUM_CANDIDATES entries with few distinct values, so
+// that most keys are found, at varying positions; also keys that equal a list entry in one component only.
+static bool test_BvSearchOps()
+{
+  BvSearchOps ref( /*enableOpt=*/false );
+  BvSearchOps opt( /*enableOpt=*/true );
+
+  printf( "Testing BvSearchOps::containsMv\n" );
+  DimensionGenerator rng;
+  std::vector<Mv> list( 2 * IBC_NUM_CANDIDATES );
+
+  for( unsigned i = 0; i < 10 * NUM_CASES; i++ )
+  {
+    const int range = rng.get( 1, 8 );
+    for( Mv& mv : list )
+    {
+      mv = Mv( int( rng.get( 0, 2 * range ) ) - range, int( rng.get( 0, 2 * range ) ) - range );
+    }
+    const unsigned n     = rng.get( 0, unsigned( list.size() ) );
+    const Mv       entry = list[rng.get( 0, unsigned( list.size() ) - 1 )];
+    for( const Mv& key : { entry, Mv( entry.hor, entry.ver + 1 ), Mv( entry.hor + 1, entry.ver ) } )
+    {
+      std::ostringstream sstm;
+      sstm << "containsMv n=" << n << " key=(" << key.hor << "," << key.ver << ")";
+      if( !compare_value( sstm.str(), ref.containsMv( list.data(), n, key ), opt.containsMv( list.data(), n, key ) ) )
+      {
+        return false;
+      }
+    }
+  }
+
+  // the chroma cost of the candidates: block widths of 1 to 40 (2 to 32 in the encoder), samples of up to 15 bits
+  printf( "Testing BvSearchOps::sumAbsDiffShifted\n" );
+  InputGenerator<Pel> pixels10{ 10, /*is_signed=*/false };
+  MinMaxGenerator<Pel> extremes{ 15, /*is_signed=*/false };
+  for( unsigned i = 0; i < NUM_CASES; i++ )
+  {
+    const int width  = i % 2 ? 1 << rng.get( 1, 5 ) : rng.get( 1, 40 );
+    const int height = rng.get( 1, 32 );
+    const int stride = width + rng.get( 0, 8 );
+    const int shift  = rng.get( 0, 4 );
+    std::vector<Pel> org( stride * height ), cur( stride * height );
+    if( i % 3 == 2 )
+    {
+      std::generate( org.begin(), org.end(), extremes );
+      std::generate( cur.begin(), cur.end(), extremes );
+    }
+    else
+    {
+      std::generate( org.begin(), org.end(), pixels10 );
+      std::generate( cur.begin(), cur.end(), pixels10 );
+    }
+
+    std::ostringstream sstm;
+    sstm << "sumAbsDiffShifted " << width << "x" << height << " stride=" << stride << " shift=" << shift;
+    if( !compare_value( sstm.str(), ref.sumAbsDiffShifted( org.data(), stride, cur.data(), stride, width, height, shift ),
+                                    opt.sumAbsDiffShifted( org.data(), stride, cur.data(), stride, width, height, shift ) ) )
+    {
+      return false;
+    }
+  }
+  return true;
+}
+#endif // ENABLE_SIMD_OPT
+
+// CuTree::selectRefs: the references the CU tree analyses a picture with are the first entries of the encoder's lists,
+// taken from the pictures still available (MAX_INT: no reference); CuTree::isCodedAsIdr: the IDR pictures.
+static bool test_CuTreeRefs()
+{
+  struct Case
+  {
+    const char*          name;
+    GOPEntry             gopEntry;
+    int                  poc, codingNum;
+    CuTree::PocCodingNum idr, irap;   // the IDR coded last before the picture, the IRAP coded last with a lower POC
+    int                  lastPoc;     // the highest POC received
+    bool                 flush;
+    std::map<int, int>   cached;      // POC -> coding number of the cached pictures
+    bool                 ready;
+    int                  ref0, ref1;
+  };
+  const GOPEntry b( 'B', 0, 0, 0.0, 0.0, 0.0, 1, 2, { 8, 40 }, 2, { -24, 8 } );   // POC 40: L0 32, 0; L1 64, 32
+  const GOPEntry p( 'P', 0, 0, 0.0, 0.0, 0.0, 1, 1, { 16, 8 }, 0, { 16, 8 } );     // POC 56: 40, 48
+  const CuTree::PocCodingNum none;
+  const Case cases[] = {
+    // the heads of the GOP entry's lists are usable
+    { "template", b, 40, 40, none, { 32, 32 }, 95, false, { { 32, 32 }, { 64, 33 } }, true, 32, 64 },
+    // idr_no_radl: the IDR at 64 is coded after the picture; L1 goes on to 32, the same as L0 (uni-prediction)
+    { "idr_no_radl", b, 40, 34, none, { 32, 32 }, 95, false, { { 32, 32 }, { 64, 36 } }, true, 32, MAX_INT },
+    // refresh idr: a RADL picture of the IDR at 64 cannot use 32 or 0, coded before the IDR; L0 takes L1's head
+    { "RADL", b, 40, 66, { 64, 64 }, { 32, 32 }, 95, false, { { 32, 32 }, { 64, 64 } }, true, 64, MAX_INT },
+    // a trailing picture of the CRA at 48 cannot use the CRA's leading picture 40: the inactive entry 48 is used
+    { "trailing", p, 56, 70, none, { 48, 60 }, 95, false, { { 40, 66 }, { 48, 60 } }, true, 48, MAX_INT },
+    // a reference past the last picture received: wait, or at the end of the sequence missing and the scan goes on
+    { "not arrived", b, 40, 40, none, { 32, 32 }, 60, false, { { 32, 32 } }, false, 0, 0 },
+    { "end of sequence", b, 40, 40, none, { 32, 32 }, 60, true, { { 32, 32 } }, true, 32, MAX_INT },
+  };
+  bool passed = true;
+  for( const Case& c : cases )
+  {
+    const CuTree::RefContext ctx = { c.poc, c.codingNum, c.idr, c.irap, c.lastPoc, c.flush };
+    auto codingNumOf = [&c]( int poc )
+    {
+      auto it = c.cached.find( poc );
+      return it == c.cached.end() ? -1 : it->second;
+    };
+    int refPoc[2] = { 0, 0 };
+    const bool ready = CuTree::selectRefs( c.gopEntry, ctx, codingNumOf, refPoc );
+    if( ready != c.ready || ( ready && ( refPoc[0] != c.ref0 || refPoc[1] != c.ref1 ) ) )
+    {
+      printf( "CuTreeRefs %s: ready %d refs %d %d, expected %d %d %d\n", c.name, ready, refPoc[0], refPoc[1], c.ready,
+              c.ref0, c.ref1 );
+      passed = false;
+    }
+  }
+
+  // IRAP pictures in POC order: CRA without POC0IDR (the first IRAP is an IDR, then CRAs), an IDR at POC 0 followed by
+  // another IDR (no IDR above POC 0 yet), CRA with POC0IDR, refresh idr
+  struct IdrCase
+  {
+    const char* name;
+    bool        cra, poc0idr;
+    int         pocs[3];
+    bool        idr[3];
+  };
+  const IdrCase idrCases[] = {
+    { "CRA", true, false, { 32, 64, 96 }, { true, false, false } },
+    { "CRA, IDR at POC 0", true, false, { 0, 64, 128 }, { true, true, false } },
+    { "CRA, POC0IDR", true, true, { 0, 32, 64 }, { true, false, false } },
+    { "IDR", false, false, { 32, 64, 96 }, { true, true, true } },
+  };
+  for( const IdrCase& c : idrCases )
+  {
+    bool idrAbove0 = false;
+    for( int i = 0; i < 3; i++ )
+    {
+      if( CuTree::isCodedAsIdr( true, c.pocs[i], c.cra, c.poc0idr, idrAbove0 ) != c.idr[i] )
+      {
+        printf( "CuTreeRefs isCodedAsIdr %s: POC %d, expected %d\n", c.name, c.pocs[i], c.idr[i] );
+        passed = false;
+      }
+    }
+  }
+  return passed;
+}
+
+// Slice::setDecodingRefreshMarking at a CRA with a pending marking: at the first CRA after an IDR that is not at POC 0
+// (POC0IDR 0: IDR at 31, CRA at 63, pocCRA still 0) the IDR stays a reference for the CRA's leading pictures; at the
+// next CRA (95) the previous CRA (63) stays and the IDR goes.
+static bool test_RefreshMarking()
+{
+  Picture pics[4];
+  PicList picList;
+  const int pocs[4] = { 0, 31, 63, 95 };
+  for( int i = 0; i < 4; i++ )
+  {
+    pics[i].poc = pocs[i];
+    picList.push_back( &pics[i] );
+  }
+  Slice slice;
+  slice.nalUnitType        = VVENC_NAL_UNIT_CODED_SLICE_CRA;
+  slice.associatedIRAPType = VVENC_NAL_UNIT_CODED_SLICE_CRA;
+  slice.lastIDR            = 31;
+
+  struct Case { int poc, pocCRA; bool referenced[4]; };
+  const Case cases[] = {
+    { 63, 0,  { false, true,  true, false } },  // first CRA: keeps the IDR (31), not POC 0
+    { 95, 63, { false, false, true, true } },   // second CRA: keeps the previous CRA (63)
+  };
+  bool passed = true;
+  for( const Case& c : cases )
+  {
+    for( Picture& pic : pics )
+    {
+      pic.isReferenced = true;
+    }
+    slice.poc       = c.poc;
+    int  pocCRA     = c.pocCRA;
+    bool pending    = true;
+    slice.setDecodingRefreshMarking( pocCRA, pending, picList );
+    for( int i = 0; i < 4; i++ )
+    {
+      if( pics[i].isReferenced != c.referenced[i] )
+      {
+        printf( "RefreshMarking: CRA %d, POC %d referenced %d, expected %d\n", c.poc, pocs[i], pics[i].isReferenced,
+                c.referenced[i] );
+        passed = false;
+      }
+    }
+    if( pocCRA != c.poc || !pending )
+    {
+      printf( "RefreshMarking: CRA %d: pocCRA %d pending %d, expected %d 1\n", c.poc, pocCRA, pending, c.poc );
+      passed = false;
+    }
+  }
+  return passed;
+}
 
 struct UnitTestEntry
 {
@@ -4184,6 +7085,7 @@ static const UnitTestEntry test_suites[] = {
 #endif
 #if ENABLE_SIMD_TRAFO
     { "TCoeffOps", test_TCoeffOps },
+    { "TrQuant", test_TrQuant },
 #endif
 #if ENABLE_SIMD_OPT_MCTF
     { "MCTF", test_MCTF },
@@ -4212,10 +7114,17 @@ static const UnitTestEntry test_suites[] = {
 #if ENABLE_SIMD_DBLF
     { "LoopFilterPandQ", test_LoopFilterPandQ },
 #endif
-#if ENABLE_SIMD_OPT_FGA
-    { "FGAnalyzer", test_FGAnalyzer },
-    { "MorphDilation", test_MorphDilation },
+#if ENABLE_SIMD_OPT
+    { "BvSearch", test_BvSearchOps },
 #endif
+#if ENABLE_SIMD_OPT_FGA
+    { "FGAnalyzerKernels", test_FGAnalyzerKernels },
+#endif
+#if ENABLE_SIMD_OPT
+    { "CuTree", test_CuTree },
+#endif
+    { "CuTreeRefs", test_CuTreeRefs },
+    { "RefreshMarking", test_RefreshMarking },
 };
 
 struct UnitTestArgs
@@ -4283,6 +7192,7 @@ int main( int argc, char* argv[] )
     std::cout << args.simd << " is not supported!\n\n";
     exit( EXIT_FAILURE );
   }
+  g_simdExtension = simd;
 
   srand( args.seed );
   std::cout << "Running unit tests with seed=" << args.seed << " SIMD=" << simd << ".\n\n";

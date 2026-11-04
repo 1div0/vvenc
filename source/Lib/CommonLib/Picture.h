@@ -148,8 +148,10 @@ struct Picture : public UnitArea
   void releasePrevBuffers();
   void releaseSharedBuffers();
 
-  void createTempBuffers( unsigned _maxCUSize );
-  void destroyTempBuffers();
+  // The reconstruction and the motion field are needed from the start of the picture's encoding
+  // until the picture is released, not while it waits in the GOP queue.
+  void createEncodingBuffers();
+  void releaseEncodingBuffers();
 
   void extendPicBorder();
   void finalInit( const VPS& vps, const SPS& sps, const PPS& pps, PicHeader* picHeader, XUCache& unitCache, std::mutex* mutex, APS** alfAps );
@@ -174,9 +176,6 @@ struct Picture : public UnitArea
   const CPelUnitBuf getRecoBuf()                                    const { return getPicBuf(        PIC_RECONSTRUCTION); }
          int        getRecoBufStride(const ComponentID compID)      const { return m_picBufs[PIC_RECONSTRUCTION].bufs[compID].stride; }
   const  Pel*       getRecoBufPtr   (const ComponentID compID)      const { return m_picBufs[PIC_RECONSTRUCTION].bufs[compID].buf; }
-
-         PelUnitBuf getSaoBuf()                                           { return getPicBuf(        PIC_SAO_TEMP); }
-  const CPelUnitBuf getSaoBuf()                                     const { return getPicBuf(        PIC_SAO_TEMP); }
 
         PelStorage& getFilteredOrigBuffer()                               { return *m_sharedBufs[       PIC_FILT_ORIGINAL]; }
          PelUnitBuf getFiltOrigBuf()                                      { return getSharedBuf(        PIC_FILT_ORIGINAL); }
@@ -260,6 +259,7 @@ public:
   std::mutex                    wppMutex;
   int                           picInitialQP;
   double                        picInitialLambda;
+  double                        picQPFraction; // fractional part of the picture QP with a fractional --qp, applied by QPA
   int16_t                       picMemorySTA;
   PicVisAct                     picVA;
   double                        psnr[MAX_NUM_COMP];
@@ -280,7 +280,7 @@ public:
   int                           useQtbttSpeedUpMode;
   int                           actualHeadBits;
   int                           actualTotalBits;
-  EncRCPic*                     encRCPic;
+  std::shared_ptr<EncRCPic>     encRCPic;
   PicApsGlobal*                 picApsGlobal;
   PicApsGlobal*                 refApsGlobal;
 

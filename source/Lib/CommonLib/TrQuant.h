@@ -68,14 +68,17 @@ typedef void InvTrans(const TCoeff*, TCoeff*, int, int, int, int, const TCoeff, 
 // ====================================================================================================================
 // Class definition
 // ====================================================================================================================
-typedef std::pair<int, bool> TrMode;
+typedef std::pair<int, bool> TrMode;   // a transform type (mtsIdx) and whether to test it
 typedef std::pair<int, int>  TrCost;
+// Fixed-capacity lists, because a search builds them for every block: the transform types to try and their costs.
+typedef static_vector<TrMode, NUM_TRAFO_MODES_MTS> TrModeList;
+typedef static_vector<TrCost, NUM_TRAFO_MODES_MTS> TrCostList;
 
 /// transform and quantization class
 class TrQuant
 {
 public:
-  TrQuant();
+  explicit TrQuant( bool enableOpt = true );
   ~TrQuant();
 
   // initialize class
@@ -91,7 +94,7 @@ public:
 public:
   void invTransformNxN    ( TransformUnit& tu, const ComponentID compID, PelBuf& pResi, const QpParam& cQPs);
   void transformNxN       ( TransformUnit& tu, const ComponentID compID, const QpParam& cQP, TCoeff &uiAbsSum, const Ctx& ctx, const bool loadTr = false);
-  void checktransformsNxN ( TransformUnit& tu, std::vector<TrMode> *trModes, const int maxCand, const ComponentID compID = COMP_Y);
+  void checktransformsNxN ( TransformUnit& tu, TrModeList *trModes, const int maxCand, const ComponentID compID = COMP_Y);
 
   void                        invTransformICT     ( const TransformUnit& tu, PelBuf& resCb, PelBuf& resCr );
   std::pair<int64_t,int64_t>  fwdTransformICT     ( const TransformUnit& tu, const PelBuf& resCb, const PelBuf& resCr, PelBuf& resC1, PelBuf& resC2, int jointCbCr = -1 );
@@ -103,6 +106,11 @@ public:
   void   scaleLambda ( const double scale)                    { m_quant->scaleLambda(scale);}
 
   DepQuant* getQuant ()                                       { return m_quant; }
+
+  // joint Cb-Cr residual transforms, indexed by the ICT mode -3..3 (public for the unit test)
+  static const int maxAbsIctMode = 3;
+  void                      (**m_invICT)(PelBuf&,PelBuf&);
+  std::pair<int64_t,int64_t>(**m_fwdICT)(const PelBuf&,const PelBuf&,PelBuf&,PelBuf&);
 
 protected:
   TCoeff*   m_plTempCoeff;
@@ -117,11 +125,8 @@ private:
   TCoeff    m_tempOutMatrix[48];
   TCoeff   *m_mtsCoeffs[NUM_TRAFO_MODES_MTS];
 
-  static const int maxAbsIctMode = 3;
   void                      (*m_invICTMem[1+2*maxAbsIctMode])(PelBuf&,PelBuf&);
   std::pair<int64_t,int64_t>(*m_fwdICTMem[1+2*maxAbsIctMode])(const PelBuf&,const PelBuf&,PelBuf&,PelBuf&);
-  void                      (**m_invICT)(PelBuf&,PelBuf&);
-  std::pair<int64_t,int64_t>(**m_fwdICT)(const PelBuf&,const PelBuf&,PelBuf&,PelBuf&);
 
   void (*m_fwdLfnstNxN)( int* src, int* dst, const uint32_t mode, const uint32_t index, const uint32_t size, int zeroOutSize );
   void (*m_invLfnstNxN)( int* src, int* dst, const uint32_t mode, const uint32_t index, const uint32_t size, int zeroOutSize );

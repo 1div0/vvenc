@@ -68,7 +68,6 @@ enum PictureType
   PIC_FILT_ORIGINAL,
   PIC_PREDICTION,
   PIC_RESIDUAL,
-  PIC_SAO_TEMP,
   NUM_PIC_TYPES,
 };
 
@@ -111,8 +110,20 @@ public:
   void rebindPicBufs();
   void createCoeffs();
   void destroyCoeffs();
+  void createMotionBuf();
+  void destroyMotionBuf();
+  // Other pictures read the motion of a picture only for temporal motion vector prediction, on an 8x8
+  // grid (see CU::getColocatedMVP). When that prediction is enabled, each picture keeps its motion on
+  // that grid in a colocated motion field, which the CTU tasks fill (CS::setColocatedMotionCTU), so that
+  // the full motion field can be freed as soon as the picture is encoded.
+  void createColocatedMotionBuf();
+  void destroyFullMotionBuf()        { delete[] m_motionBuf; m_motionBuf = nullptr; }
+  bool hasColocatedMotionBuf() const { return m_colocatedMotion != nullptr; }
+  MotionInfo&       colocatedMotionInfo   ( const Position& pos );
+  const MotionInfo& getColocatedMotionInfo( const Position& pos ) const;
 
   void allocateVectorsAtPicLevel();
+  void releaseVectorsAtPicLevel();
 
   // ---------------------------------------------------------------------------
   // global accessors
@@ -156,7 +167,7 @@ public:
   Distortion  interHad;
 
   void initStructData  ( const int QP = MAX_INT, const bool skipMotBuf = true, const UnitArea* area = nullptr );
-  void initSubStructure(      CodingStructure& cs, const ChannelType chType, const UnitArea& subArea, const bool isTuEnc, PelStorage* pOrgBuffer = nullptr, PelStorage* pFiltOrgBuffer = nullptr);
+  void initSubStructure(      CodingStructure& cs, const ChannelType chType, const UnitArea& subArea, const bool isTuEnc, PelStorage* pOrgBuffer = nullptr );
   void compactResize   ( const UnitArea& area );
 
   void copyStructure   (const CodingStructure& cs, const ChannelType chType, const TreeType treeType, const bool copyTUs = false, const bool copyRecoBuffer = false);
@@ -199,9 +210,7 @@ private:
   PelStorage  m_pred;
   PelStorage  m_resi;
   PelStorage  m_reco;
-  PelStorage  m_rspreco;
   PelStorage* m_org;
-  PelStorage* m_filtorg;
 
   TCoeffSig*  m_coeffs [MAX_NUM_COMP];
   int         m_offsets[MAX_NUM_COMP];
@@ -210,6 +219,8 @@ private:
   int               m_dmvrMvCacheOffset;
 
   MotionInfo*       m_motionBuf;
+  MotionInfo*       m_colocatedMotion;        ///< motion on the temporal prediction grid, see createColocatedMotionBuf
+  int               m_colocatedMotionStride;
 
   LoopFilterParam*  m_lfParam[NUM_EDGE_DIR];
 
@@ -271,13 +282,7 @@ public:
          PelUnitBuf   getOrgBuf(const UnitArea& unit)           { return getBuf(unit, PIC_ORIGINAL); }
   const CPelUnitBuf   getOrgBuf(const UnitArea& unit)     const { return getBuf(unit, PIC_ORIGINAL); }
 
-         PelBuf       getFiltOrgBuf(const CompArea& blk)        { return getBuf(blk,  PIC_FILT_ORIGINAL); }
-  const CPelBuf       getFiltOrgBuf(const CompArea& blk)  const { return getBuf(blk,  PIC_FILT_ORIGINAL); }
-
          PelUnitBuf&  getRecoBufRef()                           { return m_reco; }
-
-         PelBuf&      getFiltOrgBuf()                           { return m_filtorg->Y(); }
-  const CPelBuf       getFiltOrgBuf()                     const { return m_filtorg->Y(); }
 
          PelBuf       getOrgBuf(const ComponentID compID)       { return m_org->get(compID); }
   const CPelBuf       getOrgBuf(const ComponentID compID) const { return m_org->get(compID); }

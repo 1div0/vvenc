@@ -55,6 +55,9 @@ VVEncCfg::VVEncCfg()
   , m_rateCap ( false )
   , m_bimCtuSize( 64 )
   , m_MaxQT { 128, 128, 128 }
+  , m_cuTreeScale( 0.0 )
+  , m_QPFraction( 0.0 )
+  , m_fgaStrength( 0.0 )
 {
   m_fg.m_fgcSEIEnabled = false;
   m_fg.m_fgcSEICompModelPresent[0] = false;
@@ -87,12 +90,15 @@ void VVEncCfg::xInitCfgMembers()
   m_log2GopSize         = floorLog2( m_GOPSize );
   m_maxTLayer           = m_picReordering && m_GOPSize > 1 ? vvenc::ceilLog2( m_GOPSize ) : 0;
   m_bimCtuSize          = m_CTUSize;
+  m_QPFraction          = m_QPFractionVal / 256.0;
+  m_fgaStrength         = m_fgaStrengthVal / 64.0;
   m_MaxQT[0]            =
   m_MaxQT[1]            = 
   m_MaxQT[2]            = m_CTUSize;
   m_rateCap             = m_RCMaxBitrate > 0 && m_RCMaxBitrate < INT32_MAX && m_RCTargetBitrate == 0;
   m_reuseCuResults      = ( m_IntraPeriod > 1 && getMaxTlVal( m_maxMTTDepth ) > 1 ) || m_maxMTTDepthI > ( m_IntraPeriod == 1 ? 1 : 2 );
   m_splitCostThrParamId = getMaxTlVal(m_maxMTTDepth);
+  m_cuTreeScale         = m_cuTreeStrength / 32.0;
 
   m_mergeRdCandQuotaRegular = std::min( NUM_MRG_SATD_CAND, std::max( ( int ) m_maxNumMergeCand - 2, 1 ) );
   //                                        0  1  2  3  4
@@ -117,7 +123,7 @@ void VVEncCfg::xInitCfgMembers()
     m_fg.m_fgcSEICompModelPresent[2] = true;
     m_fg.m_fgcSEICancelFlag = false;
     m_fg.m_fgcSEIPersistenceFlag = true;
-    m_fg.m_fgcSEIModelID = 0;
+    m_fg.m_fgcSEIModelID = this->m_fga == 3 ? 1 : 0;   // --fga 3: the auto-regressive model
     m_fg.m_fgcSEISepColourDescPresentFlag = false;
     m_fg.m_fgcSEIBlendingModeID = 0;
     m_fg.m_fgcSEILog2ScaleFactor = 0;
