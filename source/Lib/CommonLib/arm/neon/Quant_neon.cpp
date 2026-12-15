@@ -63,20 +63,6 @@ POSSIBILITY OF SUCH DAMAGE.
 namespace vvenc
 {
 
-// Local any-lane-set reduction over a u32 all-ones/all-zeros compare
-// mask. vpmaxq_u32 is AArch64-only, so this follows the same
-// #if REAL_TARGET_AARCH64 workaround pattern as the pairwise_add_*
-// helpers in sum_neon.h for armv7.
-static inline bool any_lane_set_u32x4( const uint32x4_t v )
-{
-#if REAL_TARGET_AARCH64
-  return vgetq_lane_u64( vreinterpretq_u64_u32( vpmaxq_u32( v, v ) ), 0 ) != 0;
-#else
-  const uint32x2_t m = vorr_u32( vget_low_u32( v ), vget_high_u32( v ) );
-  return vget_lane_u64( vreinterpret_u64_u32( m ), 0 ) != 0;
-#endif
-}
-
 // Mirrors needRdoqCore (Quant.cpp): a reduction over the coefficient
 // buffer that returns true as soon as any coefficient survives
 // quantization. Real call sites always pass a numCoeff that is a
@@ -448,12 +434,218 @@ static void quantNeon( const TransformUnit tu, const ComponentID compID, const C
   }
 }
 
+// BDPCM residuals (Quant::xFwdResDPCM / xInvResDPCMVer) for blocks a multiple of 4 wide; other widths go to the C
+// versions. The forward residual is a 16-bit wrap-around subtraction, the vertical inverse a 16-bit saturating addition,
+// as in the C versions.
+static void fwdResDPCMNeon( TCoeffSig* coef, const ptrdiff_t stride, const int width, const int height, const bool vertical )
+{
+  if( width & 3 )
+  {
+    Quant::fwdResDPCMCore( coef, stride, width, height, vertical );
+    return;
+  }
+
+  if( !vertical && width == 4 )
+  {
+    // two rows per vector: shifting each 64-bit row left by one coefficient gives its left neighbours, with a zero
+    // shifted in for the first coefficient, which stays
+    int y = 0;
+    for( ; y + 2 <= height; y += 2, coef += 2 * stride )
+    {
+      const int16x4_t row0 = vld1_s16( coef );
+      const int16x4_t row1 = vld1_s16( coef + stride );
+      const int16x8_t cur  = vcombine_s16( row0, row1 );
+      const int16x8_t left = vreinterpretq_s16_u64( vshlq_n_u64( vreinterpretq_u64_s16( cur ), 16 ) );
+      const int16x8_t diff = vsubq_s16( cur, left );
+      vst1_s16( coef, vget_low_s16( diff ) );
+      vst1_s16( coef + stride, vget_high_s16( diff ) );
+    }
+    if( y < height )
+    {
+      const int16x4_t cur  = vld1_s16( coef );
+      const int16x4_t left = vreinterpret_s16_u64( vshl_n_u64( vreinterpret_u64_s16( cur ), 16 ) );
+      vst1_s16( coef, vsub_s16( cur, left ) );
+    }
+  }
+  else if( !vertical )
+  {
+    // per column strip, right to left, so that the coefficients left of a strip are still the originals when it reads
+    // them; the first coefficient of a row has no left neighbour and stays (the first strip shifts a zero in)
+    int x = width;
+    if( width & 4 )
+    {
+      x -= 4;
+      for( int y = 0; y < height; y++ )
+      {
+        TCoeffSig* const p    = coef + y * stride + x;
+        const int16x4_t  cur  = vld1_s16( p );
+        const int16x4_t  left = vld1_s16( p - 1 );
+        vst1_s16( p, vsub_s16( cur, left ) );
+      }
+    }
+    for( x -= 8; x > 0; x -= 8 )
+    {
+      for( int y = 0; y < height; y++ )
+      {
+        TCoeffSig* const p    = coef + y * stride + x;
+        const int16x8_t  cur  = vld1q_s16( p );
+        const int16x8_t  left = vld1q_s16( p - 1 );
+        vst1q_s16( p, vsubq_s16( cur, left ) );
+      }
+    }
+    for( int y = 0; y < height; y++ )
+    {
+      TCoeffSig* const p    = coef + y * stride;
+      const int16x8_t  cur  = vld1q_s16( p );
+      const int16x8_t  left = vextq_s16( vdupq_n_s16( 0 ), cur, 7 );
+      vst1q_s16( p, vsubq_s16( cur, left ) );
+    }
+  }
+  else
+  {
+    // per column strip, top down: each row minus the original row above it
+    int x = 0;
+    for( ; x + 8 <= width; x += 8 )
+    {
+      int16x8_t up = vld1q_s16( coef + x );
+      for( int y = 1; y < height; y++ )
+      {
+        const int16x8_t cur = vld1q_s16( coef + y * stride + x );
+        vst1q_s16( coef + y * stride + x, vsubq_s16( cur, up ) );
+        up = cur;
+      }
+    }
+    if( x < width )
+    {
+      int16x4_t up = vld1_s16( coef + x );
+      for( int y = 1; y < height; y++ )
+      {
+        const int16x4_t cur = vld1_s16( coef + y * stride + x );
+        vst1_s16( coef + y * stride + x, vsub_s16( cur, up ) );
+        up = cur;
+      }
+    }
+  }
+}
+
+static void invResDPCMVerNeon( const TCoeffSig* coef, const ptrdiff_t coefStride, TCoeffSig* dst, const ptrdiff_t dstStride, const int width, const int height )
+{
+  if( width & 3 )
+  {
+    Quant::invResDPCMVerCore( coef, coefStride, dst, dstStride, width, height );
+    return;
+  }
+
+  // per column strip, top down: the running sum of the rows
+  int x = 0;
+  for( ; x + 8 <= width; x += 8 )
+  {
+    int16x8_t sum = vld1q_s16( coef + x );
+    vst1q_s16( dst + x, sum );
+    for( int y = 1; y < height; y++ )
+    {
+      const int16x8_t c = vld1q_s16( coef + y * coefStride + x );
+      sum = vqaddq_s16( sum, c );
+      vst1q_s16( dst + y * dstStride + x, sum );
+    }
+  }
+  if( x < width )
+  {
+    int16x4_t sum = vld1_s16( coef + x );
+    vst1_s16( dst + x, sum );
+    for( int y = 1; y < height; y++ )
+    {
+      const int16x4_t c = vld1_s16( coef + y * coefStride + x );
+      sum = vqadd_s16( sum, c );
+      vst1_s16( dst + y * dstStride + x, sum );
+    }
+  }
+}
+
+// Quant::xFindFirstPos (moved from DepQuant) with the control flow of the x86 kernel: whole 4x4 subblocks from the last one backwards until one holds
+// a coefficient above the threshold, then coefficient by coefficient. A subblock's test is one compare of the largest
+// absolute value of its four rows; vabsq_s32 wraps INT32_MIN like _mm_abs_epi32 and the signed max keeps it the
+// smallest, so the test is true exactly when x86's is.
+static void findFirstPosNeon( int& firstTestPos, const TCoeff* tCoeff, const ScanElement* scan, int width, int log2SbbWidth, int log2SbbHeight,
+                              int defaultTh, bool zeroOutForThres, int zeroOutWidth, int zeroOutHeight )
+{
+  if( firstTestPos >= 16 && log2SbbWidth == 2 && log2SbbHeight == 2 )
+  {
+    CHECKD( ( firstTestPos & 15 ) != 15, "xFindFirstPos with 4x4 sub-blocks must start at a sub-block's last position" );
+    const int       sbbSize = 16;
+    const ptrdiff_t stride  = width;
+
+    // move to the start of the current subblock
+    firstTestPos -= sbbSize - 1;
+
+    for( ; firstTestPos >= 0; firstTestPos -= sbbSize )
+    {
+      const ScanElement& sbbStart = scan[firstTestPos];
+      if( zeroOutForThres && ( sbbStart.x >= zeroOutWidth || sbbStart.y >= zeroOutHeight ) )
+      {
+        continue;
+      }
+
+      // the subblock is dense: 4 rows of 4 in raster order
+      const TCoeff*   row  = &tCoeff[sbbStart.idx];
+      const int32x4_t row0 = vld1q_s32( row );
+      const int32x4_t row1 = vld1q_s32( row + stride );
+      const int32x4_t row2 = vld1q_s32( row + 2 * stride );
+      const int32x4_t row3 = vld1q_s32( row + 3 * stride );
+
+      const int32x4_t max01  = vmaxq_s32( vabsq_s32( row0 ), vabsq_s32( row1 ) );
+      const int32x4_t max23  = vmaxq_s32( vabsq_s32( row2 ), vabsq_s32( row3 ) );
+      const int32x4_t maxAbs = vmaxq_s32( max01, max23 );
+      if( horizontal_max_s32x4( maxAbs ) > defaultTh )
+      {
+        break;
+      }
+    }
+
+    if( firstTestPos >= 0 )
+    {
+      // a coefficient was found: back to the end of its subblock for the coefficient-wise search
+      firstTestPos += sbbSize - 1;
+    }
+  }
+
+  for( ; firstTestPos >= 0; firstTestPos-- )
+  {
+    const ScanElement& pos = scan[firstTestPos];
+    if( zeroOutForThres && ( pos.x >= zeroOutWidth || pos.y >= zeroOutHeight ) )
+    {
+      continue;
+    }
+    if( abs( tCoeff[pos.idx] ) > defaultTh )
+    {
+      break;
+    }
+  }
+}
+
+// Quant::xAllZeroLevels4x4: |c| * quantScale against zeroLimit for the 16 coefficients
+static bool allZeroLevels4x4Neon( const TCoeff* src, ptrdiff_t stride, int quantScale, int zeroLimit )
+{
+  const int32x4_t qs  = vdupq_n_s32( quantScale );
+  int32x4_t       mx  = vdupq_n_s32( 0 );
+  for( int r = 0; r < 4; r++, src += stride )
+  {
+    mx = vmaxq_s32( mx, vmulq_s32( vabsq_s32( vld1q_s32( src ) ), qs ) );
+  }
+  return horizontal_max_s32x4( mx ) < zeroLimit;
+}
+
 template<>
 void Quant::_initQuantARM<NEON>()
 {
   xNeedRdoq = needRdoqNeon;
+  xFindFirstPos     = findFirstPosNeon;
+  xAllZeroLevels4x4 = allZeroLevels4x4Neon;
   xDeQuant  = dequantNeon;
   xQuant    = quantNeon;
+
+  xFwdResDPCM    = fwdResDPCMNeon;
+  xInvResDPCMVer = invResDPCMVerNeon;
 }
 
 }  // namespace vvenc

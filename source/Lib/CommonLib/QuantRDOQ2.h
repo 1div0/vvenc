@@ -1,7 +1,7 @@
 /* -----------------------------------------------------------------------------
 The copyright in this software is being made available under the Clear BSD
-License, included below. No patent rights, trademark rights and/or 
-other Intellectual Property Rights other than the copyrights concerning 
+License, included below. No patent rights, trademark rights and/or
+other Intellectual Property Rights other than the copyrights concerning
 the Software are granted under this license.
 
 The Clear BSD License
@@ -58,6 +58,7 @@ namespace vvenc {
 
   typedef int64_t cost_t ;
 
+
 // ====================================================================================================================
 // Class definition
 // ====================================================================================================================
@@ -86,18 +87,9 @@ private:
 
   inline cost_t xiGetICost              ( int iRate ) const;
   inline cost_t xGetIEPRate             () const;
-  inline cost_t xiGetICRateCost ( const unsigned     uiAbsLevel,
-                                  const BinFracBits& fracBitsPar,
-                                  const BinFracBits& fracBitsGt1,
-                                  const BinFracBits& fracBitsGt2,
-                                  const int          remRegBins,
-                                  unsigned           goRiceZero,
-                                  const uint16_t     ui16AbsGoRice,
-                                  const int          maxLog2TrDynamicRange ) const;
-  inline cost_t xiGetCostSigCoeffGroup  ( const BinFracBits& fracBitsSigCG, unsigned uiSignificanceCoeffGroup ) const;
-  inline cost_t xLevelCost              ( const uint32_t uiAbsLevel, const int iScaledLevel, const int iQBits, const cost_t iErrScale, const cost_t iErrScaleShift, const cost_t costSig, const BinFracBits& fracBitsPar, const BinFracBits& fracBitsGt1, const BinFracBits& fracBitsGt2, const int remRegBins, unsigned goRiceZero, const uint16_t goRiceParam, const bool extendedPrecision, const int maxLog2TrDynamicRange ) const;
+  inline cost_t xRateCostLevel          ( const FracBitsAccess& fracBits, const CtxSet& parSet, const CtxSet& gt1Set, const CtxSet& gt2Set, const int ctxOffset, const uint32_t absLevel, const int remRegBins, const unsigned goRiceZero, const uint16_t goRiceParam ) const;
+  NO_INLINE cost_t xRateCostLevelRare   ( const FracBitsAccess& fracBits, const CtxSet& parSet, const CtxSet& gt1Set, const CtxSet& gt2Set, const int ctxOffset, const uint32_t absLevel, const int remRegBins, const unsigned goRiceZero, const uint16_t goRiceParam ) const;
   inline cost_t xiGetCostLast           ( const unsigned uiPosX, const unsigned uiPosY, const ChannelType chType ) const;
-  inline cost_t xiGetCostSigCoef        ( const BinFracBits& fracBitsSig, unsigned uiSignificance ) const;
 
   template< bool bSBH, bool bUseScalingList >
   int xRateDistOptQuantFast( TransformUnit &tu, const ComponentID &compID, const CCoeffBuf &pSrc, TCoeff &uiAbsSum, const QpParam &cQP, const Ctx &ctx );
@@ -106,14 +98,19 @@ private:
 
 private:
   bool    m_isErrScaleListOwner;
-  int64_t m_iLambda;
+  // fractional bits of the integer lambda m_iLambda: the precision of lambda itself, not the rate unit (the rates are in
+  // 1 / 2^SCALE_BITS bits and keep that unit; xiGetICost shifts these bits out again). 16: the smallest lambdas (about
+  // 0.04 at QP 0) are still resolved to about 2e-4
+  static constexpr int LAMBDA_FRAC_BITS = 16;
+  int64_t m_iLambda;                       ///< m_dLambda in 1 / 2^LAMBDA_FRAC_BITS (xiGetICost), set per call
 
   //QuantErrScale m_quantErrScale;
   int     m_lastBitsX             [MAX_NUM_CH][LAST_SIGNIFICANT_GROUPS];
   int     m_lastBitsY             [MAX_NUM_CH][LAST_SIGNIFICANT_GROUPS];
+  bool    m_lastBitsBuilt         [MAX_NUM_CH];   ///< true if the channel type's latest call built m_lastBitsX / Y
   int*    m_errScale              [SCALING_LIST_SIZE_NUM][SCALING_LIST_SIZE_NUM][SCALING_LIST_NUM][SCALING_LIST_REM_NUM]; ///< array of quantization matrix coefficient 4x4
   int     m_errScaleNoScalingList [SCALING_LIST_SIZE_NUM][SCALING_LIST_SIZE_NUM][SCALING_LIST_NUM][SCALING_LIST_REM_NUM]; ///< array of quantization matrix coefficient 4x4
-  CtxTpl  m_tplBuf                [MAX_TB_SIZEY * MAX_TB_SIZEY];
+  CtxTpl  m_tplBuf                [CTX_TPL_BUF_SIZE];
 };// END CLASS DEFINITION QuantRDOQ2
 
 } // namespace vvenc

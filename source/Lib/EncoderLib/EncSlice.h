@@ -52,6 +52,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "InterSearch.h"
 
 #include <atomic>
+#include <functional>
 
 //! \ingroup EncoderLib
 //! \{
@@ -129,6 +130,7 @@ private:
   WaitCounter*                 m_ctuTasksDoneCounter;
   std::vector<ProcessCtuState> m_processStates;
   int                          m_ctuEncDelay;
+  PelStorage                   m_ctuLineBottoms;                     ///< the encoded picture's unfiltered CTU line bottoms (Picture::m_ctuLineBottoms)
 
   LoopFilter*                  m_pLoopFilter;
   EncAdaptiveLoopFilter*       m_pALF;
@@ -152,6 +154,8 @@ private:
   std::vector<int>             m_ctuAddrMap;
 
 public:
+  std::function<void( Picture& )> m_alfFiltersDerived;               ///< IFP: called when the ALF and CC-ALF filters (the APSs) are final
+
   EncSlice();
   virtual ~EncSlice();
 
@@ -178,6 +182,7 @@ private:
   void    xInitSliceLambdaQP  ( Slice* slice );
   double  xCalculateLambda    ( const Slice* slice, const int depth, const double refQP, const double dQP, int& iQP );
   void    xProcessCtus        ( Picture* pic, const unsigned startCtuTsAddr, const unsigned boundingCtuTsAddr );
+  bool    xCcAlfStatsUnused   ( const ProcessCtuState* processStates, const int ctuRsAddr ) const;
   template<bool checkReadyState=false>
   static bool xProcessCtuTask ( int taskIdx, void* taskParam );
 

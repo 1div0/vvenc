@@ -57,6 +57,8 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "EncHRD.h"
 #include "GOPCfg.h"
 
+#include <algorithm>
+#include <limits>
 #include <list>
 
 //! \ingroup EncoderLib
@@ -143,6 +145,10 @@ EncGOP::EncGOP( MsgLog& logger )
   , m_pocCRA             ( 0 )
   , m_associatedIRAPPOC  ( 0 )
   , m_associatedIRAPType ( VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP )
+  , m_picSetupTasks      ( false )
+  , m_numSetupsQueued    ( 0 )
+  , m_numSetupsDone      ( 0 )
+  , m_numPicsStarted     ( 0 )
 {
 }
 
@@ -196,6 +202,8 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
     // auto-regressive grain model
     m_fgAnalyzer.init( m_pcEncCfg->m_PadSourceWidth, m_pcEncCfg->m_PadSourceHeight, m_pcEncCfg->m_internChromaFormat,
                          m_pcEncCfg->m_internalBitDepth, m_pcEncCfg->m_fg.m_fgcSEICompModelPresent, encCfg.m_fga == 2, encCfg.m_fga == 3 );
+    // the analyses of a GOP: its key picture and the pictures FgaMaxTempDepth adds
+    m_fgAnalyzer.setAnalysesPerGop( gopCfg->getNumFgaPicsPerGop() );
     m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = FilmGrainParam( m_fgAnalyzer, m_pcEncCfg->m_fgaStrength );   // no grain, until the first analysis measures it
   }
 
@@ -210,11 +218,20 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   const int numThreadRsrc = ( encCfg.m_numThreads > 0 && threadPool ) ? threadPool->numThreads() : 1;
   m_threadRsrc.init( encCfg, sps0, pps0, &m_globalCtuQpVector, rateCtrl, numThreadRsrc );
 
+  // IFP: a picture's ALF APSs reach the global list at its ALF derivation; from then on the pictures predicting their
+  // APSs from it may start (see the start condition in xProcessPictures)
+  auto apsReady = [this]( Picture& pic )
+  {
+    std::lock_guard<std::mutex> lock( m_gopEncMutex );
+    pic.picApsGlobal->initalized = true;
+    m_gopEncCond.notify_one();
+  };
+
   const int maxPicEncoder = ( encCfg.m_maxParallelFrames ) ? encCfg.m_maxParallelFrames : 1;
   for ( int i = 0; i < maxPicEncoder; i++ )
   {
     EncPicture* picEncoder = new EncPicture;
-    picEncoder->init( encCfg, &m_globalCtuQpVector, sps0, pps0, rateCtrl, threadPool, m_threadRsrc );
+    picEncoder->init( encCfg, &m_globalCtuQpVector, sps0, pps0, rateCtrl, threadPool, m_threadRsrc, apsReady );
     m_freePicEncoderList.push_back( picEncoder );
   }
 
@@ -222,6 +239,16 @@ void EncGOP::init( const VVEncCfg& encCfg, const GOPCfg* gopCfg, RateCtrl& rateC
   {
     m_globalCtuQpVector.resize( pps0.useDQP && (encCfg.m_internalUsePerceptQPATempFiltISlice == 2) && encCfg.m_salienceBasedOpt ? pps0.picWidthInCtu * pps0.picHeightInCtu + 1 : 1 );
   }
+
+  // With pictures coded in parallel, a picture's setup (EncPicture::compressPicture up to its CTU tasks) runs as a
+  // thread pool task instead of on the calling thread, which also runs the pre-processing stages (MCTF). Its results
+  // are read only by the picture's own tasks, except with rate control and look-ahead (lock-step, the rate cap, two
+  // passes and the pre-analysis encoder read them on the calling thread) and with the pumping reduction of the QPA,
+  // whose CTU QP vector is shared by all pictures; those keep the setup on the calling thread. MaxParallelFrames > 0 is
+  // needed because only then do the pictures share their unit cache under a mutex.
+  m_picSetupTasks = encCfg.m_numThreads > 0 && encCfg.m_maxParallelFrames > 0 && ! isPreAnalysis
+                    && encCfg.m_RCTargetBitrate == 0 && encCfg.m_RCNumPasses != 2 && ! encCfg.m_rateCap
+                    && encCfg.m_LookAhead <= 0 && m_globalCtuQpVector.size() <= 1;
 
   if( m_pcEncCfg->m_FrameRate && m_pcEncCfg->m_TicksPerSecond > 0 )
   {
@@ -320,8 +347,35 @@ bool EncGOP::waitForFreeEncoders()
     return false;
   }
   CHECK( m_pcEncCfg->m_numThreads <= 0, "run into MT code, but no threading enabled" );
-  m_gopEncCond.wait( lock );
+  // Return as soon as a picture finished since the last return. A finish after the GOP pass released the lock and
+  // before this wait notifies nobody; without the predicate the main thread would sleep until the next finish while
+  // the freed encoder and the pictures waiting for that one stay idle.
+  m_gopEncCond.wait( lock, [this] { return m_numPicsFinished != m_numPicsFinishedWaited; } );
+  m_numPicsFinishedWaited = m_numPicsFinished;
   return true;
+}
+
+bool EncGOP::hasEnoughPictures( const PicList& picList ) const
+{
+  if( EncStage::hasEnoughPictures( picList ) )
+  {
+    return true;
+  }
+
+  // GOPSize + 1 pictures ensure that the GOP of the next picture to initialize is complete (the GOP QP cascade reads all
+  // of it). Pictures arrive in POC order and a GOP covers consecutive POCs, so that GOP is also complete once any picture
+  // of a later GOP has arrived; the list is in coding order, so its last picture has the highest GOP number. A GOP shorter
+  // than GOPSize (the first one, when the intra period is not a multiple of the GOP size) then need not wait for
+  // GOPSize + 1 pictures. With look-ahead, the GOP encoder gets its pictures in coding order from the pre-analysis
+  // encoder, so the size test alone decides. It also decides in blocking mode (no frame parallel coding): there, once
+  // the output has started, every call must give an access unit, which only GOPSize + 1 queued pictures guarantee
+  // (after a short first GOP, the next GOP's first picture in coding order is still up to GOPSize pictures away).
+  if( m_isPreAnalysis || m_pcEncCfg->m_LookAhead || ! isNonBlocking() )
+  {
+    return false;
+  }
+  const auto nextPic = std::find_if( picList.begin(), picList.end(), []( const Picture* pic ) { return ! pic->isInitDone; } );
+  return nextPic != picList.end() && picList.back()->gopEntry->m_gopNum > ( *nextPic )->gopEntry->m_gopNum;
 }
 
 void EncGOP::processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList )
@@ -347,17 +401,208 @@ void EncGOP::processPictures( const PicList& picList, AccessUnitList& auList, Pi
   }
 }
 
+// Whether a reference picture of pic has not started yet (it is still in the processing list).
+static bool hasUnstartedRef( const Picture& pic, const std::list<Picture*>& procList )
+{
+  const Slice& slice = *pic.slices[ 0 ];
+  for( int refList = 0; refList < NUM_REF_PIC_LIST_01; refList++ )
+  {
+    for( int i = 0; i < slice.numRefIdx[ refList ]; i++ )
+    {
+      if( std::find( procList.begin(), procList.end(), slice.refPicList[ refList ][ i ] ) != procList.end() )
+      {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// The ready picture to start next: the key pictures (temporal layer 0 or 1) of the list front's GOP and the next one
+// first, the lower layer first, then the others in list order. The key pictures are the long ones every later picture
+// depends on; started early, they overlap the previous GOP's upper layers instead of running nearly alone after them.
+// Only one GOP ahead: ranking further ahead would keep overtaking the next picture to output (the output would stall).
+// With IFP a picture may start before its references are reconstructed, but only after they have started (else every
+// picture encoder could wait on rows nobody codes), and after any picture whose references are reconstructed: a chain
+// of row-locked pictures must not hold every picture encoder while independent work waits.
+template<typename IsReady>
+static std::list<Picture*>::iterator findNextPicToStart( std::list<Picture*>& procList, bool ifp, IsReady isReady )
+{
+  // ranks: 0 and 1 the key pictures' layers, NON_KEY the others; ROW_LOCKED is added for a row-locked start
+  const int NON_KEY = 2, ROW_LOCKED = 3;
+  if( procList.empty() )
+  {
+    return procList.end();
+  }
+  const int maxRankedGop = procList.front()->gopEntry->m_gopNum + 1;   // the last GOP whose key pictures go first
+  auto best     = procList.end();
+  int  bestRank = std::numeric_limits<int>::max();
+  for( auto it = procList.begin(); it != procList.end(); ++it )
+  {
+    const Picture* pic     = *it;
+    const int      tlRank  = pic->gopEntry->m_gopNum <= maxRankedGop ? std::min<int>( pic->TLayer, NON_KEY ) : NON_KEY;
+    // the rank is at least tlRank; equal ranks keep the first in list order
+    if( tlRank >= bestRank || ! isReady( pic ) )
+    {
+      continue;
+    }
+    const bool rowLocked = ifp && ! pic->slices[ 0 ]->checkAllRefPicsReconstructed();
+    if( rowLocked && hasUnstartedRef( *pic, procList ) )
+    {
+      continue;
+    }
+    const int rank = ( rowLocked ? ROW_LOCKED : 0 ) + tlRank;
+    if( rank < bestRank )
+    {
+      best     = it;
+      bestRank = rank;
+      if( rank == 0 )
+      {
+        break;
+      }
+    }
+  }
+  CHECKD( best != procList.end() && ifp && ! ( *best )->slices[ 0 ]->checkAllRefPicsReconstructed()
+            && hasUnstartedRef( **best, procList ), "a row-locked picture must not start before its references" );
+  return best;
+}
+
+// In lock-step mode (rate control with frame-parallel coding) pictures are coded in chunks, each after the previous
+// chunk's rate-control update.
+bool EncGOP::xIsLockStep() const
+{
+  return ( m_pcEncCfg->m_RCTargetBitrate > 0 || ( m_pcEncCfg->m_LookAhead > 0 && ! m_isPreAnalysis ) ) && m_pcEncCfg->m_maxParallelFrames > 0;
+}
+
+// Whether new pictures join the processing list on every pass and start by temporal layer (findNextPicToStart), so that
+// the long key pictures of the next GOP overlap the current GOP. Otherwise the list is refilled when empty and pictures
+// start in list order: with one picture encoder (its start order is the coding order, which AMaxBT follows), lock-step
+// RC, rate cap, and the I pictures' temporal pumping reduction, whose CTU QP memory (sized only then) the key pictures
+// fill and the next I picture reads. With IFP and NumParallelGOPs 0 the list still takes one GOP at a time
+// (xGetProcessingLists), so the next GOP's key pictures start early only from the pictures already held.
+bool EncGOP::xFetchOnEveryPass( bool lockStepMode ) const
+{
+  const bool ctuQpMemory = m_globalCtuQpVector.size() > 1;
+  return m_pcEncCfg->m_maxParallelFrames > 0 && ! lockStepMode && ! m_pcEncCfg->m_rateCap && ! ctuQpMemory;
+}
+
+// Starts ready pictures of the processing list while picture encoders are free, at most maxStarts of them (0: no limit).
+// In blocking mode it waits for a picture encoder or a reference as needed.
+void EncGOP::xStartPictures( bool lockStepMode, bool fetchOnEveryPass, int maxStarts )
+{
+  int numStarted = 0;
+  while( true )
+  {
+    Picture* pic           = nullptr;
+    EncPicture* picEncoder = nullptr;
+
+    // fetch next picture to be encoded and next free picture encoder
+    {
+      std::unique_lock<std::mutex> lock( m_gopEncMutex, std::defer_lock );
+      if( m_pcEncCfg->m_numThreads > 0) lock.lock();
+
+      // leave the loop when nothing to do (when all encoders are finished or in non-blocking mode)
+      if( m_procList.empty() && ( isNonBlocking() || xEncodersFinished() ) )
+      {
+        break;
+      }
+
+      // get next picture ready to be encoded
+      // if ALF enabled and ALFTempPred is used, ensure that refAps is initialized
+      // rate capping and MT frame parallel: in the first GOP after scene cut, ensure that the two first frames of 
+      //                                     this GOP are finished. Their data will be used to adjust the QP of
+      //                                     remaining frames of this scene-cut-GOP.
+      const std::list<Picture *>* rcUpdateList = &m_rcUpdateList;
+      const VVEncCfg* encCfg = m_pcEncCfg;
+      auto isReady = [encCfg, rcUpdateList]( const Picture* cand ) {
+        return ( encCfg->m_ifp || cand->slices[ 0 ]->checkAllRefPicsReconstructed() )
+          && ( !encCfg->m_alf || ( !cand->refApsGlobal || cand->refApsGlobal->initalized ) )
+          && ( !encCfg->m_rateCap || !encCfg->m_maxParallelFrames || !cand->isSceneCutGOP || (!rcUpdateList->front()->isSceneCutCheckAdjQP && !rcUpdateList->front()->gopEntry->m_isStartOfGop ) )
+          ; };
+      auto picItr = fetchOnEveryPass ? findNextPicToStart( m_procList, m_pcEncCfg->m_ifp, isReady )
+                                     : find_if( m_procList.begin(), m_procList.end(), isReady );
+
+      const bool nextPicReady = picItr != m_procList.end();
+
+      // check at least one picture and one pic encoder ready
+      if( m_freePicEncoderList.empty() || ! nextPicReady )
+      {
+        // non-blocking stage: wait on top level, let other stages do their jobs
+        // in non-lockstep mode, check if next picture can be output
+        if( isNonBlocking() || ( ! lockStepMode && m_gopEncListOutput.front()->isEncoded ) )
+        {
+          break;
+        }
+        CHECK( m_pcEncCfg->m_numThreads <= 0, "run into MT code, but no threading enabled" );
+        CHECK( xEncodersFinished(), "wait for picture to be finished, but no pic encoder running" );
+        m_gopEncCond.wait( lock );
+        continue;
+      }
+
+      pic = *picItr;
+      picEncoder = m_freePicEncoderList.front();
+
+      // rate-control with look-ahead: init next chunk
+      if( m_pcEncCfg->m_RCTargetBitrate > 0 && m_pcEncCfg->m_LookAhead )
+      {
+        CHECK( m_isPreAnalysis, "rate control enabled for pre analysis" );
+
+        if( pic->isFlush )
+        {
+          m_pcRateCtrl->setRCRateSavingState(0); // tell budget estimation that end of video is near
+        }
+        if( pic->gopEntry->m_isStartOfGop )
+        {
+          // check the RC final pass requirement for availability of preprocessed pictures (GOP + 1)
+          if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! pic->isFlush )
+          {
+            break;
+          }
+          m_pcRateCtrl->processFirstPassData( pic->isFlush, pic->poc );
+        }
+      }
+
+      m_freePicEncoderList.pop_front();
+    }
+
+    CHECK( picEncoder == nullptr, "no free picture encoder available" );
+    CHECK( pic        == nullptr, "no picture to be encoded, ready for encoding" );
+    m_procList.remove( pic );
+
+    xEncodePicture( pic, picEncoder );
+    if( ++numStarted == maxStarts )
+    {
+      break;
+    }
+  }
+}
+
+// The poll of the earlier stages (EncStage::pollStartStage) while the main thread waits in them: starts up to two
+// ready pictures (so the stage's wait is not delayed much), never outputs or updates rate control. Not with rate
+// control or look-ahead (a picture's RC init reads the updates made at output) or the rate cap, whose starts wait for
+// those updates.
+void EncGOP::startReadyPictures()
+{
+  CHECKD( m_isPreAnalysis, "the pre-analysis encoder is not polled" );
+  if( ! isNonBlocking() || m_pcEncCfg->m_RCTargetBitrate > 0 || m_pcEncCfg->m_LookAhead > 0 || m_pcEncCfg->m_rateCap || m_procList.empty() )
+  {
+    return;
+  }
+  xStartPictures( false, xFetchOnEveryPass( false ), 2 );
+}
+
 void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
 {
   // in lockstep mode, process all pictures in processing list
-  const bool lockStepMode = (m_pcEncCfg->m_RCTargetBitrate > 0 || (m_pcEncCfg->m_LookAhead > 0 && !m_isPreAnalysis)) && (m_pcEncCfg->m_maxParallelFrames > 0);
+  const bool lockStepMode = xIsLockStep();
 
   // get list of pictures to be encoded and used for RC update
   CHECK( m_pcEncCfg->m_rateCap && lockStepMode, "Rate capping should not be used in lockstep mode" );
   // rate cap and MT: finish the previous GOP before processing the next one
   const bool rateCapPrevGopConstr = m_pcEncCfg->m_rateCap && !m_rcUpdateList.empty();
 
-  if( m_procList.empty() && (!m_gopEncListInput.empty() || !m_rcInputReorderList.empty()) && !rateCapPrevGopConstr )
+  const bool fetchOnEveryPass = xFetchOnEveryPass( lockStepMode );
+  if( ( m_procList.empty() || fetchOnEveryPass ) && (!m_gopEncListInput.empty() || !m_rcInputReorderList.empty()) && !rateCapPrevGopConstr )
   {
     xGetProcessingLists( m_procList, m_rcUpdateList, lockStepMode );
   }
@@ -366,84 +611,7 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
   {
     // encode one picture in serial mode / multiple pictures in FPP mode
     PROFILER_ACCUM_AND_START_NEW_SET( 1, g_timeProfiler, P_IGNORE );
-    while( true )
-    {
-      Picture* pic           = nullptr;
-      EncPicture* picEncoder = nullptr;
-
-      // fetch next picture to be encoded and next free picture encoder
-      {
-        std::unique_lock<std::mutex> lock( m_gopEncMutex, std::defer_lock );
-        if( m_pcEncCfg->m_numThreads > 0) lock.lock();
-
-        // leave the loop when nothing to do (when all encoders are finished or in non-blocking mode)
-        if( m_procList.empty() && ( isNonBlocking() || xEncodersFinished() ) )
-        {
-          break;
-        }
-
-        // get next picture ready to be encoded
-        // if ALF enabled and ALFTempPred is used, ensure that refAps is initialized
-        // rate capping and MT frame parallel: in the first GOP after scene cut, ensure that the two first frames of 
-        //                                     this GOP are finished. Their data will be used to adjust the QP of
-        //                                     remaining frames of this scene-cut-GOP.
-        const std::list<Picture *>* rcUpdateList = &m_rcUpdateList;
-        const VVEncCfg* encCfg = m_pcEncCfg;
-        auto picItr            = find_if( m_procList.begin(), m_procList.end(), [encCfg, rcUpdateList]( auto pic ) {
-          return ( encCfg->m_ifp || pic->slices[ 0 ]->checkAllRefPicsReconstructed() )
-            && ( !encCfg->m_alf || ( !pic->refApsGlobal || pic->refApsGlobal->initalized ) )
-            && ( !encCfg->m_rateCap || !encCfg->m_maxParallelFrames || !pic->isSceneCutGOP || (!rcUpdateList->front()->isSceneCutCheckAdjQP && !rcUpdateList->front()->gopEntry->m_isStartOfGop ) )
-            ; } );
-
-        const bool nextPicReady = picItr != m_procList.end();
-
-        // check at least one picture and one pic encoder ready
-        if( m_freePicEncoderList.empty() || ! nextPicReady )
-        {
-          // non-blocking stage: wait on top level, let other stages do their jobs
-          // in non-lockstep mode, check if next picture can be output
-          if( isNonBlocking() || ( ! lockStepMode && m_gopEncListOutput.front()->isReconstructed ) )
-          {
-            break;
-          }
-          CHECK( m_pcEncCfg->m_numThreads <= 0, "run into MT code, but no threading enabled" );
-          CHECK( xEncodersFinished(), "wait for picture to be finished, but no pic encoder running" );
-          m_gopEncCond.wait( lock );
-          continue;
-        }
-
-        pic = *picItr;
-        picEncoder = m_freePicEncoderList.front();
-
-        // rate-control with look-ahead: init next chunk
-        if( m_pcEncCfg->m_RCTargetBitrate > 0 && m_pcEncCfg->m_LookAhead )
-        {
-          CHECK( m_isPreAnalysis, "rate control enabled for pre analysis" );
-
-          if( pic->isFlush )
-          {
-            m_pcRateCtrl->setRCRateSavingState(0); // tell budget estimation that end of video is near
-          }
-          if( pic->gopEntry->m_isStartOfGop )
-          {
-            // check the RC final pass requirement for availability of preprocessed pictures (GOP + 1)
-            if( m_pcRateCtrl->lastPOCInCache() <= pic->poc && ! pic->isFlush )
-            {
-              break;
-            }
-            m_pcRateCtrl->processFirstPassData( pic->isFlush, pic->poc );
-          }
-        }
-
-        m_freePicEncoderList.pop_front();
-      }
-
-      CHECK( picEncoder == nullptr, "no free picture encoder available" );
-      CHECK( pic        == nullptr, "no picture to be encoded, ready for encoding" );
-      m_procList.remove( pic );
-
-      xEncodePicture( pic, picEncoder );
-    }
+    xStartPictures( lockStepMode, fetchOnEveryPass, 0 );
   }
 
   if( lockStepMode && m_pcEncCfg->m_ifpLines && !m_rcUpdateList.empty() )
@@ -462,7 +630,7 @@ void EncGOP::xProcessPictures( AccessUnitList& auList, PicList& doneList )
   // the output of a picture is connected to evaluation of the lock-step-chunk
   // if the next picture to output belongs to the current chunk, do output (evaluation) when all pictures of the chunk are finished
 
-  if( m_gopEncListOutput.empty() || !m_gopEncListOutput.front()->isReconstructed ||
+  if( m_gopEncListOutput.empty() || !m_gopEncListOutput.front()->isEncoded ||
     ( lockStepMode && !m_pcEncCfg->m_ifpLines && !m_rcUpdateList.empty() && m_gopEncListOutput.front() == m_rcUpdateList.front() && !xLockStepPicsFinished() ) )
   {
     return;
@@ -600,6 +768,7 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
   if( ( ! m_pcRateCtrl->rcIsFinalPass || m_isPreAnalysis ) && pic->gopEntry->m_skipFirstPass )
   {
     pic->isReconstructed = true;
+    pic->isEncoded       = true;
     m_freePicEncoderList.push_back( picEncoder );
     return;
   }
@@ -615,6 +784,8 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
 
   // initialize next picture
   pic->isPreAnalysis = m_isPreAnalysis;
+  // before any task of the picture is queued: its tasks' priority (EncSlice::xProcessCtus)
+  pic->encStartOrder = ++m_numPicsStarted;
 
   if( pic->slices[0]->TLayer + 1 < m_pcEncCfg->m_maxTLayer ) // skip for highest two temporal levels
   {
@@ -634,34 +805,85 @@ void EncGOP::xEncodePicture( Picture* pic, EncPicture* picEncoder )
     pic->gopAdaptedQP += m_rcap.gopAdaptedQPAdj;
   }
 
+  // finish picture encoding and cleanup, once all CTU tasks of the picture are done
+  static auto finishTask = []( int, void* task_param )
+  {
+    FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
+    // The pictures that reference this one may start as soon as what they read is final: the reconstruction and
+    // motion (done by the CTU tasks) and the ALF APSs. Writing the slice data, the distortion and the cleanup run on
+    // this one thread after that and do not change the reconstruction, motion or APSs.
+    param->picEncoder->finalizeReference( *param->pic );
+    {
+      std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
+      param->pic->isReconstructed = true;
+      if( param->pic->picApsGlobal )
+        param->pic->picApsGlobal->initalized = true;
+      // counted like a finish, so that waitForFreeEncoders returns for it: the pictures referencing this one may start
+      param->gopEncoder->m_numPicsFinished++;
+      param->gopEncoder->m_gopEncCond.notify_one();
+    }
+    param->picEncoder->finalizePicture( *param->pic );
+    param->gopEncoder->xStoreLostGrainSpectra( *param->pic );
+    {
+      std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
+      param->pic->isEncoded = true;
+      param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
+      param->gopEncoder->m_numPicsFinished++;
+      param->gopEncoder->m_gopEncCond.notify_one();
+    }
+    delete param;
+    return true;
+  };
+
+  if( m_picSetupTasks )
+  {
+    // compress next picture in a thread pool task, see init(). The setups run one at a time in start order, as they did on
+    // the calling thread: with inter-frame parallelism, a picture's CTU tasks wait for CTU lines of its references, which
+    // only exist once the references' setups have run.
+    static auto setupTask = []( int, void* task_param )
+    {
+      FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
+      EncGOP* gopEncoder     = param->gopEncoder;
+      param->picEncoder->compressPicture( *param->pic, *gopEncoder );
+      gopEncoder->m_numSetupsDone++;
+      // The finish task is added only now: until compressPicture added the CTU tasks, the done barrier of the picture
+      // encoder's CTU task counter is still open from its previous picture. Once it is added, the finish task may run,
+      // delete param and let the encoder finish, so nothing is touched after it. It has the same priority as the
+      // picture's CTU tasks (EncSlice::xProcessCtus).
+      gopEncoder->m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &param->picEncoder->m_ctuTasksDoneCounter.done }, nullptr,
+                                                1 + param->pic->encStartOrder );
+      return true;
+    };
+    static auto setupReady = []( int, void* task_param )
+    {
+      const FinishTaskParam* param = static_cast<const FinishTaskParam*>( task_param );
+      return param->gopEncoder->m_numSetupsDone == param->setupNum;
+    };
+    FinishTaskParam* param = new FinishTaskParam( this, picEncoder, pic );
+    param->setupNum        = m_numSetupsQueued++;
+    // the most urgent priority (0), as the pre-analysis rows: a setup is short and holds back all of its picture's tasks
+    m_threadPool->addBarrierTask( setupTask, param, nullptr, nullptr, {}, setupReady, 0 );
+    return;
+  }
+
   // compress next picture
   picEncoder->compressPicture( *pic, *this );
 
   // finish picture encoding and cleanup
   if( m_pcEncCfg->m_numThreads > 0 )
   {
-    static auto finishTask = []( int, void* task_param )
-    {
-      FinishTaskParam* param = static_cast<FinishTaskParam*>( task_param );
-      param->picEncoder->finalizePicture( *param->pic );
-      {
-        std::lock_guard<std::mutex> lock( param->gopEncoder->m_gopEncMutex );
-        param->pic->isReconstructed = true;
-        if( param->pic->picApsGlobal )
-          param->pic->picApsGlobal->initalized = true;
-        param->gopEncoder->m_freePicEncoderList.push_back( param->picEncoder );
-        param->gopEncoder->m_gopEncCond.notify_one();
-      }
-      delete param;
-      return true;
-    };
     FinishTaskParam* param = new FinishTaskParam( this, picEncoder, pic );
-    m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &picEncoder->m_ctuTasksDoneCounter.done } );
+    // the priority of the picture's CTU tasks (EncSlice::xProcessCtus): it frees the picture encoder, so it ranks with them
+    m_threadPool->addBarrierTask( finishTask, param, nullptr, nullptr, { &picEncoder->m_ctuTasksDoneCounter.done }, nullptr,
+                                  1 + pic->encStartOrder );
   }
   else
   {
+    picEncoder->finalizeReference( *pic );
     picEncoder->finalizePicture( *pic );
+    xStoreLostGrainSpectra( *pic );
     pic->isReconstructed = true;
+    pic->isEncoded       = true;
     if( pic->picApsGlobal ) pic->picApsGlobal->initalized = true;
     m_freePicEncoderList.push_back( picEncoder );
   }
@@ -681,7 +903,7 @@ void EncGOP::xOutputRecYuv( const PicList& picList )
       {
         if( pic->poc != m_pocRecOut )
           continue;
-        if( ! pic->isReconstructed )
+        if( ! pic->isEncoded )
           return;
 
         const PPS& pps = *(pic->cs->pps);
@@ -703,7 +925,7 @@ void EncGOP::xOutputRecYuv( const PicList& picList )
     // no output needed, simply unmark pictures
     for( auto pic : picList )
     {
-      if( pic->isReconstructed && pic->isNeededForOutput )
+      if( pic->isEncoded && pic->isNeededForOutput )
         pic->isNeededForOutput = false;
     }
   }
@@ -716,17 +938,37 @@ void EncGOP::xReleasePictures( const PicList& picList, PicList& freeList )
   // picture that no other picture references and that is not waiting for reconstruction output needs
   // neither its reconstruction nor its motion field once it is reconstructed.
   const bool writeReadsReco = m_pcEncCfg->m_decodedPictureHashSEIType != VVENC_HASHTYPE_NONE;
+  // Once encoded, a picture of the final encoder (the last stage; never the pre-analysis encoder, whose pictures the
+  // final pass reads again) no longer reads its source: finalizePicture computes PSNR before isEncoded is set (while
+  // isReconstructed is set before it, see xEncodePicture). It may then lend the source buffer
+  // to new input (EncLib::xGetFreePicShared). Its temporally filtered copy and its links to the two previous source
+  // pictures (QPA, read only while it is coded) are released here instead of at output, so those pictures can lend their
+  // source buffers sooner. Not with rate control or rate cap, whose updates after reconstruction are kept as they are,
+  // and not before the picture's film grain analysis has read its source.
+  const bool lendSources = ! m_isPreAnalysis && m_pcEncCfg->m_RCTargetBitrate == 0 && ! m_pcEncCfg->m_rateCap;
   for( auto pic : picList )
   {
+    if( lendSources && pic->isEncoded && pic->m_picShared && ! pic->m_picShared->isSourceDone()
+        && ! ( m_pcEncCfg->m_fga && xFgaReadsSource( *pic ) ) )
+    {
+      pic->m_picShared->setSourceDone();
+      pic->getFilteredOrigBuffer().destroy();
+      pic->m_picShared->releasePrevBuffers( pic );
+    }
     const bool isUnused = ! pic->isNeededForOutput && ! pic->isReferenced && pic->refCounter <= 0;
     if( ( pic->isFinished && isUnused ) || allPicsDone )
     {
       // Nothing reads a released picture any more. Its buffers are allocated again when the
       // picture object is reused and its next picture starts encoding.
       pic->releaseEncodingBuffers();
+      if( pic->m_picShared )
+      {
+        // a later picture's QPA reference may still hold the source: it must not be lent any more
+        pic->m_picShared->clearSourceDone();
+      }
       freeList.push_back( pic );
     }
-    else if( pic->isReconstructed && isUnused && ! writeReadsReco )
+    else if( pic->isEncoded && isUnused && ! writeReadsReco )
     {
       pic->releaseEncodingBuffers();
     }
@@ -895,7 +1137,7 @@ void EncGOP::xInitConstraintInfo(ConstraintInfo &ci) const
   ci.noMtsConstraintFlag                          = !(m_pcEncCfg->m_MTSImplicit || m_pcEncCfg->m_MTS);
   ci.noSbtConstraintFlag                          = m_pcEncCfg->m_SBT == 0;
   ci.noAffineMotionConstraintFlag                 = ! m_pcEncCfg->m_Affine;
-  ci.noBcwConstraintFlag                          = true;
+  ci.noBcwConstraintFlag                          = m_pcEncCfg->m_BCW == 0;
   ci.noIbcConstraintFlag                          = m_pcEncCfg->m_IBCMode == 0;
   ci.noCiipConstraintFlag                         = m_pcEncCfg->m_CIIP == 0;
   ci.noGeoConstraintFlag                          = m_pcEncCfg->m_Geo == 0;
@@ -904,7 +1146,7 @@ void EncGOP::xInitConstraintInfo(ConstraintInfo &ci) const
   ci.noBDPCMConstraintFlag                        = m_pcEncCfg->m_useBDPCM==0;
   ci.noJointCbCrConstraintFlag                    = ! m_pcEncCfg->m_JointCbCrMode;
   ci.noMrlConstraintFlag                          = ! m_pcEncCfg->m_MRL;
-  ci.noIspConstraintFlag                          = true;
+  ci.noIspConstraintFlag                          = m_pcEncCfg->m_ISP == 0;
   ci.noMipConstraintFlag                          = ! m_pcEncCfg->m_MIP;
   ci.noQpDeltaConstraintFlag                      = false;
   ci.noDepQuantConstraintFlag                     = ! m_pcEncCfg->m_DepQuantEnabled;
@@ -1330,25 +1572,14 @@ vvencNalUnitType EncGOP::xGetNalUnitType( const GOPEntry* _gopEntry ) const
 
   if( gopEntry.m_isStartOfIntra )
   {
-    if( m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA || m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA_CRE )
+    // the rule CuTree follows too
+    const bool cra       = m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA || m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_CRA_CRE;
+    bool       idrAbove0 = m_lastIDR > 0;
+    if( !GOPCfg::isCodedAsIdr( true, gopEntry.m_POC, cra, m_pcEncCfg->m_poc0idr, idrAbove0 ) )
     {
-      if( m_lastIDR == 0 && !m_pcEncCfg->m_poc0idr )
-      {
-        return VVENC_NAL_UNIT_CODED_SLICE_IDR_W_RADL;
-      }
-      else
-      {
-        return VVENC_NAL_UNIT_CODED_SLICE_CRA;
-      }
+      return VVENC_NAL_UNIT_CODED_SLICE_CRA;
     }
-    else if( m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_IDR_NO_RADL )
-    {
-      return VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP;
-    }
-    else
-    {
-      return VVENC_NAL_UNIT_CODED_SLICE_IDR_W_RADL;
-    }
+    return m_pcEncCfg->m_DecodingRefreshType == VVENC_DRT_IDR_NO_RADL ? VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP : VVENC_NAL_UNIT_CODED_SLICE_IDR_W_RADL;
   }
 
   if( m_pocCRA > 0 && gopEntry.m_POC < m_pocCRA )
@@ -1390,11 +1621,18 @@ void EncGOP::xSetupPicAps( Picture* pic )
   m_globalApsList.push_back( new PicApsGlobal( pic->poc, pic->TLayer ) );
   CHECK( pic->picApsGlobal != nullptr, "Top level APS ptr must be nullptr" );
 
-  // the max size of global APS list is more than enough to support parallelization 
-  // additional +2 offset, due two max possible processing delay of two GOPs (Threads=1 mode)
-  if( m_globalApsList.size() > ( std::max( (int)MAX_NUM_APS, m_pcEncCfg->m_GOPSize ) * ( m_pcEncCfg->m_maxParallelFrames + 2 ) ) )
+  // The list is kept near this size; the +2 covers up to two GOPs of processing delay (Threads=1 mode). The pictures in
+  // flight are not bounded by this size (GOP read-ahead, look-ahead stages), so an entry is deleted only after its last
+  // use: no picture set up later references it, and its own picture has filled it (initalized: finalizeReference wrote
+  // it before, or with IFP the copy at the ALF derivation; nothing writes it after). (Pictures skipped in a first pass
+  // never finish, but they have no entry: the first pass runs without ALF.)
+  const size_t maxListSize = std::max( (int)MAX_NUM_APS, m_pcEncCfg->m_GOPSize ) * ( m_pcEncCfg->m_maxParallelFrames + 2 );
+  if( m_globalApsList.size() > maxListSize )
   {
-    if( m_globalApsList.front()->refCnt == 0 )
+    // the finish task (or, with IFP, the APS copy at the ALF derivation) sets initalized under this mutex
+    std::unique_lock<std::mutex> lock( m_gopEncMutex, std::defer_lock );
+    if( m_pcEncCfg->m_numThreads > 0 ) lock.lock();
+    while( m_globalApsList.size() > maxListSize && m_globalApsList.front()->refCnt == 0 && m_globalApsList.front()->initalized )
     {
       delete m_globalApsList.front();
       m_globalApsList.pop_front();
@@ -1444,28 +1682,52 @@ void EncGOP::xSetupPicAps( Picture* pic )
   pic->refApsGlobal = refAps;
 }
 
-void EncGOP::xAnalyzeFilmGrain( Picture& pic )
+// Pictures come here in coding order, but the analyses run in POC order: each adds to the statistics of the previous
+// ones, and the parameter sets apply in output order. So at a picture, every picture that MCTF prepared for the
+// analysis (the pictures up to the temporal layer FgaMaxTempDepth, see GOPCfg::xSetFgaLayer) after the last analysed
+// one, up to this picture's POC, is analysed, in POC order. They are in picList then, as the pictures reach this stage
+// in POC order (with the look-ahead, which passes them on in coding order, only GOP starts are analysed: the
+// configuration check allows no other depth than 0 there).
+// Their results are taken with this picture's access unit, the first of them written. Analyzing them here rather than
+// when their encoding starts keeps the choice of analyzed pictures, and the parameters each access unit signals,
+// independent of the parallel encoding order.
+void EncGOP::xAnalyzeFilmGrain( const Picture& current, const PicList& picList )
 {
-  // Pictures come here in coding order. Analyzing them here rather than when their encoding starts keeps the choice
-  // of analyzed pictures, and the parameters each access unit signals, independent of the parallel encoding order.
-  // The analysis looks at the first picture of every GOP, which MCTF filtered for it.
-  if( !pic.m_picShared->getFgaFilteredBuf().valid() && !pic.m_picShared->fgaUsesFilteredBuf() )
+  std::vector<Picture*> pics;
+  for( Picture* pic : picList )
   {
-    return;
+    const bool prepared = pic->m_picShared->getFgaFilteredBuf().valid() || pic->m_picShared->fgaUsesFilteredBuf();
+    if( prepared && pic->poc > m_fgaPrevAnalysedPoc && pic->poc <= current.poc )
+    {
+      pics.push_back( pic );
+    }
   }
+  std::sort( pics.begin(), pics.end(), []( const Picture* a, const Picture* b ) { return a->poc < b->poc; } );
+  for( Picture* pic : pics )
+  {
+    xIssueFgaTask( *pic, current.gopEntry->m_codingNum );
+  }
+}
+
+void EncGOP::xIssueFgaTask( Picture& pic, int codingNum )
+{
+  CHECK( pic.poc <= m_fgaPrevAnalysedPoc, "film grain analyses must run in POC order" );
   m_fgaTasks.emplace_back( new FgaTask );
   FgaTask* task  = m_fgaTasks.back().get();
   task->gop        = this;
   task->pic        = &pic;
-  task->codingNum  = pic.gopEntry->m_codingNum;
+  task->codingNum  = codingNum;
 
   // The result applies from the picture after the previously analysed one; when PreProcess found a scene cut in
   // between, from the cut, so that the pictures before it keep the parameters of their scene. The first analysis
-  // applies to all pictures before it as well.
+  // applies to all pictures before it as well. Pictures already written keep theirs (xAddFilmGrainParameters). The
+  // analysis of the picture after a shot start restarts the shot's statistics without the start's one-sided
+  // analysis (MCTF::filter), from this picture on.
   const bool first  = m_fgaPrevAnalysedPoc == std::numeric_limits<int>::min();
   const int  cutPoc = pic.m_picShared->fgaSceneCut() ? pic.poc : pic.m_picShared->fgaLastSceneCutPoc();
-  task->sceneCut    = !first && cutPoc > m_fgaPrevAnalysedPoc;
-  task->startPoc    = first ? std::numeric_limits<int>::min() : task->sceneCut ? cutPoc : m_fgaPrevAnalysedPoc + 1;
+  const bool newCut = cutPoc > m_fgaPrevAnalysedPoc;
+  task->sceneCut    = !first && ( newCut || pic.m_picShared->fgaShotRestart() );
+  task->startPoc    = first ? std::numeric_limits<int>::min() : newCut ? cutPoc : m_fgaPrevAnalysedPoc + 1;
   m_fgaPrevAnalysedPoc = pic.poc;
   const Barrier* previous = m_fgaLast ? &m_fgaLast->counter.done : nullptr;
   m_fgaLast = task;
@@ -1512,6 +1774,19 @@ void EncGOP::xRunFgaTask( FgaTask& task )
   task.result = FilmGrainParam( m_fgAnalyzer, m_pcEncCfg->m_fgaStrength );
 }
 
+// Whether a film grain analysis of the picture may still read its source.
+bool EncGOP::xFgaReadsSource( const Picture& pic ) const
+{
+  for( const auto& task : m_fgaTasks )
+  {
+    if( task->pic == &pic && task->counter.isBlocked() )
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
 void EncGOP::xWaitFgaTasks()
 {
   for( auto& task : m_fgaTasks )
@@ -1543,9 +1818,11 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
     // GOP QP adjustments
     if( (m_pcEncCfg->m_rateCap || m_pcEncCfg->m_GOPQPA || m_pcEncCfg->m_usePerceptQPA) && pic->gopEntry->m_isStartOfGop )
     {
-      // note: in case of rate cap, wait until the complete GOP is in the list and update-list is empty
+      // note: in case of rate cap, wait until the complete GOP is in the list and the pictures initialized before
+      // have all been counted (none waiting for encoding or in the update-list), as the cap's QP for this GOP
+      // comes from their bits
       if( !m_pcEncCfg->m_rateCap ||
-        ((pic->gopEntry->m_gopNum != picList.back()->gopEntry->m_gopNum || picList.back()->isFlush) && m_rcUpdateList.empty()) )
+        ((pic->gopEntry->m_gopNum != picList.back()->gopEntry->m_gopNum || picList.back()->isFlush) && m_rcUpdateList.empty() && m_gopEncListInput.empty()) )
       {
         xInitGopQpCascade( *pic, it, picList );
       }
@@ -1578,9 +1855,9 @@ void EncGOP::xInitPicsInCodingOrder( const PicList& picList )
         xSetupPicAps( pic );
     }
 
-    if( m_pcEncCfg->m_fga && !m_isPreAnalysis && m_pcRateCtrl->rcIsFinalPass )
+    if( xAnalysesFilmGrain() )
     {
-      xAnalyzeFilmGrain( *pic );
+      xAnalyzeFilmGrain( *pic, picList );
     }
 
     // continue with next picture
@@ -1604,13 +1881,13 @@ void EncGOP::xUpdateRcIfp()
   // non-deterministic behavior: RC update on any finished frame
 
 #if IFP_RC_DETERMINISTIC
-  if( m_rcUpdateList.front()->isReconstructed && m_rcUpdateList.back()->encRCPic && ( m_rcUpdateList.front()->isFlush || m_rcUpdateList.size() == m_pcEncCfg->m_maxParallelFrames ) )
+  if( m_rcUpdateList.front()->isEncoded && m_rcUpdateList.back()->encRCPic && ( m_rcUpdateList.front()->isFlush || m_rcUpdateList.size() == m_pcEncCfg->m_maxParallelFrames ) )
   {   
 #endif
     for( auto it = m_rcUpdateList.begin(); it != m_rcUpdateList.end(); )
     {
       auto pic = *it;
-      if( pic->isReconstructed )
+      if( pic->isEncoded )
       {
         pic->actualTotalBits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
         pic->refCounter--;
@@ -1724,22 +2001,26 @@ void EncGOP::xGetProcessingLists( std::list<Picture*>& procList, std::list<Pictu
   }
   else
   {
-    // regular coding mode (non-RC)
+    // regular coding mode (non-RC); the processing list may still hold pictures (fetched on every pass)
+    const size_t numBefore = procList.size();
     // in case of IFP, using the reordered list brings an additional speedup
     if( m_pcEncCfg->m_ifpLines )
     {
       const size_t inputListSize = m_gopEncListInput.size();
 
-      // in case of GOP parallel processing, we do not put all the frames from the current GOP in proc.list.
-      // the reason for this is that we want to add frames from the next GOP as soon as possible.
-      const size_t targetProcListSize = procList.size() + (m_pcEncCfg->m_numParallelGOPs ? m_pcEncCfg->m_maxParallelFrames: inputListSize);
+      // in case of GOP parallel processing, we do not put all the frames from the current GOP in proc.list, but top it
+      // up to MaxParallelFrames pictures on every pass: we want to add frames from the next GOP as soon as possible.
+      const size_t targetProcListSize = m_pcEncCfg->m_numParallelGOPs ? std::max<size_t>( numBefore, m_pcEncCfg->m_maxParallelFrames )
+                                                                      : numBefore + inputListSize;
 
       while( !m_gopEncListInput.empty() && procList.size() < targetProcListSize )
       {
         if( !getReorderedProcList( m_gopEncListInput, procList, (int)procList.size() + m_pcEncCfg->m_maxParallelFrames, true, !m_pcEncCfg->m_numParallelGOPs ) )
           break;
       }
-      if( m_gopEncListInput.size() == inputListSize )
+      // nothing to process and nothing added: no picture can ever start (pictures still in the list may just have to
+      // start first, so that their dependents become accessible)
+      if( m_gopEncListInput.size() == inputListSize && numBefore == 0 )
         msg.log( VVENC_WARNING, "Processing list derivation: attempting to run in a deadlock" );
     }
     else
@@ -1756,10 +2037,12 @@ void EncGOP::xGetProcessingLists( std::list<Picture*>& procList, std::list<Pictu
         m_gopEncListInput.clear();
       }
     }
-    if( m_pcEncCfg->m_RCTargetBitrate > 0 || m_pcEncCfg->m_rateCap || m_pcEncCfg->m_ifpLines )
+    if( m_pcEncCfg->m_RCTargetBitrate > 0 || m_pcEncCfg->m_rateCap )
     {
-      // update-list is used for RC, RateCapping or IFP
-      std::copy( procList.begin(), procList.end(), std::back_inserter( rcUpdateList ) );
+      // update-list is read only by RC and RateCapping here; with IFP alone its entries, taken in processing order but
+      // released in output order, stop being removed after the first pictures and the list grows for the whole encode.
+      // It takes the newly added pictures.
+      std::copy( std::next( procList.begin(), static_cast<std::ptrdiff_t>( numBefore ) ), procList.end(), std::back_inserter( rcUpdateList ) );
     }
   }
   CHECK( ! rcUpdateList.empty() && m_gopEncListOutput.empty(), "first picture in RC update and in output list have to be the same" );
@@ -1770,7 +2053,7 @@ void EncGOP::xUpdateRateCap()
   for( auto it = m_rcUpdateList.begin(); it != m_rcUpdateList.end(); )
   {
     auto pic = *it;
-    if( pic->isReconstructed )
+    if( pic->isEncoded )
     {
       const unsigned uibits = pic->sliceDataStreams[0].getNumberOfWrittenBits();
 
@@ -2024,6 +2307,10 @@ void EncGOP::xInitFirstSlice( Picture& pic, const PicList& picList, bool isEncod
       || naluType == VVENC_NAL_UNIT_CODED_SLICE_IDR_N_LP
       || naluType == VVENC_NAL_UNIT_CODED_SLICE_CRA )
   {
+#if DEBUG_EXTRA_CHECKS
+    // GOPCfg::isCodedAsIdr carries its state in POC order
+    CHECK( curPoc < m_associatedIRAPPOC, "IRAP pictures are expected in POC order" );
+#endif
     m_associatedIRAPType = naluType;
     m_associatedIRAPPOC  = curPoc;
   }
@@ -2602,21 +2889,34 @@ void EncGOP::xAddFilmGrainParameters( const FgaTask& task )
     }
     m_fgcCompSignalled[ c ] = m_fgcCompSignalled[ c ] || cm.presentFlag;
   }
-  m_fgcByStartPoc.erase( m_fgcByStartPoc.lower_bound( task.startPoc ), m_fgcByStartPoc.end() );
-  m_fgcByStartPoc[ task.startPoc ] = param;
-  while( m_fgcByStartPoc.size() > FGC_PARAM_SETS )
+  // A set cannot apply to pictures whose access units are written already, so that xFilmGrainSeiNeeded, which compares
+  // a picture's set with the previous picture's, sees every change. In low delay (coding order = output order) the
+  // analysed picture is the last coded of its GOP and its set would otherwise start among the written pictures before
+  // it, compare equal with itself and never be signalled. In random access the analysed picture is coded before the
+  // rest of its GOP, so its set already starts after every written picture; the one exception, an IDR without leading
+  // pictures (idr_no_radl), coded after the pictures before it in output order, carries the message anyway.
+  int startPoc = task.startPoc;
+  if( !m_fgcWritten.empty() )
   {
-    // the oldest set is dropped; the next one then applies to all earlier pictures, all of them written long ago
+    startPoc = std::max( startPoc, m_fgcWritten.rbegin()->first + 1 );
+  }
+  m_fgcByStartPoc.erase( m_fgcByStartPoc.lower_bound( startPoc ), m_fgcByStartPoc.end() );
+  m_fgcByStartPoc[ startPoc ] = param;
+  // A picture not written yet reads its own set and, for xFilmGrainSeiNeeded, the set of the POC before it. Every such
+  // picture is at or above the lowest unwritten POC, so the oldest set is no longer needed once the next one starts
+  // below that POC. One access unit can carry the analyses of many scene cuts, so the number kept is not bounded by
+  // the GOP's analyses.
+  while( m_fgcByStartPoc.size() > 1 && std::next( m_fgcByStartPoc.begin() )->first < m_fgcFirstUnwrittenPoc )
+  {
     m_fgcByStartPoc.erase( m_fgcByStartPoc.begin() );
-    FilmGrainParam oldest = m_fgcByStartPoc.begin()->second;
-    m_fgcByStartPoc.erase( m_fgcByStartPoc.begin() );
-    m_fgcByStartPoc[ std::numeric_limits<int>::min() ] = oldest;
   }
 }
 
 const FilmGrainParam& EncGOP::xFilmGrainParametersAt( int poc ) const
 {
-  return std::prev( m_fgcByStartPoc.upper_bound( poc ) )->second;   // the first set starts at the lowest int
+  const auto next = m_fgcByStartPoc.upper_bound( poc );
+  CHECK( next == m_fgcByStartPoc.begin(), "the film grain parameter set of a picture not written yet was dropped" );
+  return std::prev( next )->second;
 }
 
 // The film grain SEI of a parameter set; the components the configuration marks absent stay absent.
@@ -2642,29 +2942,444 @@ SeiFgc EncGOP::xFilmGrainSei( const FilmGrainParam& param, ChromaFormat chromaFo
 // layer video sequence (the leading pictures of an IDR, of which the first in output order is not known in coding
 // order). Decoding from a CRA, vvdec skips its RASL pictures but applies their messages to the next decoded picture, so
 // the first picture after RASL pictures with a message gets one as well.
-bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat )
+// The parameters of the picture before are those of its parameter set, also when it isn't written yet. A message fitted
+// to the grain the coding lost (scaled, --fga 2 and 3) is known only when its picture is written: it is compared with
+// the message in effect for the picture before, and sent when that picture isn't written yet.
+bool EncGOP::xFilmGrainSeiNeeded( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat, bool scaled )
 {
   if( slice.isIDRorBLA() )
   {
-    m_fgcWrittenPocs.clear();   // a new coded layer video sequence, where no earlier message persists
+    m_fgcWritten.clear();   // a new coded layer video sequence, where no earlier message persists
   }
   const bool rasl         = slice.nalUnitType == VVENC_NAL_UNIT_CODED_SLICE_RASL;
   const bool randomAccess = slice.isIRAP() || slice.picHeader->gdrPic;
-  const bool firstWritten = m_fgcWrittenPocs.lower_bound( slice.poc ) == m_fgcWrittenPocs.begin();
+  const bool firstWritten = m_fgcWritten.lower_bound( slice.poc ) == m_fgcWritten.begin();
   const bool afterRasl    = !rasl && m_fgcRaslSeiPending;
-  const bool changed      = !sameFilmGrainCharacteristics( xFilmGrainSei( xFilmGrainParametersAt( slice.poc - 1 ), chromaFormat ), sei );
+  const auto before       = m_fgcWritten.find( slice.poc - 1 );
+  bool changed;
+  if( scaled )
+  {
+    changed = before == m_fgcWritten.end() || !sameFilmGrainCharacteristics( before->second, sei );
+  }
+  else
+  {
+    const SeiFgc beforeSei = xFilmGrainSei( xFilmGrainParametersAt( slice.poc - 1 ), chromaFormat );
+#if DEBUG_EXTRA_CHECKS
+    // a parameter set never applies to pictures written before it was added (xAddFilmGrainParameters)
+    CHECK( before != m_fgcWritten.end() && !sameFilmGrainCharacteristics( before->second, beforeSei ),
+           "the film grain parameters of a written picture changed" );
+#endif
+    changed = !sameFilmGrainCharacteristics( beforeSei, sei );
+  }
   const bool needed       = !sei.fgcPersistenceFlag || randomAccess || firstWritten || afterRasl || changed;
 
-  m_fgcWrittenPocs.insert( slice.poc );
-  while( m_fgcWrittenPocs.size() > FGC_SEI_HISTORY )
+  // in effect for this picture: its own message, or the same characteristics as the picture before
+  m_fgcWritten[ slice.poc ] = sei;
+  while( m_fgcWritten.size() > FGC_SEI_HISTORY )
   {
-    m_fgcWrittenPocs.erase( m_fgcWrittenPocs.begin() );
+    m_fgcWritten.erase( m_fgcWritten.begin() );
   }
   m_fgcRaslSeiPending = rasl && ( m_fgcRaslSeiPending || needed );
   return needed;
 }
 
-void EncGOP::xWriteLeadingSEIs( const Picture& pic, AccessUnitList& accessUnit )
+// The film grain analysis runs in the final pass of the encoder that writes the stream, not in its pre-analysis.
+bool EncGOP::xAnalysesFilmGrain() const
+{
+  return m_pcEncCfg->m_fga && !m_isPreAnalysis && m_pcRateCtrl->rcIsFinalPass;
+}
+
+// Keeps the lowest POC whose access unit is not written yet, for xAddFilmGrainParameters. Access units are written in
+// coding order, which in random access writes some pictures before lower POCs; those wait in a set until every POC
+// below them is written. POCs never restart and the first written picture is POC 0.
+void EncGOP::xMarkFilmGrainPocWritten( int poc )
+{
+  m_fgcWrittenAfterUnwritten.insert( poc );
+  while( !m_fgcWrittenAfterUnwritten.empty() && *m_fgcWrittenAfterUnwritten.begin() == m_fgcFirstUnwrittenPoc )
+  {
+    m_fgcWrittenAfterUnwritten.erase( m_fgcWrittenAfterUnwritten.begin() );
+    m_fgcFirstUnwrittenPoc++;
+  }
+}
+
+// The grain the coding of a picture lost, for its film grain SEI: per component, the summed 16x16 DCT spectra of the
+// original's smoothest blocks and of the reconstruction, per 8-bit block mean (the intensity intervals are known only when the
+// SEI is written). Runs when the picture is finished, before its reconstruction can be released; only where
+// xScaleToLostGrain uses them (xFitsLostGrain).
+void EncGOP::xStoreLostGrainSpectra( Picture& pic ) const
+{
+  if( !xFitsLostGrain() )
+  {
+    return;
+  }
+  for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
+  {
+    const ComponentID compId = ComponentID( c );
+    m_fgAnalyzer.lostGrainSpectra( pic.getOrigBuf( compId ), pic.getRecoBuf( compId ),
+                                   m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ], pic.lostGrainSpectra[ c ] );
+  }
+}
+
+// The film grain SEIs are fitted to the grain the coding lost: with the improved analysis (--fga 2 and 3), in the final
+// pass, when the SEI is written with the pictures (not as one SEI for the whole sequence).
+bool EncGOP::xFitsLostGrain() const
+{
+  return m_pcEncCfg->m_fga >= 2 && m_pcEncCfg->m_fg.m_fgcSEIEnabled && !m_pcEncCfg->m_fg.m_fgcSEIPerPictureSEI
+         && m_pcRateCtrl->rcIsFinalPass && !m_isPreAnalysis;
+}
+
+// Drops the pooled sums or fitted values of this component and temporal layer whose intensity interval the picture's SEI
+// no longer has (a new analysis can change the intervals within a random access period), so the maps stay small.
+template<typename LostGrainMap>
+static void eraseOtherIntervals( LostGrainMap& map, int c, unsigned layer, const SeiFgc::CompModel& cm )
+{
+  for( auto it = map.begin(); it != map.end(); )
+  {
+    bool keep = std::get<0>( it->first ) != c || std::get<3>( it->first ) != layer;
+    for( int i = 0; !keep && i < cm.numIntensityIntervals; i++ )
+    {
+      keep = std::get<1>( it->first ) == cm.intensityValues[ i ].intensityIntervalLowerBound
+             && std::get<2>( it->first ) == cm.intensityValues[ i ].intensityIntervalUpperBound;
+    }
+    it = keep ? std::next( it ) : map.erase( it );
+  }
+}
+
+// Both cut-offs are signalled (numModelValues 3), so that the fit can move them; missing values get their defaults
+// (horizontal 8, vertical = horizontal).
+static void signalBothCutoffs( SeiFgc::CompModel& cm )
+{
+  if( cm.numModelValues >= 3 )
+  {
+    return;
+  }
+  for( int i = 0; i < cm.numIntensityIntervals; i++ )
+  {
+    std::vector<int>& v = cm.intensityValues[ i ].compModelValue;
+    if( v.size() < 3 )
+    {
+      v.resize( 3 );
+    }
+    if( cm.numModelValues < 2 )
+    {
+      v[ 1 ] = 8;
+    }
+    v[ 2 ] = v[ 1 ];
+  }
+  cm.numModelValues = 3;
+}
+
+// Fits each intensity interval's grain to the grain the coding lost: the analyzer measures the source's grain, but the
+// coding keeps part of it (the full synthesis would add it twice) and loses the fine band first (the analyzer's cut-offs
+// are those of the source's grain). Per component: the summed spectra of each interval over this picture and the previous
+// LOST_GRAIN_POOL - 1 pictures of its temporal layer (only those at most LOST_GRAIN_POOL_SPAN pictures back), then
+// xFitLostGrain or xFitLostGrainAr. Random access points start over. Frees
+// the picture's spectra.
+void EncGOP::xScaleToLostGrain( Picture& pic, const Slice& slice, SeiFgc& sei )
+{
+  constexpr int N = 16 * 16;
+  if( slice.isIRAP() || slice.picHeader->gdrPic )
+  {
+    m_lostGrainHistory.clear();
+    m_lostGrainShift.clear();
+    m_lostGrainFitted.clear();
+  }
+  for( int c = 0; c < getNumberValidComponents( pic.chromaFormat ); c++ )
+  {
+    SeiFgc::CompModel& cm = sei.compModel[ c ];
+    const std::vector<LostGrainSpectrum>& spectra = pic.lostGrainSpectra[ c ];
+    if( !cm.presentFlag || cm.numIntensityIntervals == 0 )
+    {
+      continue;
+    }
+    const bool arModel = sei.filmGrainModelId == 1;
+    if( !arModel )
+    {
+      signalBothCutoffs( cm );
+    }
+    const int n = cm.numIntensityIntervals;
+    // the picture's sums per interval: a block mean belongs to the first interval holding it
+    std::vector<LostGrainSums> sums( n );
+    for( const LostGrainSpectrum& s : spectra )
+    {
+      for( int i = 0; i < n; i++ )
+      {
+        const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+        if( s.mean8 >= iv.intensityIntervalLowerBound && s.mean8 <= iv.intensityIntervalUpperBound )
+        {
+          for( int k = 0; k < N; k++ )
+          {
+            sums[ i ].orig[ k ] += s.orig[ k ];
+            sums[ i ].reco[ k ] += s.reco[ k ];
+          }
+          sums[ i ].blocks += s.blocks;
+          break;
+        }
+      }
+    }
+    // pooled with the layer's previous pictures, then reduced to the fit's mean power per frequency group
+    std::vector<FGAnalyzer::LostGrainPower> power( n );
+    for( int i = 0; i < n; i++ )
+    {
+      const SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+      const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound, slice.TLayer );
+      std::deque<LostGrainSums>& history = m_lostGrainHistory[ key ];
+      sums[ i ].poc = pic.poc;
+      history.push_back( sums[ i ] );
+      if( history.size() > LOST_GRAIN_POOL )
+      {
+        history.pop_front();
+      }
+      LostGrainSums pooled;
+      for( const LostGrainSums& h : history )
+      {
+        if( std::abs( pic.poc - h.poc ) > LOST_GRAIN_POOL_SPAN )
+        {
+          continue;
+        }
+        for( int k = 0; k < N; k++ )
+        {
+          pooled.orig[ k ] += h.orig[ k ];
+          pooled.reco[ k ] += h.reco[ k ];
+        }
+        pooled.blocks += h.blocks;
+      }
+      power[ i ] = FGAnalyzer::lostGrainPower( pooled.orig, pooled.reco, pooled.blocks );
+    }
+    const ComponentID compId   = ComponentID( c );
+    const int         bitDepth = m_pcEncCfg->m_internalBitDepth[ toChannelType( compId ) ];
+    if( arModel )
+    {
+      xFitLostGrainAr( c, slice.TLayer, bitDepth, sei.log2ScaleFactor, power, cm );
+    }
+    else
+    {
+      xFitLostGrain( c, slice.TLayer, bitDepth, c != COMP_Y && pic.chromaFormat == CHROMA_420, sei.log2ScaleFactor, power, cm );
+    }
+    eraseOtherIntervals( m_lostGrainHistory, c, slice.TLayer, cm );
+    eraseOtherIntervals( m_lostGrainFitted, c, slice.TLayer, cm );
+  }
+  for( auto& spectra : pic.lostGrainSpectra )
+  {
+    spectra.clear();
+    spectra.shrink_to_fit();
+  }
+}
+
+// An interval needs this many pooled blocks to be fitted (xFitLostGrain).
+static constexpr int MIN_POOLED_BLOCKS = 32;
+
+// One shift (dh, dw) of every interval's cut-offs, the same for all intervals of the component (so the synthesis's limit on
+// different cut-off pairs still holds), chosen by the blocks-weighted sum of the intervals' FGAnalyzer::lostGrainFit costs.
+// Luma shifts only toward finer grain (dh, dw >= 0): the coding loses luma grain from the fine end first. Chroma also shifts
+// toward coarser grain: the coding can lose nearly all of it, and the analyzer's chroma cut-offs can be finer than the
+// chroma grain (Top Gun, 4K HDR: cut-offs 7 / 6 put 49 % of the synthesized U grain at u + v 13-30, where the coding lost
+// 7 % of its U grain, and 10 % at 3-5, where it lost 44 %). Shifts are tried as 0, 1, -1, 2, -2, ... so that the smallest
+// wins a tie. Then per interval the scaling factor fitted at the shifted cut-offs, never more grain
+// power than FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's. An interval needs MIN_POOLED_BLOCKS pooled blocks
+// to be fitted. So that the synthesized grain does not pulse, per picture of a temporal layer the shift moves at most 1 and
+// the scaling factor rises at most max(1, s0 / 8) (s0 the analyzer's scaling factor) from its last value moved to the new
+// cut-offs at equal power; a lower fit is taken at once (a limit on the way down held the grain above the fit for many
+// pictures, see xFitLostGrainAr). A picture with nothing to fit keeps the shift, an interval without a fit keeps its last
+// grain power (at first the analyzer's).
+void EncGOP::xFitLostGrain( int c, unsigned layer, int bitDepth, bool chroma420, int log2ScaleFactor,
+                            const std::vector<FGAnalyzer::LostGrainPower>& power, SeiFgc::CompModel& cm )
+{
+  constexpr int MAX_SHIFT         = 12;
+  // static: the lambdas below read them without a capture (MSVC C3493). The cut-offs' range, which
+  // FGAnalyzer::lostGrainShape clips to as well (2 .. 14).
+  static constexpr int MIN_CUTOFF = 2;
+  static constexpr int MAX_CUTOFF = 14;
+  const int n = cm.numIntensityIntervals;
+  std::vector<int> s0( n ), h0( n ), w0( n );   // the analyzer's values
+  for( int i = 0; i < n; i++ )
+  {
+    const std::vector<int>& v = cm.intensityValues[ i ].compModelValue;
+    s0[ i ] = v[ 0 ];
+    h0[ i ] = v[ 1 ];
+    w0[ i ] = v[ 2 ];
+  }
+  const bool coarser   = c != COMP_Y;
+  const int  numShifts = coarser ? 2 * MAX_SHIFT + 1 : MAX_SHIFT + 1;
+  auto shiftAt = [coarser]( int k ) { return coarser ? ( k & 1 ? ( k + 1 ) / 2 : -k / 2 ) : k; };
+  auto cutoff  = [coarser]( int x ) { return coarser ? Clip3( MIN_CUTOFF, MAX_CUTOFF, x ) : std::min( MAX_CUTOFF, x ); };
+
+  // Many shifts give an interval the same clipped cut-offs, so every interval is fitted once per distinct pair, when a
+  // shift first asks for it, and the grain's shape at a pair is computed once for all intervals.
+  static constexpr int NUM_CUTOFFS = MAX_CUTOFF - MIN_CUTOFF + 1;
+  struct Fit
+  {
+    double cost  = 0.0;
+    int    scale = 0;
+    bool   known = false;
+  };
+  struct IntervalFits
+  {
+    Fit at[ NUM_CUTOFFS ][ NUM_CUTOFFS ];
+  };
+  std::vector<IntervalFits>  intervalFits( n );
+  FGAnalyzer::LostGrainShape shapes    [ NUM_CUTOFFS ][ NUM_CUTOFFS ];
+  bool                       shapeKnown[ NUM_CUTOFFS ][ NUM_CUTOFFS ] = {};
+  auto fitAt = [&]( int i, int h, int w ) -> const Fit&
+  {
+    const int hIdx = Clip3( MIN_CUTOFF, MAX_CUTOFF, h ) - MIN_CUTOFF;
+    const int wIdx = Clip3( MIN_CUTOFF, MAX_CUTOFF, w ) - MIN_CUTOFF;
+    Fit& fit = intervalFits[ i ].at[ hIdx ][ wIdx ];
+    if( !fit.known )
+    {
+      if( !shapeKnown[ hIdx ][ wIdx ] )
+      {
+        shapes    [ hIdx ][ wIdx ] = FGAnalyzer::lostGrainShape( chroma420, hIdx + MIN_CUTOFF, wIdx + MIN_CUTOFF );
+        shapeKnown[ hIdx ][ wIdx ] = true;
+      }
+      fit.cost  = FGAnalyzer::lostGrainFit( power[ i ], bitDepth, chroma420, log2ScaleFactor, s0[ i ], h0[ i ], w0[ i ],
+                                            shapes[ hIdx ][ wIdx ], fit.scale );
+      fit.known = true;
+    }
+    return fit;
+  };
+
+  double bestCost = -1.0;
+  int    bestH = 0, bestW = 0;
+  for( int kh = 0; kh < numShifts; kh++ )
+  {
+    const int dh = shiftAt( kh );
+    for( int kw = 0; kw < numShifts; kw++ )
+    {
+      const int dw = shiftAt( kw );
+      double total  = 0.0;
+      bool   fitted = false;
+      for( int i = 0; i < n; i++ )
+      {
+        if( power[ i ].blocks < MIN_POOLED_BLOCKS )
+        {
+          continue;
+        }
+        const double cost = fitAt( i, cutoff( h0[ i ] + dh ), cutoff( w0[ i ] + dw ) ).cost;
+        if( cost >= 0 )
+        {
+          total += cost * power[ i ].blocks;
+          fitted = true;
+        }
+      }
+      if( fitted && ( bestCost < 0 || total < bestCost - 1e-12 ) )
+      {
+        bestCost = total;
+        bestH    = dh;
+        bestW    = dw;
+      }
+    }
+  }
+  const auto layerKey  = std::make_pair( c, layer );
+  const auto lastShift = m_lostGrainShift.find( layerKey );
+  int dh = bestH, dw = bestW;
+  if( lastShift != m_lostGrainShift.end() )
+  {
+    const int lastH = lastShift->second.first, lastW = lastShift->second.second;
+    dh = bestCost < 0 ? lastH : Clip3( lastH - 1, lastH + 1, bestH );
+    dw = bestCost < 0 ? lastW : Clip3( lastW - 1, lastW + 1, bestW );
+  }
+  if( bestCost >= 0 )   // a picture with nothing to fit records no shift: the layer's first fit is then free, not 1 per picture from 0
+  {
+    m_lostGrainShift[ layerKey ] = std::make_pair( dh, dw );
+  }
+  for( int i = 0; i < n; i++ )
+  {
+    SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+    const int h = cutoff( h0[ i ] + dh ), w = cutoff( w0[ i ] + dw );
+    const int analyzerScale = FGAnalyzer::equalPowerScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );   // the analyzer's power
+    const int cap           = FGAnalyzer::lostGrainCapScale( s0[ i ], chroma420, h0[ i ], w0[ i ], h, w );
+    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound, layer );
+    // the interval's last value moved to the new cut-offs at equal power; before its first fit, the analyzer's grain, which
+    // is not recorded: the first fit is then free instead of starting max(1, s0 / 8) per picture down from the analyzer's
+    const auto last   = m_lostGrainFitted.find( key );
+    const bool fitted = last != m_lostGrainFitted.end();
+    const int  held   = fitted ? FGAnalyzer::equalPowerScale( last->second.scale, chroma420, last->second.h, last->second.w, h, w ) : analyzerScale;
+    int  scale = held;
+    const Fit* lostFit = power[ i ].blocks >= MIN_POOLED_BLOCKS ? &fitAt( i, h, w ) : nullptr;
+    const bool fits    = lostFit && lostFit->cost >= 0;
+    if( fits )
+    {
+      const int fit  = lostFit->scale;
+      const int step = std::max( 1, s0[ i ] / 8 );
+      scale = fitted ? std::min( fit, held + step ) : fit;
+    }
+    scale = std::min( scale, cap );
+    iv.compModelValue[ 0 ] = scale;
+    iv.compModelValue[ 1 ] = h;
+    iv.compModelValue[ 2 ] = w;
+    if( fits || fitted )
+    {
+      m_lostGrainFitted[ key ] = { h, w, scale };
+    }
+  }
+}
+
+// The lost-grain fit of the auto-regressive model (--fga 3): the filter stays the analyzer's (one per component; fitting
+// its shape to the lost grain as well gained little: on Top Gun's sky the bands u + v 3-5 / 6-8 / 9-12 / 13-30 of
+// reconstruction plus synthesis reached 0.22 / 0.38 / 1.39 / 1.21 of the original's power against 0.21 / 0.31 / 1.32 /
+// 1.33), and every interval's scaling factor is fitted to the grain the coding lost (FGAnalyzer::lostGrainFitAr), at most
+// FGAnalyzer::LOST_GRAIN_CAP_POWER times the analyzer's grain power. Without it the whole analysed grain was synthesized
+// on top of the grain the coding kept. As in xFitLostGrain, an interval needs MIN_POOLED_BLOCKS pooled blocks to be
+// fitted and an interval without a fit keeps its last value (at first the analyzer's). A fit below the last value of the
+// interval and temporal layer is taken at once: a limit on the way down held the grain far above what the fit asked
+// for, and it did so for many pictures (gangster_chase: after one fit of 112 the fits fell to 84 and 48, the value only
+// to 105 and 97, and that picture had 1.96 times the source's finest band between neighbours at 1.0). On the way up the
+// scaling factor rises at most an eighth of its last value per picture of the layer (at least 1, at most s0 / 8), so
+// that the grain does not pulse; the price is that a value near 0 rises slowly.
+void EncGOP::xFitLostGrainAr( int c, unsigned layer, int bitDepth, int log2ScaleFactor,
+                              const std::vector<FGAnalyzer::LostGrainPower>& power, SeiFgc::CompModel& cm )
+{
+  if( cm.numIntensityIntervals == 0 )
+  {
+    return;
+  }
+  // the grain of the component's filter, computed anew only when the filter changed
+  const std::vector<int>& first = cm.intensityValues[ 0 ].compModelValue;
+  std::vector<int> filter( first.begin() + 1, first.end() );
+  filter.insert( filter.begin(), log2ScaleFactor );
+  if( m_arGrain[ c ].filter != filter )
+  {
+    const FGAnalyzer::ArGrain newGrain = FGAnalyzer::arGrain( first, log2ScaleFactor, bitDepth, c == COMP_Y );
+    // the scaling factors last written are in units of the old filter's grain: keep their grain level, so that a new
+    // analysis does not make the grain jump
+    for( auto& fitted : m_lostGrainFitted )
+    {
+      if( std::get<0>( fitted.first ) == c && !m_arGrain[ c ].filter.empty() && newGrain.stddevPerScale > 0.0 )
+      {
+        fitted.second.scale = (int) std::lround( fitted.second.scale * m_arGrain[ c ].grain.stddevPerScale / newGrain.stddevPerScale );
+      }
+    }
+    m_arGrain[ c ].grain  = newGrain;
+    m_arGrain[ c ].filter = filter;
+  }
+  const FGAnalyzer::ArGrain& grain = m_arGrain[ c ].grain;
+
+  for( int i = 0; i < cm.numIntensityIntervals; i++ )
+  {
+    SeiFgc::CompModelIntensityValues& iv = cm.intensityValues[ i ];
+    const int s0 = iv.compModelValue[ 0 ];   // the analyzer's
+    const LostGrainKey key( c, iv.intensityIntervalLowerBound, iv.intensityIntervalUpperBound, layer );
+    const auto last   = m_lostGrainFitted.find( key );
+    const bool fitted = last != m_lostGrainFitted.end();
+    int  scale = fitted ? last->second.scale : s0;
+    int  fit;
+    const bool fits = power[ i ].blocks >= MIN_POOLED_BLOCKS && FGAnalyzer::lostGrainFitAr( power[ i ], grain, s0, fit ) >= 0;
+    if( fits )
+    {
+      const int step = std::max( 1, std::min( s0, scale ) / 8 );
+      scale = fitted ? std::min( fit, scale + step ) : fit;   // the first fit is free
+    }
+    scale = std::min( scale, FGAnalyzer::lostGrainCapScaleAr( s0 ) );
+    iv.compModelValue[ 0 ] = scale;
+    if( fits || fitted )
+    {
+      m_lostGrainFitted[ key ] = { 0, 0, scale };
+    }
+  }
+}
+
+void EncGOP::xWriteLeadingSEIs( Picture& pic, AccessUnitList& accessUnit )
 {
   const Slice* slice = pic.slices[ 0 ];
   SEIMessages leadingSeiMessages;
@@ -2709,8 +3424,9 @@ void EncGOP::xWriteLeadingSEIs( const Picture& pic, AccessUnitList& accessUnit )
   // film grain SEI
   if ( m_pcEncCfg->m_fg.m_fgcSEIEnabled && !m_pcEncCfg->m_fg.m_fgcSEIPerPictureSEI )
   {
-    // Access units are written in coding order. An analysis result is added with the access unit of the analyzed
-    // picture, the first coded picture of its GOP, and applies from its start picture on (xAddFilmGrainParameters).
+    // Access units are written in coding order. The results of the analyses issued with a picture (xAnalyzeFilmGrain:
+    // the analysed pictures up to its POC, in POC order) are added with its access unit, each applying from its start
+    // picture on (xAddFilmGrainParameters).
     while( !m_fgaTasks.empty() && m_fgaTasks.front()->codingNum <= pic.gopEntry->m_codingNum )
     {
       m_fgaTasks.front()->counter.wait();
@@ -2720,10 +3436,20 @@ void EncGOP::xWriteLeadingSEIs( const Picture& pic, AccessUnitList& accessUnit )
       m_fgaTasks.pop_front();
     }
 
-    const SeiFgc sei = xFilmGrainSei( xFilmGrainParametersAt( slice->poc ), pic.chromaFormat );
-    if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat ) )
+    SeiFgc sei = xFilmGrainSei( xFilmGrainParametersAt( slice->poc ), pic.chromaFormat );
+    // With the improved analysis (--fga 2 and 3), every picture's message is scaled to the grain its coding lost.
+    const bool scaled = xFitsLostGrain();
+    if( scaled )
+    {
+      xScaleToLostGrain( pic, *slice, sei );
+    }
+    if( xFilmGrainSeiNeeded( *slice, sei, pic.chromaFormat, scaled ) )
     {
       leadingSeiMessages.push_back( new SeiFgc( sei ) );
+    }
+    if( xAnalysesFilmGrain() )
+    {
+      xMarkFilmGrainPocWritten( slice->poc );
     }
   }
 

@@ -97,6 +97,25 @@ static inline int16x4_t load_s16x2x2( const int16_t* src, ptrdiff_t stride )
   return vreinterpret_s16_s32( ret );
 }
 
+// Four rows of two samples as one vector: row k in lanes 2 k and 2 k + 1.
+static inline int16x8_t load_s16x2x4( const int16_t* src, ptrdiff_t stride )
+{
+  const int16x4_t rows01 = load_s16x2x2( src, stride );
+  const int16x4_t rows23 = load_s16x2x2( src + 2 * stride, stride );
+  return vcombine_s16( rows01, rows23 );
+}
+
+// 4 rows of 4 samples: rows 0 and 1 in s[0], rows 2 and 3 in s[1].
+static inline void load_s16x4x4( const int16_t* src, const ptrdiff_t p, int16x8_t s[2] )
+{
+  const int16x4_t row0 = vld1_s16( src );
+  const int16x4_t row1 = vld1_s16( src + p );
+  const int16x4_t row2 = vld1_s16( src + 2 * p );
+  const int16x4_t row3 = vld1_s16( src + 3 * p );
+  s[0] = vcombine_s16( row0, row1 );
+  s[1] = vcombine_s16( row2, row3 );
+}
+
 static inline void load_s16x4x6( const int16_t* src, const ptrdiff_t p, int16x4_t s[6] )
 {
   s[0] = vld1_s16( src );
@@ -169,6 +188,51 @@ static inline void store_s16x2x2( int16_t* dst, int16x4_t src, ptrdiff_t stride 
   int32_t tmp1 = vget_lane_s32( vreinterpret_s32_s16( src ), 1 );
   memcpy( dst + 0 * stride, &tmp0, 4 );
   memcpy( dst + 1 * stride, &tmp1, 4 );
+}
+
+// Loads src[0..n-1] (n = 0..4) into the low n lanes, the other lanes zero; reads nothing past src[n - 1].
+static inline int32x4_t load_s32x4_n( const int32_t* src, int n )
+{
+  const int32x2_t zero = vdup_n_s32( 0 );
+  switch( n )
+  {
+  case 4:
+    return vld1q_s32( src );
+  case 3:
+  {
+    const int32x4_t lo = vcombine_s32( vld1_s32( src ), zero );
+    return vld1q_lane_s32( src + 2, lo, 2 );
+  }
+  case 2:
+    return vcombine_s32( vld1_s32( src ), zero );
+  case 1:
+    return vcombine_s32( vld1_lane_s32( src, zero, 0 ), zero );
+  default:
+    return vcombine_s32( zero, zero );
+  }
+}
+
+// Stores the low n lanes (n = 0..4) of v to dst[0..n-1]; writes nothing past dst[n - 1].
+static inline void store_s32x4_n( int32_t* dst, const int32x4_t v, int n )
+{
+  switch( n )
+  {
+  case 4:
+    vst1q_s32( dst, v );
+    break;
+  case 3:
+    vst1_s32( dst, vget_low_s32( v ) );
+    vst1q_lane_s32( dst + 2, v, 2 );
+    break;
+  case 2:
+    vst1_s32( dst, vget_low_s32( v ) );
+    break;
+  case 1:
+    vst1q_lane_s32( dst, v, 0 );
+    break;
+  default:
+    break;
+  }
 }
 
 } // namespace vvenc

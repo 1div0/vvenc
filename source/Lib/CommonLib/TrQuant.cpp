@@ -255,6 +255,12 @@ TrQuant::TrQuant( bool enableOpt ) : m_scalingListEnabled(false), m_quant( nullp
     initTrQuantX86();
   }
 #endif
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_TRAFO
+  if( enableOpt )
+  {
+    initTrQuantARM();
+  }
+#endif
 }
 
 TrQuant::~TrQuant()
@@ -304,7 +310,8 @@ void TrQuant::init( const Quant* otherQuant,
                     const bool bUseRDOQTS,
                     const bool scalingListsEnabled,
                     const bool bEnc,
-                    const int  thrVal
+                    const int  thrVal,
+                    const int  sbbSkipThrVal
 )
 {
   m_bEnc = bEnc;
@@ -314,7 +321,7 @@ void TrQuant::init( const Quant* otherQuant,
 
   m_quant = new(std::nothrow) DepQuant( otherQuant, bEnc, scalingListsEnabled );
   CHECK( !m_quant, "allocation failed" );
-  m_quant->init( rdoq, bUseRDOQTS, thrVal );
+  m_quant->init( rdoq, bUseRDOQTS, thrVal, sbbSkipThrVal );
 }
 
 
@@ -520,7 +527,10 @@ void TrQuant::xT( const TransformUnit& tu, const ComponentID compID, const CPelB
   const int  resiStride = resi.stride;
 
 #if ENABLE_SIMD_TRAFO
-  if( width & 3 )
+  // the first stage of a 2-D transform may read the residual as it is
+  const auto fwdPel = width > 1 && height > 1 ? g_tCoeffOps.fastFwdPel[trTypeHor][transformWidthIndex] : nullptr;
+
+  if( !fwdPel && ( width & 3 ) )
 #endif
   {
     for( int y = 0; y < height; y++ )
@@ -532,11 +542,11 @@ void TrQuant::xT( const TransformUnit& tu, const ComponentID compID, const CPelB
     }
   }
 #if ENABLE_SIMD_TRAFO
-  else if( width & 7 )
+  else if( !fwdPel && ( width & 7 ) )
   {
     g_tCoeffOps.cpyCoeff4( resiBuf, resiStride, block, width, height );
   }
-  else
+  else if( !fwdPel )
   {
     g_tCoeffOps.cpyCoeff8( resiBuf, resiStride, block, width, height );
   }
@@ -548,14 +558,34 @@ void TrQuant::xT( const TransformUnit& tu, const ComponentID compID, const CPelB
     const int shift_2nd =  (Log2(height))            + TRANSFORM_MATRIX_SHIFT;
     CHECK( shift_1st < 0, "Negative shift" );
     CHECK( shift_2nd < 0, "Negative shift" );
-    fastFwdTrans[trTypeHor][transformWidthIndex](block, tmp, shift_1st, height, 0, skipWidth);
+#if ENABLE_SIMD_TRAFO
+    if( fwdPel )
+    {
+      fwdPel( resiBuf, resiStride, tmp, shift_1st, height, skipWidth );
+    }
+    else
+#endif
+    {
+      fastFwdTrans[trTypeHor][transformWidthIndex](block, tmp, shift_1st, height, 0, skipWidth);
+    }
     fastFwdTrans[trTypeVer][transformHeightIndex](tmp, dstCoeff.buf, shift_2nd, width, skipWidth, skipHeight);
+    // The kernels leave the rows past the cut-off as they were. The second stage never reads those of the first stage. In the
+    // coefficients, the RDOQ check reads 32 rows and the comparison of transforms reads blocks up to 32 rows, so 64 rows need no clear.
+    if( skipHeight && height < 64 )
+    {
+      memset( dstCoeff.buf + width * ( height - skipHeight ), 0, sizeof( TCoeff ) * width * skipHeight );
+    }
   }
   else if (height == 1)   // 1-D horizontal transform
   {
     const int shift = ((Log2(width )) + bitDepth + TRANSFORM_MATRIX_SHIFT) - maxLog2TrDynamicRange;
     CHECK( shift < 0, "Negative shift" );
     fastFwdTrans[trTypeHor][transformWidthIndex](block, dstCoeff.buf, shift, 1, 0, skipWidth);
+    // The RDOQ check reads the coefficients past the cut-off of a single row.
+    if( skipWidth )
+    {
+      memset( dstCoeff.buf + width - skipWidth, 0, sizeof( TCoeff ) * skipWidth );
+    }
   }
   else   // if (iWidth == 1) //1-D vertical transform
   {
@@ -563,9 +593,42 @@ void TrQuant::xT( const TransformUnit& tu, const ComponentID compID, const CPelB
     CHECK(shift < 0, "Negative shift");
     CHECKD((transformHeightIndex < 0), "There is a problem with the height.");
     fastFwdTrans[trTypeVer][transformHeightIndex](block, dstCoeff.buf, shift, 1, 0, skipHeight);
+    // The RDOQ check reads the coefficients past the cut-off of a single column up to row 32.
+    if( skipHeight )
+    {
+      memset( dstCoeff.buf + height - skipHeight, 0, sizeof( TCoeff ) * skipHeight );
+    }
   }
 }
 
+
+// How many lines and rows of a coefficient block can hold coefficients, from the last scan position. The groups go by rising
+// diagonals of the block, and within a diagonal from the bottom left. So all earlier groups lie on lower diagonals or to the left
+// on this one, and in the first group the coefficients go by diagonals in the same way. Both round up to a multiple of 4, as the
+// matrix kernels' rows have to be one, and the first stage's lines are the second stage's rows.
+static inline void getCoeffExtent( const int lastPos, const int width, const int height, int& numLines, int& numRows )
+{
+  const ScanElement& last    = getScanOrder( SCAN_GROUPED_4x4, Log2( width ), Log2( height ) )[std::max( lastPos, 0 )];
+  const uint32_t*    log2Sbb = g_log2SbbSize[Log2( width )][Log2( height )];
+  const int          groupX  = last.x >> log2Sbb[0];
+  const int          groupY  = last.y >> log2Sbb[1];
+  const int          rank    = groupX + groupY;
+
+  int lines, rows;
+  if( rank == 0 )
+  {
+    lines = std::min<int>( last.x + last.y + 1, 1 << log2Sbb[0] );
+    rows  = std::min<int>( last.x + last.y + 1, 1 << log2Sbb[1] );
+  }
+  else
+  {
+    lines = std::max( rank, groupX + 1 ) << log2Sbb[0];
+    rows  = ( rank + 1 ) << log2Sbb[1];
+  }
+
+  numLines = std::min( width,  ( lines + 3 ) & ~3 );
+  numRows  = std::min( height, ( rows  + 3 ) & ~3 );
+}
 
 void TrQuant::xIT( const TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pCoeff, PelBuf& pResidual )
 {
@@ -612,7 +675,24 @@ void TrQuant::xIT( const TransformUnit& tu, const ComponentID compID, const CCoe
     const int shift_2nd = ( TRANSFORM_MATRIX_SHIFT + maxLog2TrDynamicRange - 1 ) - bitDepth;
     CHECK( shift_1st < 0, "Negative shift" );
     CHECK( shift_2nd < 0, "Negative shift" );
+    // LFNST writes its own region, which the zero-out above already gives. Otherwise the coefficients stop at the last scan position.
+    if( !tu.cu->lfnstIdx )
+    {
+      int numLines, numRows;
+      getCoeffExtent( tu.lastPos[compID], width, height, numLines, numRows );
+      skipWidth  = std::max( skipWidth , width  - numLines );
+      skipHeight = std::max( skipHeight, height - numRows  );
+    }
     fastInvTrans[trTypeVer][transformHeightIndex](pCoeff.buf, tmp, shift_1st, width, skipWidth, skipHeight, clipMinimum, clipMaximum);
+#if ENABLE_SIMD_TRAFO
+    // the matrix kernels stop at their cutoff, so only the butterflies read the lines the first stage skips
+    if( width <= 8 && skipWidth )
+#else
+    if( skipWidth )
+#endif
+    {
+      memset( tmp + ( width - skipWidth ) * height, 0, skipWidth * height * sizeof( TCoeff ) );
+    }
     fastInvTrans[trTypeHor][transformWidthIndex](tmp, block, shift_2nd, height, 0, skipWidth, clipMinimum, clipMaximum);
   }
   else if (width == 1)   // 1-D vertical transform
@@ -698,7 +778,7 @@ void TrQuant::xQuant(TransformUnit& tu, const ComponentID compID, const CCoeffBu
 }
 
 
-void TrQuant::transformNxN(TransformUnit &tu, const ComponentID compID, const QpParam &cQP, TCoeff &uiAbsSum, const Ctx &ctx, const bool loadTr)
+void TrQuant::transformNxN(TransformUnit &tu, const ComponentID compID, const QpParam &cQP, TCoeff &uiAbsSum, const Ctx &ctx, const bool loadTr, const LfnstPrimary lfnstPrimary)
 {
         CodingStructure &cs = *tu.cs;
   const CompArea& rect      = tu.blocks[compID];
@@ -722,12 +802,16 @@ void TrQuant::transformNxN(TransformUnit &tu, const ComponentID compID, const Qp
   CHECK( cs.sps->getMaxTbSize() < uiWidth, "Unsupported transformation size" );
 
   CoeffBuf tempCoeff(loadTr ? m_mtsCoeffs[tu.mtsIdx[compID]] : m_plTempCoeff, rect);
-  if (!loadTr)
+  if (!loadTr && lfnstPrimary != LFNST_PRIMARY_KNOWN)
   {
     DTRACE_PEL_BUF( D_RESIDUALS, resiBuf, tu, tu.cu->predMode, compID );
     if (tu.mtsIdx[compID] == MTS_SKIP)
     {
       xTransformSkip(tu, compID, resiBuf, tempCoeff.buf);
+    }
+    else if( m_keepPrimary )
+    {
+      xTOrKept(tu, compID, resiBuf, tempCoeff, uiWidth, uiHeight);
     }
     else
     {
@@ -736,7 +820,7 @@ void TrQuant::transformNxN(TransformUnit &tu, const ComponentID compID, const Qp
   }
   if (cs.sps->LFNST)
   {
-    xFwdLfnst(tu, compID, loadTr);
+    xFwdLfnst(tu, compID, loadTr, lfnstPrimary);
   }
   DTRACE_COEFF_BUF( D_TCOEFF, tempCoeff, tu, tu.cu->predMode, compID );
 
@@ -746,6 +830,69 @@ void TrQuant::transformNxN(TransformUnit &tu, const ComponentID compID, const Qp
 
   // set coded block flag (CBF)
   TU::setCbfAtDepth (tu, compID, tu.depth, uiAbsSum > 0);
+}
+
+void TrQuant::keepPrimaryCoeffs( const bool keep )
+{
+  m_keepPrimary = keep;
+  for( KeptPrimaryCoeffs& kept : m_keptPrimary )
+  {
+    kept.valid = false;
+  }
+}
+
+// The size is a template parameter because compilers inline a memcpy of known size. A call per row would cost about as much
+// as the transform this is there to save.
+template<int size>
+static inline void copyCoeffSquare( TCoeff* dst, const int dstStride, const TCoeff* src, const int srcStride )
+{
+  for( int y = 0; y < size; y++ )
+  {
+    memcpy( dst + y * dstStride, src + y * srcStride, size * sizeof( TCoeff ) );
+  }
+}
+
+// With an LFNST index the primary transform stops at the coefficients LFNST reads, and these don't depend on the index.
+// They are kept from the first transform of a residual, with or without LFNST, if the next one has the same transform type.
+void TrQuant::xTOrKept( const TransformUnit& tu, const ComponentID compID, const CPelBuf& resi, CoeffBuf& dstCoeff, const int width, const int height )
+{
+  int trTypeHor = DCT2;
+  int trTypeVer = DCT2;
+  xSetTrTypes( tu, compID, width, height, trTypeHor, trTypeVer );
+
+  KeptPrimaryCoeffs& kept   = m_keptPrimary[tu.jointCbCr ? MAX_NUM_COMP + tu.jointCbCr - 1 : compID];
+  const int          keptW  = 8;   // kept.coeffs has room for 8 x 8 coefficients
+  const bool         big    = width >= 8 && height >= 8;
+  const int          sbSize = big ? 8 : 4;
+
+  if( tu.cu->lfnstIdx && kept.valid && kept.trTypeHor == trTypeHor && kept.trTypeVer == trTypeVer )
+  {
+    // Like xT, which doesn't clear the rows past the cut-off of a block of 64 rows.
+    memset( dstCoeff.buf, 0, sizeof( TCoeff ) * width * ( height < 64 ? height : sbSize ) );
+    if( big )
+    {
+      copyCoeffSquare<8>( dstCoeff.buf, width, kept.coeffs, keptW );
+    }
+    else
+    {
+      copyCoeffSquare<4>( dstCoeff.buf, width, kept.coeffs, keptW );
+    }
+    return;
+  }
+
+  xT( tu, compID, resi, dstCoeff, width, height );
+
+  if( big )
+  {
+    copyCoeffSquare<8>( kept.coeffs, keptW, dstCoeff.buf, width );
+  }
+  else
+  {
+    copyCoeffSquare<4>( kept.coeffs, keptW, dstCoeff.buf, width );
+  }
+  kept.trTypeHor = trTypeHor;
+  kept.trTypeVer = trTypeVer;
+  kept.valid     = true;
 }
 
 void TrQuant::checktransformsNxN( TransformUnit &tu, TrModeList *trModes, const int maxCand, const ComponentID compID)
@@ -856,7 +1003,8 @@ void TrQuant::xInvLfnst(const TransformUnit &tu, const ComponentID compID)
   const uint32_t  lfnstIdx = tu.cu->lfnstIdx;
   if (lfnstIdx && tu.mtsIdx[compID] != MTS_SKIP && (CU::isSepTree(*tu.cu) ? true : isLuma(compID)))
   {
-    const CodingUnit& cu = *tu.cs->getCU(area.pos(), toChannelType(compID), TREE_D);
+    const CodingUnit& cu = *tu.cu;
+    CHECKD( tu.cs->getCU( area.pos(), toChannelType( compID ), TREE_D ) != tu.cu, "the TU's CU is not the CU at its position" );
     const bool         whge3 = width >= 8 && height >= 8;
     const ScanElement *scan =
       whge3
@@ -939,12 +1087,24 @@ void TrQuant::xInvLfnst(const TransformUnit &tu, const ComponentID compID)
       }
       else
       {
-        for (y = 0; y < sbSize; y++)
+        // a constant size per row lets the compiler copy each row inline, without dispatching on the size
+        if (sbSize == 4)
         {
-          uint32_t uiStride = (y < 4) ? sbSize : 4;
-          ::memcpy(coeffTemp, lfnstTemp, uiStride * sizeof(TCoeff));
-          lfnstTemp += uiStride;
-          coeffTemp += width;
+          for (y = 0; y < 4; y++, lfnstTemp += 4, coeffTemp += width)
+          {
+            ::memcpy(coeffTemp, lfnstTemp, 4 * sizeof(TCoeff));
+          }
+        }
+        else   // ( sbSize == 8 ): rows 0-3 hold 8 coefficients, rows 4-7 hold 4
+        {
+          for (y = 0; y < 4; y++, lfnstTemp += 8, coeffTemp += width)
+          {
+            ::memcpy(coeffTemp, lfnstTemp, 8 * sizeof(TCoeff));
+          }
+          for (; y < 8; y++, lfnstTemp += 4, coeffTemp += width)
+          {
+            ::memcpy(coeffTemp, lfnstTemp, 4 * sizeof(TCoeff));
+          }
         }
       }
     }
@@ -952,15 +1112,16 @@ void TrQuant::xInvLfnst(const TransformUnit &tu, const ComponentID compID)
 }
 
 
-void TrQuant::xFwdLfnst(const TransformUnit &tu, const ComponentID compID, const bool loadTr)
+void TrQuant::xFwdLfnst(const TransformUnit &tu, const ComponentID compID, const bool loadTr, const LfnstPrimary lfnstPrimary)
 {
   const CompArea &area     = tu.blocks[compID];
   const uint32_t  width    = area.width;
   const uint32_t  height   = area.height;
   const uint32_t  lfnstIdx = tu.cu->lfnstIdx;
-  if (lfnstIdx && tu.mtsIdx[compID] != MTS_SKIP && (CU::isSepTree(*tu.cu) ? true : isLuma(compID)))
+  if ((lfnstIdx || lfnstPrimary == LFNST_PRIMARY_KEEP) && tu.mtsIdx[compID] != MTS_SKIP && (CU::isSepTree(*tu.cu) ? true : isLuma(compID)))
   {
-    const CodingUnit& cu = *tu.cs->getCU(area.pos(), toChannelType(compID), TREE_D);
+    const CodingUnit& cu = *tu.cu;
+    CHECKD( tu.cs->getCU( area.pos(), toChannelType( compID ), TREE_D ) != tu.cu, "the TU's CU is not the CU at its position" );
     const bool         whge3 = width >= 8 && height >= 8;
     const ScanElement *scan =
       whge3
@@ -997,10 +1158,27 @@ void TrQuant::xFwdLfnst(const TransformUnit &tu, const ComponentID compID, const
       TCoeff*   tempCoeff     = loadTr ? m_mtsCoeffs[tu.mtsIdx[compID]] : m_plTempCoeff;
 
       int y;
-      lfnstTemp = m_tempInMatrix;   // forward low frequency non-separable transform
+      lfnstTemp = m_lfnstFwdIn;   // forward low frequency non-separable transform
       coeffTemp = tempCoeff;
 
-      if (transposeFlag)
+#if DEBUG_EXTRA_CHECKS
+      // The caller's loop (IntraSearch::xIntraCodingLumaQT) keeps the input with an LFNST candidate of a TU's DCT2
+      // primary transform and uses it with the next ones of the same prediction.
+      const LfnstFwdInKey key = { area, cu.intraDir[toChannelType( compID )], cu.mipFlag };
+      if( lfnstPrimary == LFNST_PRIMARY_KEEP )
+      {
+        int trTypeHor = DCT2, trTypeVer = DCT2;
+        xSetTrTypes( tu, compID, width, height, trTypeHor, trTypeVer );
+        CHECK( tu.mtsIdx[compID] != MTS_DCT2_DCT2 || trTypeHor != DCT2 || trTypeVer != DCT2, "LFNST input kept from a primary transform other than DCT2" );
+        m_lfnstFwdInKey = key;
+      }
+      CHECK( lfnstPrimary == LFNST_PRIMARY_KNOWN && !( m_lfnstFwdInKey == key ), "the kept LFNST input is of another TU or prediction" );
+#endif
+      if (lfnstPrimary == LFNST_PRIMARY_KNOWN)
+      {
+        // m_lfnstFwdIn holds it, and only the first coefficient group is quantized: the rest of the block isn't read
+      }
+      else if (transposeFlag)
       {
         if (sbSize == 4)
         {
@@ -1036,25 +1214,63 @@ void TrQuant::xFwdLfnst(const TransformUnit &tu, const ComponentID compID, const
       }
       else
       {
-        for (y = 0; y < sbSize; y++)
+        // a constant size per row lets the compiler copy each row inline, without dispatching on the size
+        if (sbSize == 4)
         {
-          uint32_t uiStride = (y < 4) ? sbSize : 4;
-          ::memcpy(lfnstTemp, coeffTemp, uiStride * sizeof(TCoeff));
-          lfnstTemp += uiStride;
-          coeffTemp += width;
+          for (y = 0; y < 4; y++, lfnstTemp += 4, coeffTemp += width)
+          {
+            ::memcpy(lfnstTemp, coeffTemp, 4 * sizeof(TCoeff));
+          }
+        }
+        else   // ( sbSize == 8 ): rows 0-3 hold 8 coefficients, rows 4-7 hold 4
+        {
+          for (y = 0; y < 4; y++, lfnstTemp += 8, coeffTemp += width)
+          {
+            ::memcpy(lfnstTemp, coeffTemp, 8 * sizeof(TCoeff));
+          }
+          for (; y < 8; y++, lfnstTemp += 4, coeffTemp += width)
+          {
+            ::memcpy(lfnstTemp, coeffTemp, 4 * sizeof(TCoeff));
+          }
         }
       }
 
-      m_fwdLfnstNxN( m_tempInMatrix, m_tempOutMatrix, g_lfnstLut[intraMode], lfnstIdx - 1, sbSize, ( tu4x4Flag || tu8x8Flag ) ? 8 : 16 );
-
-      lfnstTemp                        = m_tempOutMatrix;   // forward spectral rearrangement
-      coeffTemp                        = tempCoeff;
-      const ScanElement *scanPtr       = scan;
-      int                lfnstCoeffNum = (sbSize == 4) ? sbSize * sbSize : 48;
-      for (y = 0; y < lfnstCoeffNum; y++)
+      if (!lfnstIdx)
       {
-        coeffTemp[scanPtr->idx] = *lfnstTemp++;
-        scanPtr++;
+        return;
+      }
+
+      const int zeroOutSize = (tu4x4Flag || tu8x8Flag) ? 8 : 16;   // outputs that can be nonzero; the transform zeroes the rest
+      m_fwdLfnstNxN( m_lfnstFwdIn, m_tempOutMatrix, g_lfnstLut[intraMode], lfnstIdx - 1, sbSize, zeroOutSize );
+
+      // forward spectral rearrangement: the first 16 (sbSize 4) or 48 (sbSize 8) positions of the scan take the outputs.
+      // They are the top-left 4x4 group, or the 8x8 group without its bottom-right 4x4: where some outputs are zero,
+      // clear that region row by row and place only the first zeroOutSize outputs.
+      coeffTemp = tempCoeff;
+      if (sbSize == 4)
+      {
+        if (zeroOutSize < 16)
+        {
+          for (y = 0; y < 4; y++)
+          {
+            ::memset(coeffTemp + y * width, 0, 4 * sizeof(TCoeff));
+          }
+        }
+      }
+      else   // ( sbSize == 8 ): 48 positions, rows 0-3 of 8 and rows 4-7 of 4
+      {
+        for (y = 0; y < 4; y++)
+        {
+          ::memset(coeffTemp + y * width, 0, 8 * sizeof(TCoeff));
+        }
+        for (; y < 8; y++)
+        {
+          ::memset(coeffTemp + y * width, 0, 4 * sizeof(TCoeff));
+        }
+      }
+      for (y = 0; y < zeroOutSize; y++)
+      {
+        coeffTemp[scan[y].idx] = m_tempOutMatrix[y];
       }
     }
   }

@@ -249,120 +249,6 @@ static bool fgaIsZeroBlock_neon( const Pel* src, int stride )
   return ( vgetq_lane_u64( any, 0 ) | vgetq_lane_u64( any, 1 ) ) == 0;
 }
 
-// Every 32-bit lane of the square sums adds two squares per row over 16 rows, at most 32 * 4095^2 at 12 bits; the
-// lanes are added as unsigned, as in the x86 kernel.
-static void fgaBlockSums_neon( const Pel* src, int stride, int64_t& sum, int64_t& sumSq )
-{
-  int32x4_t s = vdupq_n_s32( 0 ), qLo = vdupq_n_s32( 0 ), qHi = vdupq_n_s32( 0 );
-  for( int y = 0; y < 16; y++, src += stride )
-  {
-    const int16x8_t v0 = vld1q_s16( src ), v1 = vld1q_s16( src + 8 );
-    s   = vpadalq_s16( vpadalq_s16( s, v0 ), v1 );
-    qLo = vmlal_s16( vmlal_s16( qLo, vget_low_s16( v0 ), vget_low_s16( v0 ) ), vget_low_s16( v1 ), vget_low_s16( v1 ) );
-    qHi = vmlal_s16( vmlal_s16( qHi, vget_high_s16( v0 ), vget_high_s16( v0 ) ), vget_high_s16( v1 ), vget_high_s16( v1 ) );
-  }
-  sum   = horizontal_add_s32x4( s );
-  sumSq = (int64_t) ( horizontal_add_long_u32x4( vreinterpretq_u32_s32( qLo ) ) + horizontal_add_long_u32x4( vreinterpretq_u32_s32( qHi ) ) );
-}
-
-// 16x16 DCT with multiply-accumulate by a broadcast scalar: the horizontal stage adds sample k times basis column k
-// to 16 frequencies, the vertical stage adds row k of the first stage times one basis value. Rounding, shifts,
-// saturation and clipping are those of fgaSquaredDct16Core and the x86 kernel, so the result is identical.
-static void fgaSquaredDct16_neon( const Pel* src, int stride, int maxRange, double* sum )
-{
-  constexpr int N = 16;
-  const TMatrixCoeff* tr = g_trCoreDCT2P16[ TRANSFORM_FORWARD ][ 0 ];
-
-  int16_t basisColumns[ N ][ N ];   // basisColumns[ k ][ u ] = T[ u ][ k ]
-  for( int k = 0; k < N; k++ )
-  {
-    for( int u = 0; u < N; u++ )
-    {
-      basisColumns[ k ][ u ] = tr[ u * N + k ];
-    }
-  }
-
-  int16_t g[ N ][ N ];   // first stage: g[ row ][ horizontal frequency ]
-  for( int y = 0; y < N; y++ )
-  {
-    const Pel* row = src + y * stride;
-    int32x4_t acc[ 4 ] = { vdupq_n_s32( 0 ), vdupq_n_s32( 0 ), vdupq_n_s32( 0 ), vdupq_n_s32( 0 ) };
-    for( int k = 0; k < N; k++ )
-    {
-      for( int q = 0; q < 4; q++ )
-      {
-        acc[ q ] = vmlal_n_s16( acc[ q ], vld1_s16( &basisColumns[ k ][ 4 * q ] ), row[ k ] );
-      }
-    }
-    // ( acc + 128 ) >> 8, saturated to 16 bits as the x86 pack does
-    vst1q_s16( &g[ y ][ 0 ], vcombine_s16( vqrshrn_n_s32( acc[ 0 ], 8 ), vqrshrn_n_s32( acc[ 1 ], 8 ) ) );
-    vst1q_s16( &g[ y ][ 8 ], vcombine_s16( vqrshrn_n_s32( acc[ 2 ], 8 ), vqrshrn_n_s32( acc[ 3 ], 8 ) ) );
-  }
-
-  const int32x4_t vmax = vdupq_n_s32( maxRange ), vmin = vdupq_n_s32( -maxRange );
-  int32_t c[ N ];   // second stage, one vertical frequency
-  for( int v = 0; v < N; v++ )
-  {
-    int32x4_t acc[ 4 ] = { vdupq_n_s32( 0 ), vdupq_n_s32( 0 ), vdupq_n_s32( 0 ), vdupq_n_s32( 0 ) };
-    for( int k = 0; k < N; k++ )
-    {
-      const int16_t t = tr[ v * N + k ];
-      for( int q = 0; q < 4; q++ )
-      {
-        acc[ q ] = vmlal_n_s16( acc[ q ], vld1_s16( &g[ k ][ 4 * q ] ), t );
-      }
-    }
-    for( int q = 0; q < 4; q++ )
-    {
-      vst1q_s32( &c[ 4 * q ], vmaxq_s32( vmin, vminq_s32( vmax, vrshrq_n_s32( acc[ q ], 8 ) ) ) );
-    }
-    for( int u = 0; u < N; u++ )
-    {
-      sum[ u * N + v ] += (double) c[ u ] * c[ u ];
-    }
-  }
-}
-
-// 4x downsampling: the four rows are added in 16 bits (at most 4 * 4095), then groups of four samples by two pairwise
-// additions.
-static void fgaDownsample4_neon( const Pel* src, int stride, int n, Pel* dst )
-{
-  int x = 0;
-  for( ; x + 4 <= n; x += 4 )
-  {
-    const Pel* s = src + 4 * x;
-    int16x8_t a = vld1q_s16( s ), b = vld1q_s16( s + 8 );
-    for( int y = 1; y < 4; y++ )
-    {
-      a = vaddq_s16( a, vld1q_s16( s + y * stride ) );
-      b = vaddq_s16( b, vld1q_s16( s + y * stride + 8 ) );
-    }
-    const int32x4_t q = pairwise_add_s32x4( vpaddlq_s16( a ), vpaddlq_s16( b ) );
-    vst1_s16( dst + x, vqmovn_s32( vrshrq_n_s32( q, 4 ) ) );   // ( sum + 8 ) >> 4
-  }
-  fgaDownsample4Core( src + 4 * x, stride, n - x, dst + x );
-}
-
-// SAD of 4x4 blocks: absolute differences of four rows added in 16 bits (at most 4 * 4095), then groups of four
-// samples by two pairwise additions.
-static void fgaSad4x4Row_neon( const Pel* cur, int curStride, const Pel* ref, int refStride, int n, int* sad )
-{
-  int b = 0;
-  for( ; b + 4 <= n; b += 4 )
-  {
-    int16x8_t lo = vdupq_n_s16( 0 ), hi = vdupq_n_s16( 0 );
-    for( int y = 0; y < 4; y++ )
-    {
-      const Pel* c = cur + y * curStride + 4 * b;
-      const Pel* r = ref + y * refStride + 4 * b;
-      lo = vaddq_s16( lo, vabdq_s16( vld1q_s16( c ), vld1q_s16( r ) ) );
-      hi = vaddq_s16( hi, vabdq_s16( vld1q_s16( c + 8 ), vld1q_s16( r + 8 ) ) );
-    }
-    vst1q_s32( sad + b, pairwise_add_s32x4( vpaddlq_s16( lo ), vpaddlq_s16( hi ) ) );
-  }
-  fgaSad4x4RowCore( cur + 4 * b, curStride, ref + 4 * b, refStride, n - b, sad + b );
-}
-
 static void fgaResidualRow_neon( const Pel* cur, const Pel* prev, const Pel* next, int n, Pel* dst )
 {
   int x = 0;
@@ -395,10 +281,6 @@ void FGAnalyzer::_initFGAnalyzerARM<NEON>( FgaRowKernels& k )
   k.classify     = fgaClassify_neon;
   k.findEqual    = fgaFindEqual_neon;
   k.isZeroBlock  = fgaIsZeroBlock_neon;
-  k.blockSums    = fgaBlockSums_neon;
-  k.squaredDct16 = fgaSquaredDct16_neon;
-  k.downsample4  = fgaDownsample4_neon;
-  k.sad4x4Row    = fgaSad4x4Row_neon;
   k.residualRow  = fgaResidualRow_neon;
 }
 

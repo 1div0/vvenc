@@ -60,8 +60,10 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonLib/AffineGradientSearch.h"
 #include "CommonLib/AdaptiveLoopFilter.h"
 #include "CommonLib/SampleAdaptiveOffset.h"
+#include "EncoderLib/BvSearchOps.h"
 #include "EncoderLib/EncAdaptiveLoopFilter.h"
 #include "EncoderLib/SEIFilmGrainAnalyzer.h"
+#include "EncoderLib/CuTree.h"
 
 namespace vvenc
 {
@@ -75,15 +77,6 @@ void AdaptiveLoopFilter::initAdaptiveLoopFilterARM()
   if( vext >= NEON )
   {
     _initAdaptiveLoopFilterARM<NEON>();
-  }
-}
-
-void AlfCovariance::initAlfCovarianceARM()
-{
-  auto vext = read_arm_extension_flags();
-  if( vext >= NEON )
-  {
-    _initAlfCovarianceARM<NEON>();
   }
 }
 
@@ -110,6 +103,17 @@ void AffineGradientSearch::initAffineGradientSearchARM()
   if( vext >= NEON )
   {
     _initAffineGradientSearchARM<NEON>();
+  }
+}
+#endif
+
+#if ENABLE_SIMD_OPT
+void BvSearchOps::initBvSearchOpsARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initBvSearchOpsARM<NEON>();
   }
 }
 #endif
@@ -159,6 +163,12 @@ void PelBufferOps::initPelBufOpsARM()
   {
     _initPelBufOpsARM<NEON>();
   }
+#if TARGET_SIMD_ARM_SVE
+  if( vext >= SVE )
+  {
+    _initPelBufOpsARM<SVE>();
+  }
+#endif // TARGET_SIMD_ARM_SVE
 }
 #endif
 
@@ -197,6 +207,21 @@ void FGAnalyzer::initFGAnalyzerARM( FgaRowKernels& k )
 #endif // ENABLE_SIMD_OPT_FGA
 
 #if ENABLE_SIMD_OPT_MCTF
+void MotionSearch::initMotionSearch_ARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initMotionSearch_ARM<NEON>();
+  }
+#if TARGET_SIMD_ARM_SVE
+  if( vext >= SVE )
+  {
+    _initMotionSearch_ARM<SVE>();
+  }
+#endif // TARGET_SIMD_ARM_SVE
+}
+
 void MCTF::initMCTF_ARM()
 {
   auto vext = read_arm_extension_flags();
@@ -232,10 +257,31 @@ void TCoeffOps::initTCoeffOpsARM()
   {
     _initTCoeffOpsARM<NEON>();
   }
+#if TARGET_SIMD_ARM_I8MM
+  if( vext >= I8MM )
+  {
+    _initTCoeffOpsARM<I8MM>();
+  }
+#endif  // TARGET_SIMD_ARM_I8MM
 #if TARGET_SIMD_ARM_SVE
   if( vext >= SVE )
   {
     _initTCoeffOpsARM<SVE>();
+  }
+#endif  // TARGET_SIMD_ARM_SVE
+}
+
+void TrQuant::initTrQuantARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initTrQuantARM<NEON>();
+  }
+#if TARGET_SIMD_ARM_SVE
+  if( vext >= SVE )
+  {
+    _initTrQuantARM<SVE>();
   }
 #endif  // TARGET_SIMD_ARM_SVE
 }
@@ -249,6 +295,12 @@ void InterPredInterpolation::initInterPredictionARM()
   {
     _initInterPredictionARM<NEON>();
   }
+#if TARGET_SIMD_ARM_SVE && ENABLE_SIMD_OPT_MCIF
+  if( vext >= SVE )
+  {
+    _initInterPredictionARM<SVE>();
+  }
+#endif
 }
 #endif
 
@@ -273,6 +325,17 @@ void LoopFilter::initLoopFilterARM()
   }
 }
 #endif  // ENABLE_SIMD_DBLF
+
+#if ENABLE_SIMD_OPT
+void CuTree::initCuTreeARM()
+{
+  auto vext = read_arm_extension_flags();
+  if( vext >= NEON )
+  {
+    _initCuTreeARM<NEON>();
+  }
+}
+#endif
 
 #endif  // TARGET_SIMD_ARM
 

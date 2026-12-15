@@ -2155,7 +2155,18 @@ void CABACWriter::transform_unit( const TransformUnit& tu, CUCtx& cuCtx, Partiti
 
   if( cbfLuma )
   {
-    residual_coding( tu, COMP_Y, &cuCtx );
+    if( m_tuResiBits && m_tuResiBits[COMP_Y] != TU_RESI_BITS_UNKNOWN )
+    {
+      addEstFracBits( m_tuResiBits[COMP_Y] );
+      if( m_tuLumaResiFlags )
+      {
+        cuCtx.addResidualFlags( *m_tuLumaResiFlags );
+      }
+    }
+    else
+    {
+      residual_coding( tu, COMP_Y, &cuCtx );
+    }
   }
   if( !lumaOnly )
   {
@@ -2163,7 +2174,14 @@ void CABACWriter::transform_unit( const TransformUnit& tu, CUCtx& cuCtx, Partiti
     {
       if( cbf[ compID ] )
       {
-        residual_coding( tu, compID, &cuCtx );
+        if( m_tuResiBits && m_tuResiBits[compID] != TU_RESI_BITS_UNKNOWN )
+        {
+          addEstFracBits( m_tuResiBits[compID] );
+        }
+        else
+        {
+          residual_coding( tu, compID, &cuCtx );
+        }
       }
     }
   }
@@ -2247,6 +2265,9 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
     return;
   }
 
+#if DEBUG_EXTRA_CHECKS
+  const Ctx ctxBefore( getCtx() );
+#endif
   ts_flag            ( tu, compID );
 
   if( tu.mtsIdx[compID] == MTS_SKIP && !tu.cs->slice->tsResidualCodingDisabled )
@@ -2259,16 +2280,63 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
   bool signHiding  = cu.cs->slice->signDataHidingEnabled;
 
   // init coeff coding context
-  CoeffCodingContext  cctx    ( tu, compID, signHiding, false, m_tplBuf );
+  CoeffCodingContext  cctx    ( tu, compID, signHiding, false, m_tplBuf, tu.lastPos[compID] );
   const TCoeffSig*    coeff   = tu.getCoeffs( compID ).buf;
+
+#if DEBUG_EXTRA_CHECKS
+  {
+    // The Rice parameter template (CoeffCodingContext::templateAbsSum) reads up to two rows and columns past the coded
+    // area of a block wider or higher than JVET_C0024_ZERO_OUT_TH. The decoder sees zeros there, so these levels must be
+    // zero. The quantizers don't clear the whole level buffer of such a block: DepQuant::xQuantDQ clears only its first
+    // JVET_C0024_ZERO_OUT_TH + 2 rows (levelRowsToClear).
+    const unsigned w = tu.blocks[compID].width;
+    const unsigned h = tu.blocks[compID].height;
+    const unsigned codedW = std::min<unsigned>( w, JVET_C0024_ZERO_OUT_TH );
+    const unsigned codedH = std::min<unsigned>( h, JVET_C0024_ZERO_OUT_TH );
+    for( unsigned y = 0; y < std::min( h, codedH + 2 ); y++ )
+    {
+      for( unsigned x = y < codedH ? codedW : 0; x < std::min( w, codedW + 2 ); x++ )
+      {
+        CHECK( coeff[y * w + x] != 0, "level outside the coded area read by the Rice parameter template isn't zero" );
+      }
+    }
+  }
+#endif
 
   // determine and set last coeff position and sig group flags
   int                      scanPosLast = tu.lastPos[compID];
   std::bitset<MLS_GRP_NUM> sigGroupFlags;
 
-  for( int subSetId = 0; subSetId <= ( scanPosLast >> cctx.log2CGSize() ); subSetId++ )
+  CHECK( scanPosLast < 0, "Coefficient coding called for empty TU" );
+
+  // the last subset holds the last coefficient, which isn't zero
+  const int lastSubSet = scanPosLast >> cctx.log2CGSize();
+  sigGroupFlags.set( lastSubSet );
+
+  const bool     cg4x4 = cctx.log2CGWidth() == 2 && cctx.log2CGHeight() == 2;
+  const unsigned width = cctx.width();
+  static_assert( sizeof( TCoeffSig ) == 2, "four coefficients in 8 bytes" );
+
+  for( int subSetId = 0; subSetId < lastSubSet; subSetId++ )
   {
     const int scanPosStart = subSetId << cctx.log2CGSize();
+
+    if( cg4x4 )
+    {
+      // the subset's first position is the top left of its 4x4 group: its four rows, read together
+      const TCoeffSig* row = coeff + cctx.blockPos( scanPosStart );
+      uint64_t r0, r1, r2, r3;
+      memcpy( &r0, row, 8 );
+      memcpy( &r1, row + width, 8 );
+      memcpy( &r2, row + 2 * width, 8 );
+      memcpy( &r3, row + 3 * width, 8 );
+      if( r0 | r1 | r2 | r3 )
+      {
+        sigGroupFlags.set( subSetId );
+      }
+      continue;
+    }
+
     const int scanPosEnd   = scanPosStart + ( 1 << cctx.log2CGSize() ) - 1;
 
     for( int scanPos = scanPosEnd; scanPos >= scanPosStart; scanPos-- )
@@ -2282,7 +2350,6 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
       }
     }
   }
-  CHECK( scanPosLast < 0, "Coefficient coding called for empty TU" );
   cctx.setScanPosLast(scanPosLast);
 
   if( cuCtx && tu.mtsIdx[compID] != MTS_SKIP && tu.blocks[ compID ].height >= 4 && tu.blocks[ compID ].width >= 4 )
@@ -2332,6 +2399,23 @@ void CABACWriter::residual_coding( const TransformUnit& tu, ComponentID compID, 
       cuCtx->violatesMtsCoeffConstraint = true;
     }
   }
+
+#if DEBUG_EXTRA_CHECKS
+  {
+    // the encoder copies a residual's contexts as Ctx::residualCodingSets
+    Ctx expected( ctxBefore );
+    for( const CtxSet& set : Ctx::residualCodingSets( toChannelType( compID ) ) )
+    {
+      expected = SubCtx( set, getCtx() );
+    }
+    const CtxStore& exp = static_cast<const CtxStore&>( expected );
+    const CtxStore& cur = static_cast<const CtxStore&>( getCtx() );
+    for( unsigned i = 0; i < ContextSetCfg::NumberOfContexts; i++ )
+    {
+      CHECK( memcmp( &exp[i], &cur[i], sizeof( BinProbModel ) ), "residual_coding changed a context outside Ctx::residualCodingSets" );
+    }
+  }
+#endif
 }
 
 
@@ -2573,6 +2657,7 @@ void residual_coding_subblock_bins( CoeffCodingContext& cctx, const TCoeffSig* c
   unsigned  signPattern   =  0;
   int       remRegBins    = cctx.remRegBins;
   int       firstPosMode2 = minSubPos - 1;
+  unsigned  absLevelsOr   = 0;
 
   for( ; nextSigPos >= minSubPos && remRegBins >= 4; nextSigPos-- )
   {
@@ -2581,23 +2666,20 @@ void residual_coding_subblock_bins( CoeffCodingContext& cctx, const TCoeffSig* c
     unsigned  sigFlag    = ( Coeff != 0 );
     if( numNonZero || nextSigPos != inferSigPos )
     {
-      const unsigned sigCtxId = cctx.sigCtxIdAbsWithAcc( nextSigPos, state );
+      const unsigned sigCtxId = cctx.sigCtxIdAbsOnly( nextSigPos, state );
       binCoder.encodeBin( sigFlag, sigCtxId );
       DTRACE( g_trace_ctx, D_SYNTAX_RESI, "sig_bin() bin=%d ctx=%d\n", sigFlag, sigCtxId );
       remRegBins--;
     }
-    else if( nextSigPos != cctx.scanPosLast() )
-    {
-      cctx.sigCtxIdAbsWithAcc( nextSigPos, state ); // required for setting variables that are needed for gtx/par context selection
-    }
 
     if( sigFlag )
     {
-      uint8_t ctxOff = cctx.ctxOffsetAbs();
+      uint8_t ctxOff = nextSigPos != cctx.scanPosLast() ? cctx.ctxOffsetAbsAt( nextSigPos ) : uint8_t( 0 );   // the last position has no selection before it
       numNonZero++;
       firstNZPos  = nextSigPos;
       lastNZPos   = std::max<int>( lastNZPos, nextSigPos );
       int absLevel= abs( Coeff );
+      absLevelsOr |= absLevel;
       remAbsLevel = absLevel - 1;
 
       if( nextSigPos != cctx.scanPosLast() ) signPattern <<= 1;
@@ -2632,17 +2714,21 @@ void residual_coding_subblock_bins( CoeffCodingContext& cctx, const TCoeffSig* c
 
 
   //===== 2nd PASS: Go-rice codes =====
-  for( int scanPos = firstSigPos; scanPos > firstPosMode2; scanPos-- )
+  // only a level of 4 or more has bins here, and most subblocks have none
+  if( absLevelsOr >= 4 )
   {
-    unsigned absLevel = abs( coeff[cctx.blockPos( scanPos )] );
-
-    if( absLevel >= 4 )
+    for( int scanPos = firstSigPos; scanPos > firstPosMode2; scanPos-- )
     {
-      int      sumAll   = cctx.templateAbsSum( scanPos, coeff, 4 );
-      unsigned ricePar  = g_auiGoRiceParsCoeff[sumAll];
-      unsigned rem      = ( absLevel - 4 ) >> 1;
-      binCoder.encodeRemAbsEP( rem, ricePar, COEF_REMAIN_BIN_REDUCTION, cctx.maxLog2TrDRange() );
-      DTRACE( g_trace_ctx, D_SYNTAX_RESI, "rem_val() bin=%d ctx=%d\n", rem, ricePar );
+      unsigned absLevel = abs( coeff[cctx.blockPos( scanPos )] );
+
+      if( absLevel >= 4 )
+      {
+        int      sumAll   = cctx.templateAbsSum( scanPos, coeff, 4 );
+        unsigned ricePar  = g_auiGoRiceParsCoeff[sumAll];
+        unsigned rem      = ( absLevel - 4 ) >> 1;
+        binCoder.encodeRemAbsEP( rem, ricePar, COEF_REMAIN_BIN_REDUCTION, cctx.maxLog2TrDRange() );
+        DTRACE( g_trace_ctx, D_SYNTAX_RESI, "rem_val() bin=%d ctx=%d\n", rem, ricePar );
+      }
     }
   }
 

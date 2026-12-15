@@ -55,6 +55,22 @@ POSSIBILITY OF SUCH DAMAGE.
 namespace vvenc
 {
 
+// true when any of the four lanes of v is non-zero
+static inline bool any_lane_set_u32x4( const uint32x4_t v )
+{
+#if REAL_TARGET_AARCH64
+  return vgetq_lane_u64( vreinterpretq_u64_u32( vpmaxq_u32( v, v ) ), 0 ) != 0;
+#else
+  const uint32x2_t m = vorr_u32( vget_low_u32( v ), vget_high_u32( v ) );
+  return vget_lane_u64( vreinterpret_u64_u32( m ), 0 ) != 0;
+#endif
+}
+
+static inline bool any_lane_set_u8x16( const uint8x16_t v )
+{
+  return any_lane_set_u32x4( vreinterpretq_u32_u8( v ) );
+}
+
 static inline uint16x8_t vvenc_vabaq_s16( uint16x8_t acc, int16x8_t x, int16x8_t y )
 {
   return vreinterpretq_u16_s16( vabaq_s16( vreinterpretq_s16_u16( acc ), x, y ) );
@@ -77,6 +93,30 @@ static inline uint16x4_t vvenc_vsqadd_u16( uint16x4_t a, int16x4_t b )
 #else
   const int16x4_t sum = vqadd_s16( vreinterpret_s16_u16( a ), b );
   return vreinterpret_u16_s16( vmax_s16( vdup_n_s16( 0 ), sum ) );
+#endif
+}
+
+// lane-wise 64-bit equality: all ones or all zeros per lane (armv7 has no 64-bit compare: both 32-bit halves equal)
+static inline uint64x2_t vvenc_vceqq_u64( uint64x2_t a, uint64x2_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vceqq_u64( a, b );
+#else
+  const uint32x4_t eq = vceqq_u32( vreinterpretq_u32_u64( a ), vreinterpretq_u32_u64( b ) );
+  return vreinterpretq_u64_u32( vandq_u32( eq, vrev64q_u32( eq ) ) );
+#endif
+}
+
+// true when any bit of v is set, in either 64-bit lane: the pairwise maximum of the four 32-bit words is non-zero
+static inline bool any_lane_set_u64x2( const uint64x2_t v )
+{
+  const uint32x4_t w = vreinterpretq_u32_u64( v );
+#if REAL_TARGET_AARCH64
+  // the low 64 bits of the pairwise maximum hold max( w0, w1 ) and max( w2, w3 )
+  return vgetq_lane_u64( vreinterpretq_u64_u32( vpmaxq_u32( w, w ) ), 0 ) != 0;
+#else
+  const uint32x2_t m = vmax_u32( vget_low_u32( w ), vget_high_u32( w ) );
+  return vget_lane_u32( vpmax_u32( m, m ), 0 ) != 0;
 #endif
 }
 
@@ -256,6 +296,28 @@ static inline int64x2_t pairwise_add_s64x2( const int64x2_t a, const int64x2_t b
   int64x1_t lo = vadd_s64( vget_low_s64( a ), vget_high_s64( a ) );
   int64x1_t hi = vadd_s64( vget_low_s64( b ), vget_high_s64( b ) );
   return vcombine_s64( lo, hi );
+#endif
+}
+
+static inline uint16x8_t pairwise_max_u16x8( const uint16x8_t a, const uint16x8_t b )
+{
+#if REAL_TARGET_AARCH64
+  return vpmaxq_u16( a, b );
+#else
+  uint16x4_t lo = vpmax_u16( vget_low_u16( a ), vget_high_u16( a ) );
+  uint16x4_t hi = vpmax_u16( vget_low_u16( b ), vget_high_u16( b ) );
+  return vcombine_u16( lo, hi );
+#endif
+}
+
+// the largest of the four lanes of a
+static inline int32_t horizontal_max_s32x4( const int32x4_t a )
+{
+#if REAL_TARGET_AARCH64
+  return vmaxvq_s32( a );
+#else
+  const int32x2_t m = vmax_s32( vget_low_s32( a ), vget_high_s32( a ) );
+  return vget_lane_s32( vpmax_s32( m, m ), 0 );
 #endif
 }
 

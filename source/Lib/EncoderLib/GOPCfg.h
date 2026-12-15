@@ -96,8 +96,16 @@ class GOPCfg
     int  m_minIntraDist;
     int  m_lastIntraPOC;
     bool m_adjustNoLPcodingOrder;
+    int  m_fgaMaxTempDepth;
 
   public:
+    // Whether EncGOP::xGetNalUnitType codes a picture as an IDR. POC 0 with POC0IDR is one. Every other IRAP (a start of an
+    // intra period) is one, except under the refresh types CRA and CRA_CRE: there with POC0IDR none is, and without it
+    // only the first ones are (the first intra picture is coded as an IDR, and the IRAPs after it until an IDR with a POC
+    // above 0 has been coded). Call it in POC order (IRAP pictures are coded in POC order); idrAbove0 carries that state
+    // from one call to the next.
+    static bool isCodedAsIdr( bool isIrap, int poc, bool cra, bool poc0idr, bool& idrAbove0 );
+
     GOPCfg( MsgLog& _m )
       : msg               ( _m )
       , m_gopList         ( nullptr )
@@ -121,6 +129,7 @@ class GOPCfg
       , m_minIntraDist    ( -1 )
       , m_lastIntraPOC    ( -1 )
       , m_adjustNoLPcodingOrder( false )
+      , m_fgaMaxTempDepth ( 0 )
     {
     };
 
@@ -128,7 +137,7 @@ class GOPCfg
     {
     };
 
-    void initGopList( int refreshType, bool poc0idr, int intraPeriod, int gopSize, int leadFrames, bool bPicReordering, const vvencGOPEntry cfgGopList[ VVENC_MAX_GOP ], const vvencMCTF& mctfCfg, int firstPassMode, int m_minIntraDist );
+    void initGopList( int refreshType, bool poc0idr, int intraPeriod, int gopSize, int leadFrames, bool bPicReordering, const vvencGOPEntry cfgGopList[ VVENC_MAX_GOP ], const vvencMCTF& mctfCfg, int firstPassMode, int m_minIntraDist, int fgaMaxTempDepth );
     void getNextGopEntry( GOPEntry& gopEntry );
     void startIntraPeriod( GOPEntry& gopEntry );
     void fixStartOfLastGop( GOPEntry& gopEntry );
@@ -144,6 +153,7 @@ class GOPCfg
     bool hasNonZeroTemporalId() const;
     bool hasLeadingPictures() const;
     bool isChromaDeltaQPEnabled() const;
+    int  getNumFgaPicsPerGop() const;
 
   private:
     int  xGetMinPoc          ( int maxGopSize, const vvencGOPEntry cfgGopList[ VVENC_MAX_GOP ] ) const;
@@ -152,6 +162,7 @@ class GOPCfg
     void xPruneGopList       ( int gopSize, GOPEntryList& gopList ) const;
     void xGetRefsOfNextGop   ( int gopSize, const vvencGOPEntry cfgGopList[ VVENC_MAX_GOP ], int pocOffset, std::vector<int>& pocList ) const;
     void xSetMctfIndex       ( int maxGopSize, GOPEntryList& gopList ) const;
+    void xSetFgaLayer        ( int maxGopSize, GOPEntryList& gopList ) const;
     void xSetSkipFirstPass   ( GOPEntryList& gopList ) const;
     void xCreatePocToGopIdx  ( const GOPEntryList& gopList, bool bShift, std::vector<int>& pocToGopIdx ) const;
     void xSetSTSA            ( GOPEntryList& gopList, const std::vector<int>& pocToGopIdx ) const;

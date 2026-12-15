@@ -94,6 +94,12 @@ struct PelBufferOps
 
   void ( *roundGeo )      ( const Pel* src, Pel* dest, const int numSamples, unsigned rshift, int offset, const ClpRng &clpRng);
   void ( *addAvg )        ( const Pel* src0, const Pel* src1, Pel* dst, int numsamples, unsigned shift, int offset, const ClpRng& clpRng );
+  // GEO: per row, the prefix sums of |org - pred| of GEO_PREFIX_LANES candidates into prefix, and from them the sums over
+  // one run per row. The layout of prefix is private to each pair of functions, so a platform installs both or neither
+  // (checked in initPelBufOps); it holds GEO_PREFIX_LANES * ( width + 1 ) * height values. Lanes that laneUsed marks as
+  // unused may be left out, and their sums are undefined; their pred must still be readable.
+  void ( *geoPrefixSums ) ( const Pel* org, int orgStride, const Pel* const* pred, int predStride, int width, int height, const bool* laneUsed, uint32_t* prefix );
+  void ( *geoRunSads )    ( const uint32_t* prefix, const uint8_t* runStart, const uint8_t* runEnd, int width, int height, const bool* laneUsed, uint32_t* sad );
   void ( *reco  )         ( const Pel* src0, const Pel* src1, Pel* dst, int numSamples, const ClpRng& clpRng );
   void ( *copyClip )      ( const Pel* src0,                  Pel* dst, int numSamples, const ClpRng& clpRng );
   void ( *addAvg4 )       ( const Pel* src0, int src0Stride, const Pel* src1, int src1Stride, Pel* dst, int dstStride, int width, int height,       unsigned shift, int offset, const ClpRng& clpRng );
@@ -116,8 +122,8 @@ struct PelBufferOps
   // the checksum of the decoded picture hash SEI for one plane: the sum, modulo 2^32, of ( p & 0xff ) ^ m and, with
   // twoBytes, ( p >> 8 ) ^ m, where m = ( x & 0xff ) ^ ( y & 0xff ) ^ ( x >> 8 ) ^ ( y >> 8 )
   uint32_t ( *pictureChecksum ) ( const Pel* plane, const ptrdiff_t stride, const int width, const int height, const bool twoBytes );
-  void ( *removeHighFreq8)( Pel* src0, int src0Stride, const Pel* src1, int src1Stride, int width, int height);
-  void ( *removeHighFreq4)( Pel* src0, int src0Stride, const Pel* src1, int src1Stride, int width, int height);
+  void ( *removeHighFreq8)( Pel* dst, int dstStride, const Pel* org, int orgStride, const Pel* other, int otherStride, int width, int height);
+  void ( *removeHighFreq4)( Pel* dst, int dstStride, const Pel* org, int orgStride, const Pel* other, int otherStride, int width, int height);
   void ( *transpose4x4 )  ( const Pel* src,  int srcStride, Pel* dst, int dstStride );
   void ( *transpose8x8 )  ( const Pel* src,  int srcStride, Pel* dst, int dstStride );
   void ( *roundIntVector) ( int* v, int size, unsigned int nShift, const int dmvLimit);
@@ -137,6 +143,10 @@ struct PelBufferOps
   uint64_t ( *HDHighPass2)  (const int width, const int height,const Pel*  pSrc,const Pel* pSM1,const Pel* pSM2,const int iSrcStride,const int iSM1Stride,const int iSM2Stride);
   // block statistics; the sums of squares are exact for samples in 0 ... 2^15 - 1
   uint64_t ( *sumSquaredError )  ( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int width, const int height );
+  // the sums of squared errors of the numX x numY parts of lengthX x lengthY samples of a block, in sums[j][i]; for
+  // samples of up to 12 bits and parts of up to 16 x 16 samples, whose sums fit 32 bits. numX is 4 for the widths from
+  // 8 up, or 2 or 1 for the widths up to 8.
+  void     ( *sumSquaredErrorParts )( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int lengthX, const int lengthY, const int numX, const int numY, uint32_t sums[][4] );
   int64_t  ( *sum )              ( const Pel* src, const ptrdiff_t stride, const int width, const int height );
   void     ( *sumAndSumSquares ) ( const Pel* src, const ptrdiff_t stride, const int width, const int height, int64_t& sum, int64_t& sumSquares );
   // replicates the first / last sample of each row into the marginLeft / marginRight samples before / after the row
@@ -219,7 +229,7 @@ struct AreaBuf : public Size
   T    getAvg               () const;
   void padBorderPel         ( unsigned marginX, unsigned marginY, int dir );
   void addWeightedAvg       ( const AreaBuf<const T>& other1, const AreaBuf<const T>& other2, const ClpRng& clpRng, const int8_t BcwIdx );
-  void removeHighFreq       ( const AreaBuf<const T>& other, const bool bClip, const ClpRng& clpRng);
+  void removeHighFreq       ( const AreaBuf<const T>& org, const AreaBuf<const T>& other, const bool bClip, const ClpRng& clpRng);
   void extendBorderPelTop   ( int x, int size, int margin );
   void extendBorderPelBot   ( int x, int size, int margin );
   void extendBorderPelLft   ( int y, int size, int margin );
@@ -485,10 +495,12 @@ template<>
 void AreaBuf<Pel>::linearTransform( const int scale, const unsigned shift, const int offset, bool bClip, const ClpRng& clpRng );
 
 template<typename T>
-void AreaBuf<T>::removeHighFreq( const AreaBuf<const T>& other, const bool bClip, const ClpRng& clpRng )
+void AreaBuf<T>::removeHighFreq( const AreaBuf<const T>& org, const AreaBuf<const T>& other, const bool bClip, const ClpRng& clpRng )
 {
   const T*  src       = other.buf;
   const int srcStride = other.stride;
+  const T*  orgBuf    = org.buf;
+  const int orgStride = org.stride;
 
         T*  dst       = buf;
   const int dstStride = stride;
@@ -497,9 +509,9 @@ void AreaBuf<T>::removeHighFreq( const AreaBuf<const T>& other, const bool bClip
   if (!bClip)
   {
     if(!(width & 7))
-      g_pelBufOP.removeHighFreq8(dst, dstStride, src, srcStride, width, height);
+      g_pelBufOP.removeHighFreq8(dst, dstStride, orgBuf, orgStride, src, srcStride, width, height);
     else if (!(width & 3))
-      g_pelBufOP.removeHighFreq4(dst, dstStride, src, srcStride, width, height);
+      g_pelBufOP.removeHighFreq4(dst, dstStride, orgBuf, orgStride, src, srcStride, width, height);
     else
       CHECK(true, "Not supported");
   }
@@ -509,10 +521,11 @@ void AreaBuf<T>::removeHighFreq( const AreaBuf<const T>& other, const bool bClip
 
 #define REM_HF_INC  \
   src += srcStride; \
+  orgBuf += orgStride; \
   dst += dstStride; \
 
-#define REM_HF_OP_CLIP( ADDR ) dst[ADDR] = ClipPel<T>( 2 * dst[ADDR] - src[ADDR], clpRng )
-#define REM_HF_OP( ADDR )      dst[ADDR] =             2 * dst[ADDR] - src[ADDR]
+#define REM_HF_OP_CLIP( ADDR ) dst[ADDR] = ClipPel<T>( 2 * orgBuf[ADDR] - src[ADDR], clpRng )
+#define REM_HF_OP( ADDR )      dst[ADDR] =             2 * orgBuf[ADDR] - src[ADDR]
 
   if( bClip )
   {
@@ -765,12 +778,17 @@ struct UnitBuf
   bool valid          () const { return bufs.size() != 0; }
 
   void fill                 ( const T& val );
-  void copyFrom             ( const UnitBuf<const T> &other, const bool luma = true, const bool chroma = true );
+  // the sources are templates so that a UnitBuf<T> needs no conversion to a UnitBuf<const T> temporary
+  template<typename U>
+  void copyFrom             ( const UnitBuf<U> &other, const bool luma = true, const bool chroma = true );
   void reconstruct          ( const UnitBuf<const T>& pred, const UnitBuf<const T>& resi, const ClpRngs& clpRngs );
-  void copyClip             ( const UnitBuf<const T> &src, const ClpRngs& clpRngs, const bool lumaOnly = false, const bool chromaOnly = false );
+  template<typename U>
+  void copyClip             ( const UnitBuf<U> &src, const ClpRngs& clpRngs, const bool lumaOnly = false, const bool chromaOnly = false );
   void subtract             ( const UnitBuf<const T>& minuend, const UnitBuf<const T>& subtrahend );
-  void addAvg               ( const UnitBuf<const T>& other1, const UnitBuf<const T>& other2, const ClpRngs& clpRngs, const bool chromaOnly = false, const bool lumaOnly = false);
-  void addWeightedAvg       ( const UnitBuf<const T>& other1, const UnitBuf<const T>& other2, const ClpRngs& clpRngs, const uint8_t BcwIdx = BCW_DEFAULT, const bool chromaOnly = false, const bool lumaOnly = false);
+  template<typename U, typename V>
+  void addAvg               ( const UnitBuf<U>& other1, const UnitBuf<V>& other2, const ClpRngs& clpRngs, const bool chromaOnly = false, const bool lumaOnly = false);
+  template<typename U, typename V>
+  void addWeightedAvg       ( const UnitBuf<U>& other1, const UnitBuf<V>& other2, const ClpRngs& clpRngs, const uint8_t BcwIdx = BCW_DEFAULT, const bool chromaOnly = false, const bool lumaOnly = false);
   void padBorderPel         ( unsigned margin, int dir );
   void extendBorderPel      ( unsigned margin, bool scale = false);
   void extendBorderPelTop   ( int x, int size, int margin );
@@ -778,7 +796,8 @@ struct UnitBuf
   void extendBorderPelLft   ( int y, int size, int margin );
   void extendBorderPelRgt   ( int y, int size, int margin );
 
-  void removeHighFreq       ( const UnitBuf<const T>& other, const bool bClip, const ClpRngs& clpRngs);
+  template<typename U, typename V>
+  void removeHighFreq       ( const UnitBuf<U>& org, const UnitBuf<V>& other, const bool bClip, const ClpRngs& clpRngs);
 
         UnitBuf<      T> subBuf (const UnitArea& subArea);
   const UnitBuf<const T> subBuf (const UnitArea& subArea) const;
@@ -801,7 +820,8 @@ void UnitBuf<T>::fill( const T &val )
 
 
 template<typename T>
-void UnitBuf<T>::copyFrom(const UnitBuf<const T> &other, const bool luma, const bool chroma)
+template<typename U>
+void UnitBuf<T>::copyFrom(const UnitBuf<U> &other, const bool luma, const bool chroma)
 {
   CHECK( chromaFormat != other.chromaFormat, "Incompatible formats" );
   CHECK( !luma && !chroma, "At least one channel has to be selected" );
@@ -829,7 +849,8 @@ void UnitBuf<T>::subtract( const UnitBuf<const T>& minuend, const UnitBuf<const 
 }
 
 template<typename T>
-void UnitBuf<T>::copyClip(const UnitBuf<const T> &src, const ClpRngs &clpRngs, const bool lumaOnly, const bool chromaOnly)
+template<typename U>
+void UnitBuf<T>::copyClip(const UnitBuf<U> &src, const ClpRngs &clpRngs, const bool lumaOnly, const bool chromaOnly)
 {
   CHECK( chromaFormat != src.chromaFormat, "Incompatible formats" );
 
@@ -855,7 +876,8 @@ void UnitBuf<T>::reconstruct(const UnitBuf<const T>& pred, const UnitBuf<const T
 }
 
 template<typename T>
-void UnitBuf<T>::addAvg(const UnitBuf<const T>& other1, const UnitBuf<const T>& other2, const ClpRngs& clpRngs, const bool chromaOnly /* = false */, const bool lumaOnly /* = false */)
+template<typename U, typename V>
+void UnitBuf<T>::addAvg(const UnitBuf<U>& other1, const UnitBuf<V>& other2, const ClpRngs& clpRngs, const bool chromaOnly /* = false */, const bool lumaOnly /* = false */)
 {
   const int istart = chromaOnly ? 1 : 0;
   const int iend   = lumaOnly   ? 1 : ( int ) bufs.size();
@@ -869,7 +891,8 @@ void UnitBuf<T>::addAvg(const UnitBuf<const T>& other1, const UnitBuf<const T>& 
 }
 
 template<typename T>
-void UnitBuf<T>::addWeightedAvg(const UnitBuf<const T>& other1, const UnitBuf<const T>& other2, const ClpRngs& clpRngs, const uint8_t BcwIdx /* = BCW_DEFAULT */, const bool chromaOnly /* = false */, const bool lumaOnly /* = false */)
+template<typename U, typename V>
+void UnitBuf<T>::addWeightedAvg(const UnitBuf<U>& other1, const UnitBuf<V>& other2, const ClpRngs& clpRngs, const uint8_t BcwIdx /* = BCW_DEFAULT */, const bool chromaOnly /* = false */, const bool lumaOnly /* = false */)
 {
   const int istart = chromaOnly ? 1 : 0;
   const int iend   = lumaOnly   ? 1 : ( int ) bufs.size();
@@ -955,9 +978,10 @@ void UnitBuf<T>::padBorderPel( unsigned margin, int dir )
 }
 
 template<typename T>
-void UnitBuf<T>::removeHighFreq( const UnitBuf<const T>& other, const bool bClip, const ClpRngs& clpRngs)
+template<typename U, typename V>
+void UnitBuf<T>::removeHighFreq( const UnitBuf<U>& org, const UnitBuf<V>& other, const bool bClip, const ClpRngs& clpRngs)
 {
-  bufs[0].removeHighFreq(other.bufs[0], bClip, clpRngs[0]);
+  bufs[0].removeHighFreq(org.bufs[0], other.bufs[0], bClip, clpRngs[0]);
 }
 
 template<typename T>

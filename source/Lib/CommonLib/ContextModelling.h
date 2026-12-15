@@ -65,10 +65,42 @@ struct CtxTpl
   uint8_t ctxTpl;
 };
 
+// The part of the context offset of sig_coeff_flag that comes from the template sum (5 bits) and from the diagonal, by channel type; g_absCtxOfsDiag: the diagonal's part for the parity and greater flags
+extern const uint8_t g_sigCtxOfsSum [32];
+extern const uint8_t g_sigCtxOfsDiag[MAX_NUM_CH][128];
+extern const uint8_t g_absCtxOfsDiag[MAX_NUM_CH][128];
+
+// A template buffer holds a block and two more rows' room, since CoeffCodingContext::absVal1stPass writes neighbours without testing for the block's edge
+static const int CTX_TPL_BUF_SIZE = MAX_TB_SIZEY * MAX_TB_SIZEY + 2 * MAX_TB_SIZEY;
+
 struct CoeffCodingContext
 {
 public:
-  CoeffCodingContext( const TransformUnit& tu, ComponentID component, bool signHide, bool bdpcm = false, CtxTpl* tplBuf = nullptr );
+  // scanPosLast: the last position if known (bounds the template buffer rows cleared), -1 if not, DeferTplClear to clear
+  // nothing here and call clearTemplates once the last position is known (RDOQ2)
+  static const int DeferTplClear = -2;
+  CoeffCodingContext( const TransformUnit& tu, ComponentID component, bool signHide, bool bdpcm = false, CtxTpl* tplBuf = nullptr, int scanPosLast = -1 );
+  void clearTemplates( int scanPosLast );
+  // The context derivation of last_sig_coeff_x / y prefix for a block side of 1 << log2Size: its largest prefix group
+  // (of the side after the zero-out) and the context offset and shift of a group. Shared with DepQuant's rate tables.
+  static unsigned lastPosMaxGroup ( unsigned log2Size )                     { return g_uiGroupIdx[std::min<unsigned>( JVET_C0024_ZERO_OUT_TH, 1u << log2Size ) - 1]; }
+  static int      lastPosCtxOffset( ChannelType chType, unsigned log2Size ) { static const uint8_t prefixCtx[8] = { 0, 0, 0, 3, 6, 10, 15, 21 }; return chType == CH_C ? 0 : prefixCtx[log2Size]; }
+  static int      lastPosCtxShift ( ChannelType chType, unsigned log2Size ) { return chType == CH_C ? Clip3( 0, 2, int( ( 1u << log2Size ) >> 3 ) ) : int( log2Size + 1 ) >> 2; }
+  // The first part of initSubblock, without the sig group flag and the transform-skip context (RDOQ2's regular path
+  // never reads it)
+  void initSubblockRegular( int SubsetId )
+  {
+    m_subSetId          = SubsetId;
+    m_subSetPos         = m_scanCG[m_subSetId].idx;
+    m_subSetPosY        = m_subSetPos >> m_log2WidthInGroups;
+    m_subSetPosX        = m_subSetPos - ( m_subSetPosY << m_log2WidthInGroups );
+    m_minSubPos         = m_subSetId << m_log2CGSize;
+    m_maxSubPos         = m_minSubPos + ( 1 << m_log2CGSize ) - 1;
+    const unsigned sigRight = unsigned( ( m_subSetPosX + 1 ) < int( m_widthInGroups  ) ? m_sigCoeffGroupFlag[m_subSetPos + 1               ] : false );
+    const unsigned sigLower = unsigned( ( m_subSetPosY + 1 ) < int( m_heightInGroups ) ? m_sigCoeffGroupFlag[m_subSetPos + m_widthInGroups ] : false );
+    m_sigGroupCtxId     = Ctx::SigCoeffGroup[m_chType]( sigRight | sigLower );
+    m_sigGroupCtxIdTS   = -1;   // not derived
+  }
 public:
   void  initSubblock    ( int SubsetId, bool sigGroupFlag = false );
 public:
@@ -89,6 +121,7 @@ public:
   unsigned        height          ()                        const { return m_height; }
   unsigned        log2CGWidth     ()                        const { return m_log2CGWidth; }
   unsigned        log2CGHeight    ()                        const { return m_log2CGHeight; }
+  const ScanElement& cgScan      ( int scanPosCG )         const { return m_scanCG[scanPosCG]; }
   unsigned        log2CGSize      ()                        const { return m_log2CGSize; }
   int             maxLog2TrDRange ()                        const { return m_maxLog2TrDynamicRange; }
   unsigned        maxNumCoeff     ()                        const { return m_maxNumCoeff; }
@@ -102,6 +135,7 @@ public:
   bool            signHiding      ()                        const { return m_signHiding; }
   bool            hideSign        ( int       posFirst,
                                     int       posLast   )   const { return ( m_signHiding && ( posLast - posFirst >= SBH_THRESHOLD ) ); }
+  const ScanElement* scan          ()                        const { return m_scan; }
   unsigned        blockPos        ( int scanPos )           const { return m_scan[scanPos].idx; }
   unsigned        posX            ( int scanPos )           const { return m_scan[scanPos].x; }
   unsigned        posY            ( int scanPos )           const { return m_scan[scanPos].y; }
@@ -112,6 +146,7 @@ public:
   unsigned        sigGroupCtxId   ( bool ts = false     )   const { return ts ? m_sigGroupCtxIdTS : m_sigGroupCtxId; }
   bool            bdpcm           ()                        const { return m_bdpcm; }
 
+  // only RDOQ calls this, with state 0
   unsigned sigCtxIdAbs( int scanPos, const TCoeffSig* coeff, const int state )
   {
     const uint32_t   posY      = m_scan[scanPos].y;
@@ -152,59 +187,68 @@ public:
 
     m_tmplCpDiag = diag;
     m_tmplCpSum1 = sumAbs - numPos;
-    return m_sigFlagCtxSet[std::max( 0, state-1 )]( ctxOfs );
+    return m_sigFlagCtxSet[state]( ctxOfs );
   }
 
-  // sigCtxIdAbsWithAcc and absVal1stPass run for every coefficient position of residual coding
-  ALWAYS_INLINE unsigned sigCtxIdAbsWithAcc( const int scanPos, const int state )
+  // sigCtxIdAbsOnly and absVal1stPass run for every coefficient position of residual coding
+  // For RDOQ2 (state 0): the sig context and the gtx context offset (as sigCtxIdAbs + ctxOffsetAbs) from one template read. The
+  // offset comes from g_absCtxOfsDiag, which holds what ctxOffsetAbs works out per diagonal (luma 15 / 10 / 5 / 0 from
+  // diagonals 0 / 1 / 3 / 10, chroma 5 / 0 from 0 / 1); sumAbs >= numPos holds, as each significant neighbour adds at least 1.
+  ALWAYS_INLINE unsigned sigCtxIdAndCtxOffset( const int scanPos, int& ctxOffset ) const
+  {
+    const auto scanEl = m_scan[scanPos];
+    const int  diag   = scanEl.x + scanEl.y;
+    const int  tplVal = m_tplBuf[-int( scanEl.idx )].ctxTpl;
+    const int  sumAbs = tplVal & 31;
+    CHECKD( diag >= 128, "diagonal beyond the context offset tables" );
+    CHECKD( sumAbs < int( tplVal >> 5u ), "template sum below the number of significant neighbours" );
+    ctxOffset = std::min( sumAbs - int( tplVal >> 5u ), 4 ) + 1 + g_absCtxOfsDiag[m_chType][diag];
+    return m_sigFlagCtxSet[0]( g_sigCtxOfsSum[sumAbs] + g_sigCtxOfsDiag[m_chType][diag] );
+  }
+
+  // The sig context alone, for residual_coding_subblock: nothing is stored per position
+  ALWAYS_INLINE unsigned sigCtxIdAbsOnly( const int scanPos, const int state ) const
   {
     const auto scanEl       = m_scan[scanPos];
-    const uint32_t posY     = scanEl.y;
-    const uint32_t posX     = scanEl.x;
-    const int32_t blkPos    = scanEl.idx;
-    const int      diag     = posX + posY;
-    const int      tplVal   = m_tplBuf[-blkPos].ctxTpl;
-    const int      numPos   = tplVal >> 5u;
-    const int      sumAbs   = tplVal & 31;
+    const int  diag         = scanEl.x + scanEl.y;
+    const int  sumAbs       = m_tplBuf[-int( scanEl.idx )].ctxTpl & 31;
+    return m_sigFlagCtxSet[state]( g_sigCtxOfsSum[sumAbs] + g_sigCtxOfsDiag[m_chType][diag] );
+  }
 
-    int ctxOfs = std::min( ( sumAbs + 1 ) >> 1, 3 ) + ( diag < 2 ? 4 : 0 );
-
-    if( isLuma( m_chType ) )
-    {
-      ctxOfs += diag < 5 ? 4 : 0;
-    }
-    m_tmplCpDiag = diag;
-    m_tmplCpSum1 = sumAbs - numPos;
-    return m_sigFlagCtxSet[std::max( 0, state-1 )]( ctxOfs );
+  ALWAYS_INLINE uint8_t ctxOffsetAbsAt( const int scanPos ) const
+  {
+    const auto scanEl       = m_scan[scanPos];
+    const int  tplVal       = m_tplBuf[-int( scanEl.idx )].ctxTpl;
+    return uint8_t( std::min( ( tplVal & 31 ) - ( tplVal >> 5u ), 4 ) + 1 + g_absCtxOfsDiag[m_chType][scanEl.x + scanEl.y] );
   }
 
   ALWAYS_INLINE void absVal1stPass( const int scanPos, const TCoeffSig absLevel1 )
   {
-    CHECKD( !absLevel1, "Shound not be called if '0'!" );
+    CHECKD( !absLevel1, "Should not be called if '0'!" );
 
     const auto scanEl     = m_scan[scanPos];
-    const uint32_t posY   = scanEl.y;
-    const uint32_t posX   = scanEl.x;
-    const int32_t  blkPos = scanEl.idx;
+    const int  posY       = scanEl.y;
+    const int  posX       = scanEl.x;
+    const int  add        = 32 + absLevel1;
 
-    auto update_deps = [&]( int offset )
-    {
-      auto& ctx   = m_tplBuf[-blkPos + offset];
-      ctx.ctxTpl += uint8_t( 32 + absLevel1 );
-    };
+    // all ones if the neighbour exists; one that doesn't gets 0 added, in the block or in the room left by CTX_TPL_BUF_SIZE
+    const int  hasX1      = ( -posX ) >> 31;
+    const int  hasX2      = ( 1 - posX ) >> 31;
+    const int  hasY1      = ( -posY ) >> 31;
+    const int  hasY2      = ( 1 - posY ) >> 31;
+    CtxTpl*    tpl        = m_tplBuf - int( scanEl.idx );
 
-    if( posY > 1 ) update_deps( 2 * m_width );
-    if( posY > 0
-     && posX > 0 ) update_deps( m_width + 1 );
-    if( posY > 0 ) update_deps( m_width );
-    if( posX > 1 ) update_deps( 2 );
-    if( posX > 0 ) update_deps( 1 );
+    tpl[2 * m_width].ctxTpl += uint8_t( add & hasY2 );
+    tpl[m_width + 1].ctxTpl += uint8_t( add & hasY1 & hasX1 );
+    tpl[m_width    ].ctxTpl += uint8_t( add & hasY1 );
+    tpl[2          ].ctxTpl += uint8_t( add & hasX2 );
+    tpl[1          ].ctxTpl += uint8_t( add & hasX1 );
   }
   
 
   void remAbsVal1stPass( const int scanPos, const TCoeffSig absLevel1 )
   {
-    CHECKD( !absLevel1, "Shound not be called if '0'!" );
+    CHECKD( !absLevel1, "Should not be called if '0'!" );
 
     const auto scanEl     = m_scan[scanPos];
     const uint32_t posY   = scanEl.y;
@@ -431,6 +475,12 @@ public:
   int                       remRegBins;
 
 private:
+  struct SizeInfo;
+  struct SizeInfoTable;
+  static const SizeInfoTable s_sizeInfo;
+
+  CoeffCodingContext( const TransformUnit& tu, ComponentID component, bool signHide, bool bdpcm, CtxTpl* tplBuf, int scanPosLast, const SizeInfo& size );
+
   // constant
   const ComponentID         m_compID;
   const ChannelType         m_chType;
@@ -465,13 +515,13 @@ private:
   int                       m_subSetPosY;
   int                       m_minSubPos;
   int                       m_maxSubPos;
-  unsigned                  m_sigGroupCtxId;
+  int                       m_sigGroupCtxId;
   int                       m_tmplCpSum1;
   int                       m_tmplCpDiag;
-  CtxSet                    m_sigFlagCtxSet[3];
+  CtxSet                    m_sigFlagCtxSet[4];   // by state
   CtxSet                    m_parFlagCtxSet;
   CtxSet                    m_gtxFlagCtxSet[2];
-  unsigned                  m_sigGroupCtxIdTS;
+  int                       m_sigGroupCtxIdTS;
   CtxSet                    m_tsSigFlagCtxSet;
   CtxSet                    m_tsParFlagCtxSet;
   CtxSet                    m_tsGtxFlagCtxSet;
@@ -504,6 +554,16 @@ struct CUCtx
                            mtsLastScanPos                  = false;
                            lfnstLastScanPos                = false;
                          }
+
+  // adds the flags residual_coding sets: other holds those it set for the same residual, counted before
+  void addResidualFlags( const CUCtx& other )
+  {
+    lfnstLastScanPos               |= other.lfnstLastScanPos;
+    violatesLfnstConstrained[CH_L] |= other.violatesLfnstConstrained[CH_L];
+    violatesLfnstConstrained[CH_C] |= other.violatesLfnstConstrained[CH_C];
+    violatesMtsCoeffConstraint     |= other.violatesMtsCoeffConstraint;
+    mtsLastScanPos                 |= other.mtsLastScanPos;
+  }
 
   bool      isDQPCoded;
   bool      isChromaQpAdjCoded;

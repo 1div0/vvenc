@@ -120,10 +120,12 @@ void RdCost::create( bool enableOpt )
   m_afpDistortFunc[0][DF_HAD64_fast  ] = RdCost::xGetHADs<true>;
   m_afpDistortFunc[0][DF_HAD128_fast ] = RdCost::xGetHADs<true>;
 
+  m_afpDistortFunc[0][DF_HAD_STOP     ] = RdCost::xGetHADs<false, true>;
+  m_afpDistortFunc[0][DF_HAD_STOP_fast] = RdCost::xGetHADs<true, true>;
+
   //  m_afpDistortFunc[0][DF_SAD_INTERMEDIATE_BITDEPTH] = RdCost::xGetSAD;
   m_afpDistortFunc[0][DF_HAD_2SAD ] = RdCost::xGetHAD2SADs;
 
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = RdCost::xGetSADwMask;
   // m_afpDistortFunc[1] can be used in any case
   memcpy( m_afpDistortFunc[1], m_afpDistortFunc[0], sizeof(m_afpDistortFunc)/2);
 
@@ -146,14 +148,14 @@ void RdCost::create( bool enableOpt )
 #endif
 
   m_costMode      = VVENC_COST_STANDARD_LOSSY;
-  m_motionLambda  = 0;
+  setMotionLambda( 0 );
   m_iCostScale    = 0;
 }
 
 #if ENABLE_MEASURE_SEARCH_SPACE
 static Distortion xMeasurePredSearchSpaceInterceptor( const DistParam& dp )
 {
-  g_searchSpaceAcc.addPrediction( dp.cur.width, dp.cur.height, toChannelType( dp.compID ) );
+  g_searchSpaceAcc.addPrediction( dp.org.width, dp.org.height, toChannelType( dp.compID ) );
   return dp.xDistFunc( dp );
 }
 
@@ -178,10 +180,12 @@ void RdCost::setDistParam( DistParam &rcDP, const CPelBuf& org, const Pel* piRef
   if( !useHadamard )
   {
     rcDP.distFunc = m_afpDistortFunc[base][ DF_SAD + Log2( org.width ) ];
+    rcDP.sadFourPositions = base == 0 ? m_afpSadFourPositions[Log2( org.width )] : nullptr;
   }
   else
   {
     rcDP.distFunc = m_afpDistortFunc[base][( useHadamard == 1 ? DF_HAD : DF_HAD_fast ) + Log2( org.width ) ];
+    rcDP.sadFourPositions = nullptr;
   }
 
   // initialize
@@ -212,19 +216,19 @@ void RdCost::setDistParam( DistParam &rcDP, const CPelBuf& org, const Pel* piRef
 DistParam RdCost::setDistParam( const CPelBuf& org, const CPelBuf& cur, int bitDepth, DFunc dfunc )
 {
   int index = dfunc;
-  if( dfunc != DF_HAD_2SAD )   // DF_HAD_2SAD has a single entry for all sizes
+  if( dfunc != DF_HAD_2SAD && dfunc != DF_HAD_STOP && dfunc != DF_HAD_STOP_fast )   // these have a single entry for all sizes
   {
     index += Log2(org.width);
   }
 
   const int base = bitDepth > 10 ? 1:0; //TBD: check does SDA ever overflow
 #if ENABLE_MEASURE_SEARCH_SPACE
-  DistParam rcDP( org, cur, m_afpDistortFunc[base][index], bitDepth, 0, COMP_Y );
+  DistParam rcDP( org.buf, org.stride, cur.buf, cur.stride, org.width, org.height, m_afpDistortFunc[base][index], bitDepth, 0, COMP_Y );
   rcDP.xDistFunc = rcDP.distFunc;
   rcDP.distFunc  = xMeasurePredSearchSpaceInterceptor;
   return rcDP;
 #else
-  return DistParam( org, cur, m_afpDistortFunc[base][index], bitDepth, 0, COMP_Y );
+  return DistParam( org.buf, org.stride, cur.buf, cur.stride, org.width, org.height, m_afpDistortFunc[base][index], bitDepth, 0, COMP_Y );
 #endif
 }
 
@@ -269,9 +273,9 @@ DistParam RdCost::setDistParam( const Pel* pOrg, const Pel* piRefY, int iOrgStri
 
 Distortion RdCost::getDistPart( const CPelBuf& org, const CPelBuf& cur, int bitDepth, const ComponentID compId, DFunc eDFunc )
 {
-  DistParam dp( org, cur, nullptr, bitDepth, 0, compId );
+  DistParam dp( org.buf, org.stride, cur.buf, cur.stride, org.width, org.height, nullptr, bitDepth, 0, compId );
 # if ENABLE_MEASURE_SEARCH_SPACE
-  g_searchSpaceAcc.addPrediction( dp.cur.width, dp.cur.height, toChannelType( dp.compID ) );
+  g_searchSpaceAcc.addPrediction( dp.org.width, dp.org.height, toChannelType( dp.compID ) );
 #endif
   Distortion dist;
   if( ( org.width == 1 ) )
@@ -1818,7 +1822,7 @@ Distortion RdCost::xGetHAD2SADs( const DistParam &rcDtParam )
   return std::min( distHad, 2*distSad);
 }
 
-template<bool fastHad>
+template<bool fastHad, bool stop>
 Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
 {
   if( rcDtParam.applyWeight )
@@ -1835,6 +1839,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
   int  x = 0, y = 0;
 
   Distortion uiSum = 0;
+  // With stop, each row of tiles is checked once it is summed: the sum so far is returned once it exceeds
+  // maximumDistortionForEarlyExit. The tiles stay those of the whole block, so a complete sum is unchanged.
 
   if( iCols > iRows && ( iRows & 7 ) == 0 && ( iCols & 15 ) == 0 )
   {
@@ -1846,6 +1852,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += iStrideOrg * 8;
       piCur += iStrideCur * 8;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( iCols < iRows && ( iCols & 7 ) == 0 && ( iRows & 15 ) == 0 )
@@ -1858,6 +1866,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += iStrideOrg * 16;
       piCur += iStrideCur * 16;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( iCols > iRows && ( iRows & 3 ) == 0 && ( iCols & 7 ) == 0 )
@@ -1870,6 +1880,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += iStrideOrg * 4;
       piCur += iStrideCur * 4;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( iCols < iRows && ( iCols & 3 ) == 0 && ( iRows & 7 ) == 0 )
@@ -1882,6 +1894,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += iStrideOrg * 8;
       piCur += iStrideCur * 8;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( fastHad && ( ( iRows % 32 == 0 ) && ( iCols % 32 == 0 ) ) && iRows == iCols )
@@ -1894,6 +1908,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += 16 * iStrideOrg;
       piCur += 16 * iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( ( iRows % 8 == 0 ) && ( iCols % 8 == 0 ) )
@@ -1906,6 +1922,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += 8*iStrideOrg;
       piCur += 8*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( ( iRows % 4 == 0 ) && ( iCols % 4 == 0 ) )
@@ -1918,6 +1936,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += 4*iStrideOrg;
       piCur += 4*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( ( iRows % 2 == 0 ) && ( iCols % 2 == 0 ) )
@@ -1930,6 +1950,8 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
       }
       piOrg += 2*iStrideOrg;
       piCur += 2*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else
@@ -1940,6 +1962,15 @@ Distortion RdCost::xGetHADs( const DistParam &rcDtParam )
   return (uiSum >> DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth));
 }
 
+
+void RdCost::setMotionLambda( double motionLambda )
+{
+  m_motionLambda = motionLambda;
+  for( uint32_t bits = 0; bits < MOTION_COST_TABLE_SIZE; bits++ )
+  {
+    m_motionCost[bits] = Distortion( motionLambda * bits );
+  }
+}
 
 void RdCost::saveUnadjustedLambda()
 {
@@ -2034,65 +2065,6 @@ void RdCost::xGetSAD16X5(const DistParam& rcDtParam, Distortion* cost, bool isCa
   if (isCalCentrePos) cost[2] = (RdCost::xGetSAD16(rcDtParamTmp2)) >> 1;
   cost[3] = (RdCost::xGetSAD16(rcDtParamTmp3)) >> 1;
   cost[4] = (RdCost::xGetSAD16(rcDtParamTmp4)) >> 1;
-}
-
-void RdCost::setDistParamGeo(DistParam &rcDP, const CPelBuf &org, const Pel *piRefY, int iRefStride, const Pel *mask,
-                          int iMaskStride, int stepX, int iMaskStride2, int bitDepth, ComponentID compID)
-{
-  rcDP.bitDepth = bitDepth;
-  rcDP.compID   = compID;
-
-  // set Original & Curr Pointer / Stride
-  rcDP.org        = org;
-  rcDP.cur.buf    = piRefY;
-  rcDP.cur.stride = iRefStride;
-
-  // set Mask
-  rcDP.mask        = mask;
-  rcDP.maskStride  = iMaskStride;
-  rcDP.stepX       = stepX;
-  rcDP.maskStride2 = iMaskStride2;
-
-  // set Block Width / Height
-  rcDP.cur.width                     = org.width;
-  rcDP.cur.height                    = org.height;
-  rcDP.maximumDistortionForEarlyExit = MAX_DISTORTION;
-
-  // set Cost function for motion estimation with Mask
-  rcDP.distFunc = m_afpDistortFunc[0][DF_SAD_WITH_MASK];
-}
-
-Distortion RdCost::xGetSADwMask(const DistParam &rcDtParam)
-{
-  const Pel *    org             = rcDtParam.org.buf;
-  const Pel *    cur             = rcDtParam.cur.buf;
-  const Pel *    mask            = rcDtParam.mask;
-  const int      cols            = rcDtParam.org.width;
-  int            rows            = rcDtParam.org.height;
-  const int      subShift        = rcDtParam.subShift;
-  const int      subStep         = (1 << subShift);
-  const int      strideCur       = rcDtParam.cur.stride * subStep;
-  const int      strideOrg       = rcDtParam.org.stride * subStep;
-  const int      strideMask      = rcDtParam.maskStride * subStep;
-  const int      stepX           = rcDtParam.stepX;
-  const int      strideMask2     = rcDtParam.maskStride2;
-  const uint32_t distortionShift = DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth);
-
-  Distortion sum = 0;
-  for (; rows != 0; rows -= subStep)
-  {
-    for (int n = 0; n < cols; n++)
-    {
-      sum += abs(org[n] - cur[n]) * *mask;
-      mask += stepX;
-    }
-    org += strideOrg;
-    cur += strideCur;
-    mask += strideMask;
-    mask += strideMask2;
-  }
-  sum <<= subShift;
-  return (sum >> distortionShift);
 }
 
 Distortion RdCost::getBvCostMultiplePredsIBC(int x, int y, bool useIMV)

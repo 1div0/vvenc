@@ -28,13 +28,13 @@ if( VVENC_TARGET_ARCH MATCHES "ARM\|AARCH64" )
   set( VVENC_ARM_SIMD_DEFAULT TRUE )
 
   # Avoid non-portable type casting in Arm vector kernels.
-  if( CMAKE_CXX_COMPILER_ID STREQUAL "Clang" )
+  if( CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" )
     set( CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fno-lax-vector-conversions" )
     set( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fno-lax-vector-conversions" )
   endif()
 
-  # Check if SVE/SVE2 flags are supported by the compiler.
-  set_if_compiler_supports_arm_extensions( FLAG_sve FLAG_sve2 )
+  # Check if I8MM/SVE/SVE2 flags are supported by the compiler.
+  set_if_compiler_supports_arm_extensions( FLAG_i8mm FLAG_sve FLAG_sve2 )
 endif()
 
 if( VVENC_TARGET_ARCH MATCHES "LOONGARCH64" )
@@ -48,6 +48,7 @@ endif()
 # We enable x86 intrinsics for all target architectures, because they are implemented through SIMD-everywhere on non-x86.
 set( VVENC_ENABLE_X86_SIMD TRUE                      CACHE BOOL "Enable x86 intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD ${VVENC_ARM_SIMD_DEFAULT} CACHE BOOL "Enable Arm Neon intrinsics" )
+set( VVENC_ENABLE_ARM_SIMD_I8MM ${FLAG_i8mm}         CACHE BOOL "Enable Arm I8MM intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD_SVE ${FLAG_sve}           CACHE BOOL "Enable Arm SVE intrinsics" )
 set( VVENC_ENABLE_ARM_SIMD_SVE2 ${FLAG_sve2}         CACHE BOOL "Enable Arm SVE2 intrinsics" )
 set( VVENC_ENABLE_LOONGARCH64_SIMD_LSX ${VVENC_LOONGARCH64_SIMD_DEFAULT} CACHE BOOL "Enable LoongArch64 LSX intrinsics" )
@@ -58,7 +59,7 @@ set( VVENC_ENABLE_UNSTABLE_API            OFF        CACHE BOOL "Enable unstable
 # Avoid non-portable fp contractions leading to cross-platform bit-differences.
 if ( VVENC_FFP_CONTRACT_OFF )
   if( CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
-      CMAKE_CXX_COMPILER_ID STREQUAL "Clang" )
+      CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" )
     set( CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -ffp-contract=off" )
     set( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ffp-contract=off" )
   endif()
@@ -108,9 +109,22 @@ if( VVENC_TARGET_ARCH STREQUAL "AARCH64" )
     message( STATUS "AArch64 Neon intrinsics disabled" )
   endif()
 
+  if( VVENC_ENABLE_ARM_SIMD_I8MM )
+    # If Neon is disabled or I8MM is not supported, make sure that I8MM is disabled.
+    if ( NOT VVENC_ENABLE_ARM_SIMD OR NOT FLAG_i8mm )
+      message( STATUS "Disabling AArch64 I8MM/SVE/SVE2 intrinsics" )
+      set( VVENC_ENABLE_ARM_SIMD_I8MM FALSE )
+    else()
+      message( STATUS "AArch64 I8MM intrinsics enabled" )
+      add_compile_definitions( TARGET_SIMD_ARM_I8MM=1 )
+    endif()
+  else()
+    message( STATUS "AArch64 I8MM intrinsics disabled" )
+  endif()
+
   if( VVENC_ENABLE_ARM_SIMD_SVE )
-    # If Neon is disabled or SVE is not supported, make sure that SVE is disabled.
-    if ( NOT VVENC_ENABLE_ARM_SIMD OR NOT FLAG_sve )
+    # If I8MM is disabled or SVE is not supported, make sure that SVE is disabled.
+    if ( NOT VVENC_ENABLE_ARM_SIMD_I8MM OR NOT FLAG_sve )
       message( STATUS "Disabling AArch64 SVE/SVE2 intrinsics" )
       set( VVENC_ENABLE_ARM_SIMD_SVE FALSE )
     else()
@@ -167,7 +181,7 @@ if( VVENC_TARGET_ARCH STREQUAL "LOONGARCH64" )
   endif()
 endif()
 
-if( VVENC_ENABLE_ARM_SIMD_SVE )
+if( VVENC_ENABLE_ARM_SIMD_I8MM )
   include (CheckSymbolExists)
 
   check_symbol_exists(elf_aux_info "sys/auxv.h" HAVE_AUXV_ELF_AUX_INFO)
@@ -219,7 +233,7 @@ set( VVENC_ENABLE_WERROR                    ON  CACHE BOOL   "Treat warnings as 
 set( VVENC_USE_ADDRESS_SANITIZER            OFF CACHE BOOL   "Enable or disable address sanitizer" )
 
 if( CMAKE_CXX_COMPILER_ID STREQUAL "GNU" OR
-    CMAKE_CXX_COMPILER_ID STREQUAL "Clang" )
+    CMAKE_CXX_COMPILER_ID MATCHES "^(Apple)?Clang$" )
   set( VVENC_OPT_TARGET_ARCH                ""  CACHE STRING "Enable or disable building with architecture specific optimization" )
 endif()
 
@@ -331,6 +345,22 @@ if( VVENC_ENABLE_X86_SIMD )
   if( ( UNIX OR MINGW ) AND VVENC_OPT_TARGET_ARCH )
     set( CMAKE_C_FLAGS   "${CMAKE_C_FLAGS} -march=${VVENC_OPT_TARGET_ARCH} -mtune=${VVENC_OPT_TARGET_ARCH}" )
     set( CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -march=${VVENC_OPT_TARGET_ARCH} -mtune=${VVENC_OPT_TARGET_ARCH}" )
+  endif()
+
+  if( MINGW AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU" )
+    # GCC bug 54412: on Windows GCC keeps the stack only 16-byte aligned, yet stores 32-byte AVX values to it with
+    # aligned moves (vmovdqa, vmovaps), which fault when the slot is not 32-byte aligned: at once in Debug builds, where
+    # every value goes through the stack. GNU as (binutils 2.38 or newer) can write these moves as their unaligned forms,
+    # which are as fast on aligned data. With link-time optimization the code is assembled at link time, so the option
+    # goes to both steps. The check runs the assembler, which rejects the option before 2.38.
+    include( CheckCCompilerFlag )
+    check_c_compiler_flag( "-Wa,-muse-unaligned-vector-move" VVENC_GNU_AS_UNALIGNED_VECTOR_MOVE )
+    if( VVENC_GNU_AS_UNALIGNED_VECTOR_MOVE )
+      add_compile_options( "-Wa,-muse-unaligned-vector-move" )
+      add_link_options( "-Wa,-muse-unaligned-vector-move" )
+    else()
+      message( STATUS "GNU as before 2.38: AVX code may crash with misaligned stack stores (GCC bug 54412)" )
+    endif()
   endif()
 endif()
 

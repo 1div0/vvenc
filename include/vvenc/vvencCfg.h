@@ -411,7 +411,9 @@ typedef struct vvencMCTF
   int                 MCTFSpeed;
   bool                MCTFFutureReference;
   int                 MCTFUnitSize;
-  int                 mctfUnused;                                                        // TODO: remove unused memory from configuration
+  int                 MCTFLevelTilt;                                                     // MCTF filter strength raised for the three upper temporal levels
+                                                                                         // (-1: auto, default: on with film grain analysis (fga) in random access; 0: off; 1: on, random access only;
+                                                                                         // also raises explicit MCTFStrength values)
 
   int                 numFrames;
   int                 MCTFFrames[VVENC_MAX_MCTF_FRAMES];
@@ -799,9 +801,19 @@ typedef struct vvenc_config
   uint8_t             m_QPFractionVal;                                                   // fractional part of the QP in constant-QP mode in 1/256 steps (0..255, default: 0), the effective QP is m_QP + m_QPFraction / 256
 #define VVENC_SET_FGA_STRENGTH(s) ((uint8_t)((s)*64+0.5))
   uint8_t             m_fgaStrengthVal;                                                  // Film grain strength as the fraction of the analysed strength, as a fixed point value with 6 fractional bits (default 1.0, 0 disables the grain)
-  int8_t              m_reservedInt8_2[2];
-  int32_t             m_reservedInt32;
-  double              m_reservedDouble[7];
+#define VVENC_SET_SBB_SKIP_THR(t) ((uint8_t)((t)*64+0.5))
+  uint8_t             m_sbbSkipThrVal;                                                   // RDOQ2 and dependent quantization: a sub-block (below the first coded one, not DC) whose |coeff| * qScale all lie below this
+                                                                                         // many half quantization steps is decided all zero without its per-coefficient search, as a fixed point value with 6
+                                                                                         // fractional bits [0...4.0) (default 1.0: in RDOQ2 the levels that round to 0; 0: off)
+  int8_t              m_reservedInt8_1;
+  int8_t              m_reservedInt8_3[1];
+  int8_t              m_fgaMaxTempDepth;                                                 // Film grain analysis: the pictures up to this temporal layer are analysed (default 0: key pictures only, the first coded picture of every GOP; a depth above the GOP's highest layer means all pictures)
+  int8_t              m_reservedInt8_4[2];
+  int8_t              m_fastAMVR;                                                        // 1: no AMVR search where the best mode is skip, where the motion search with quarter-sample MVDs costs more than
+                                                                                         // 1.1 times the best mode or its largest MVD is below half a sample, and no 4-sample MVDs where that MVD
+                                                                                         // is below 4 samples (default 0: off)
+  int8_t              m_reservedInt8_7[7];                                               // with the field above in place of the first of seven reserved doubles: the same layout on every ABI
+  double              m_reservedDouble[6];
 
   // internal state variables
   bool                m_configDone;                                                      // state variable, Private context used for internal data ( do not change )

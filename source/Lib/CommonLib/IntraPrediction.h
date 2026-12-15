@@ -220,6 +220,7 @@ public:
   void loadLMLumaRecPels      ( const CodingUnit& cu, const CompArea& chromaArea );
   /// set parameters from CU data for accessing intra data
   void initIntraPatternChType ( const CodingUnit &cu, const CompArea& area, const bool forceRefFilterFlag = false); // use forceRefFilterFlag to get both filtered and unfiltered buffers
+  void keepIntraPatternChType ( const CodingUnit &cu, const CompArea& area );   // for another mode of the block initIntraPatternChType was last called for
   void initIntraPatternChTypeISP( const CodingUnit& cu, const CompArea& area, PelBuf& piReco, const bool forceRefFilterFlag = false );
 
   // Matrix-based intra prediction
@@ -255,6 +256,8 @@ public:
   // CCLM: 4:2:0 luma downsampling with the 6-tap filter (no vertical collocation), height chroma rows from src rows
   // 2 * y and 2 * y + 1; without a left neighbour the samples left of the block are replaced by the first column
   void ( *LMLumaDownsample420 )   ( const Pel* src, const ptrdiff_t srcStride, Pel* dst, const ptrdiff_t dstStride, const int width, const int height, const bool leftAvailable );
+  void ( *LMLumaDownsampleCollocated420 )( const Pel* src, ptrdiff_t srcStride, const Pel* firstAbove, Pel* dst,
+                                           ptrdiff_t dstStride, int width, int height, bool leftAvailable );
   // [1 2 1] smoothing of the reference samples 1 ... length - 1
   void ( *IntraFilterRefSamples ) ( const Pel* src, Pel* dst, const int length );
 };

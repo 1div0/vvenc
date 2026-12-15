@@ -70,7 +70,8 @@ void EncPicture::init( const VVEncCfg& encCfg,
                        const PPS& pps,
                        RateCtrl& rateCtrl,
                        NoMallocThreadPool* threadPool,
-                       ThreadRsrcPool& threadRsrc )
+                       ThreadRsrcPool& threadRsrc,
+                       std::function<void( Picture& )> apsReady )
 {
   m_pcEncCfg = &encCfg;
 
@@ -79,6 +80,21 @@ void EncPicture::init( const VVEncCfg& encCfg,
 
   m_SliceEncoder.init( encCfg, sps, pps, globalCtuQpVector, m_LoopFilter, m_ALF, rateCtrl, threadPool, threadRsrc, &m_ctuTasksDoneCounter );
   m_pcRateCtrl = &rateCtrl;
+
+  // With IFP, the pictures that predict their ALF APSs from this one need its APSs, which are final once the ALF and
+  // CC-ALF filters are derived from the first CTU lines. They get them then, not at the end of the picture.
+  if( encCfg.m_ifpLines && encCfg.m_alf && encCfg.m_alfTempPred )
+  {
+    m_SliceEncoder.m_alfFiltersDerived = [this, apsReady]( Picture& pic )
+    {
+      if( !pic.picApsGlobal )
+        return;
+      pic.picApsMap.setApsIdStart( m_ALF.getApsIdStart() );
+      xCopyApsToGlobal( pic );
+      m_apsCopiedEarly = true;
+      apsReady( pic );
+    };
+  }
 }
 
 
@@ -109,7 +125,9 @@ void EncPicture::compressPicture( Picture& pic, EncGOP& gopEncoder )
   ITT_TASKEND( itt_domain_picEncoder, itt_handle_start );
 }
 
-void EncPicture::finalizePicture( Picture& pic )
+// What the pictures referencing this one read besides the reconstruction and motion: the CC-ALF parameters in the slice
+// and the ALF APSs in the global list. After it the picture can be referenced (isReconstructed).
+void EncPicture::finalizeReference( Picture& pic )
 {
   PROFILER_SCOPE_TOP_LEVEL_EXT( 1, g_timeProfiler, P_TOP_LEVEL, pic.cs );
   CodingStructure& cs = *(pic.cs);
@@ -135,6 +153,21 @@ void EncPicture::finalizePicture( Picture& pic )
     DTRACE_PIC_COMP( D_REC_CB_CHROMA_ALF, cs, cs.getRecoBuf(), COMP_Cr );
   }
 
+  // copy ALF APSs to global list, unless that was done at the ALF derivation (IFP), as pictures may read them already
+  CHECK( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred && !pic.picApsGlobal, "Missing APS from top level" );
+  if( pic.picApsGlobal && !m_apsCopiedEarly )
+  {
+    xCopyApsToGlobal( pic );
+  }
+  m_apsCopiedEarly = false;
+}
+
+// The serial rest of the picture's encoding, which the pictures referencing it do not read.
+void EncPicture::finalizePicture( Picture& pic )
+{
+  PROFILER_SCOPE_TOP_LEVEL_EXT( 1, g_timeProfiler, P_TOP_LEVEL, pic.cs );
+  const Slice* slice = pic.slices[0];
+
   // write picture
   DTRACE_UPDATE( g_trace_ctx, std::make_pair( "bsfinal", 1 ) );
   xWriteSliceData( pic );
@@ -148,26 +181,6 @@ void EncPicture::finalizePicture( Picture& pic )
     pic.picBlkStat.storeBlkSize( pic );
   }
 
-  // copy ALF APSs to global list
-  CHECK( m_pcEncCfg->m_alf && m_pcEncCfg->m_alfTempPred && !pic.picApsGlobal, "Missing APS from top level" );
-  if( pic.picApsGlobal )
-  {
-    CHECK( pic.picApsGlobal->poc != pic.poc, "Global APS POC must be consistent with picture poc" );
-    const ParameterSetMap<APS>& src = pic.picApsMap;
-    ParameterSetMap<APS>&       dst = pic.picApsGlobal->apsMap;
-    for( int i = 0; i < ALF_CTB_MAX_NUM_APS; i++ )
-    {
-      const int apsMapIdx = ( i << NUM_APS_TYPE_LEN ) + ALF_APS;
-      const APS* srcAPS = src.getPS( apsMapIdx );
-      if( srcAPS )
-      {
-        APS* dstAPS = dst.allocatePS( apsMapIdx );
-        *dstAPS = *srcAPS;
-      }
-    }
-    dst.setApsIdStart( src.getApsIdStart() );
-  }
-
   // cleanup
   pic.cs->releaseIntermediateData();
   pic.cs->releaseVectorsAtPicLevel();
@@ -177,6 +190,24 @@ void EncPicture::finalizePicture( Picture& pic )
   pic.cs->destroyFullMotionBuf();
 
   pic.encTime.stopTimer();
+}
+
+void EncPicture::xCopyApsToGlobal( Picture& pic )
+{
+  CHECK( pic.picApsGlobal->poc != pic.poc, "Global APS POC must be consistent with picture poc" );
+  const ParameterSetMap<APS>& src = pic.picApsMap;
+  ParameterSetMap<APS>&       dst = pic.picApsGlobal->apsMap;
+  for( int i = 0; i < ALF_CTB_MAX_NUM_APS; i++ )
+  {
+    const int apsMapIdx = ( i << NUM_APS_TYPE_LEN ) + ALF_APS;
+    const APS* srcAPS = src.getPS( apsMapIdx );
+    if( srcAPS )
+    {
+      APS* dstAPS = dst.allocatePS( apsMapIdx );
+      *dstAPS = *srcAPS;
+    }
+  }
+  dst.setApsIdStart( src.getApsIdStart() );
 }
 
 uint64_t findDistortionPlane( const CPelBuf& pic0, const CPelBuf& pic1, uint32_t rshift )

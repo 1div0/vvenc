@@ -160,7 +160,8 @@ void Partitioner::copyState( const Partitioner& other )
 #endif
 }
 
-void Partitioner::setMaxMinDepth( unsigned& minDepth, unsigned& maxDepth, const CodingStructure& cs, int QtbttSpeedUp, bool MergeFlag) const
+void Partitioner::setMaxMinDepth( unsigned& minDepth, unsigned& maxDepth, const CodingStructure& cs, int QtbttSpeedUp, bool MergeFlag,
+                                  const CodingUnit* cuLeft, const CodingUnit* cuAbove ) const
 {
   unsigned          stdMinDepth = 0;
   unsigned          stdMaxDepth = cs.pcv->getMaxDepth( cs.slice->sliceType, chType );
@@ -168,9 +169,7 @@ void Partitioner::setMaxMinDepth( unsigned& minDepth, unsigned& maxDepth, const 
   const unsigned    curSliceIdx = cs.slice->independentSliceIdx;
   const unsigned    curTileIdx  = cs.pps->getTileIdx( currArea().lumaPos() );
 
-  const CodingUnit* cuLeft        = cs.getCURestricted( pos.offset( -1,                               0 ), pos, curSliceIdx, curTileIdx, chType, treeType );
   const CodingUnit* cuBelowLeft   = cs.getCURestricted( pos.offset( -1, currArea().blocks[chType].height), pos, curSliceIdx, curTileIdx, chType, treeType );
-  const CodingUnit* cuAbove       = cs.getCURestricted( pos.offset(  0,                              -1 ), pos, curSliceIdx, curTileIdx, chType, treeType );
   const CodingUnit* cuAboveRight  = cs.getCURestricted( pos.offset( currArea().blocks[chType].width, -1 ), pos, curSliceIdx, curTileIdx, chType, treeType );
 
   minDepth = stdMaxDepth;
@@ -329,8 +328,10 @@ void Partitioner::splitCurrArea( const PartSplit split, const CodingStructure& c
     CHECKD(!canSplit(split, cs), "Trying to apply a prohibited split!");
   }
 
-  bool isImplicit = isSplitImplicit( split, cs );
-  bool canQtSplit = canSplit( CU_QUAD_SPLIT, cs );
+  // only a BT or TT split keeps these
+  const bool isMtSplit = split == CU_HORZ_SPLIT || split == CU_VERT_SPLIT || split == CU_TRIH_SPLIT || split == CU_TRIV_SPLIT;
+  bool isImplicit = isMtSplit && isSplitImplicit( split, cs );
+  bool canQtSplit = isMtSplit && canSplit( CU_QUAD_SPLIT, cs );
   bool qgEnable = currQgEnable();
   bool qgChromaEnable = currQgChromaEnable();
 
@@ -528,8 +529,17 @@ void Partitioner::canSplit( const CodingStructure &cs, bool& canNo, bool& canQt,
 
 bool Partitioner::canSplit( const PartSplit split, const CodingStructure &cs )
 {
-  const CompArea area       = currArea().Y();
-  const unsigned maxTrSize  = cs.sps->getMaxTbSize();
+  // the TU splits read none of the CU splits' flags
+  if( split == TU_MAX_TR_SPLIT )
+  {
+    const CompArea& area      = currArea().Y();
+    const unsigned  maxTrSize = cs.sps->getMaxTbSize();
+    return area.width > maxTrSize || area.height > maxTrSize;
+  }
+  if( split >= SBT_VER_HALF_POS0_SPLIT && split <= SBT_HOR_QUAD_POS1_SPLIT )
+  {
+    return currTrDepth == 0;
+  }
 
   bool canNo, canQt, canBh, canTh, canBv, canTv;
 
@@ -540,19 +550,6 @@ bool Partitioner::canSplit( const PartSplit split, const CodingStructure &cs )
   case CTU_LEVEL:
     THROW( "Checking if top level split is possible" );
     return true;
-    break;
-  case TU_MAX_TR_SPLIT:
-    return area.width > maxTrSize || area.height > maxTrSize;
-    break;
-  case SBT_VER_HALF_POS0_SPLIT:
-  case SBT_VER_HALF_POS1_SPLIT:
-  case SBT_HOR_HALF_POS0_SPLIT:
-  case SBT_HOR_HALF_POS1_SPLIT:
-  case SBT_VER_QUAD_POS0_SPLIT:
-  case SBT_VER_QUAD_POS1_SPLIT:
-  case SBT_HOR_QUAD_POS0_SPLIT:
-  case SBT_HOR_QUAD_POS1_SPLIT:
-    return currTrDepth == 0;
     break;
   case CU_QUAD_SPLIT:
     return canQt;

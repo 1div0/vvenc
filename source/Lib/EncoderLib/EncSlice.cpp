@@ -275,6 +275,10 @@ void EncSlice::init( const VVEncCfg& encCfg,
     }
   }
 
+  // the bottom rows of every CTU line one after another; the margin holds the top-left samples left of the picture
+  const PreCalcValues& pcv = *pps.pcv;
+  m_ctuLineBottoms.create( pcv.chrFormat, Area( 0, 0, pcv.widthInCtus << pcv.maxCUSizeLog2, pcv.heightInCtus * Picture::CTU_LINE_BOTTOM_ROWS ), 0, Picture::CTU_LINE_BOTTOM_ROWS );
+
   const int sizeInCtus = pps.pcv->sizeInCtus;
   m_processStates = std::vector<ProcessCtuState>( sizeInCtus );
   m_saoReconParams.resize( sizeInCtus );
@@ -335,6 +339,7 @@ void EncSlice::initPic( Picture* pic )
   m_picEncState.pic        = pic;
   m_picEncState.id         = ++lastPicEncStateId;
   m_picEncState.syncPicCtx = m_syncPicCtx.data();
+  pic->m_ctuLineBottoms    = &m_ctuLineBottoms;
 
   for( auto* lnRsc : m_TileLineEncRsrc )
   {
@@ -389,10 +394,13 @@ void EncSlice::xInitSliceLambdaQP( Slice* slice )
     const uint32_t startCtuTsAddr    = slice->sliceMap.ctuAddrInSlice[0];
     const uint32_t boundingCtuTsAddr = slice->pic->cs->pcv->sizeInCtus;
 
+    // the first-pass memory index only in the final pass (the first pass runs without a target rate), as the first pass
+    // is still filling the statistics list it reads
     if ((iQP = BitAllocation::applyQPAdaptationSlice (slice, m_pcEncCfg, iQP, dLambda, &slice->pic->picVA.visAct, // updates pic->picInitialQP
                                                       *m_globalCtuQpVector, m_pcRateCtrl->getIntraPQPAStats(),
+                                                      (slice->isIntra() && m_pcEncCfg->m_RCNumPasses == 2 && m_pcEncCfg->m_RCTargetBitrate > 0 ? m_pcRateCtrl->getIntraPQPAIndex (slice->poc) : -1),
                                                       (slice->pps->sliceChromaQpFlag && cqp ? sliceChromaQpOffsetIntraOrPeriodic : nullptr),
-                                                      m_pcRateCtrl->getMinNoiseLevels(), startCtuTsAddr, boundingCtuTsAddr)) >= 0) // QP OK?
+                                                      m_pcRateCtrl->getMinNoiseLevels(), startCtuTsAddr, boundingCtuTsAddr)) != BitAllocation::QPA_QP_NOT_SET) // QP OK?
     {
       dLambda *= pow (2.0, ((double) iQP - dQP) / 3.0); // adjust lambda based on change of slice QP
     }
@@ -779,6 +787,9 @@ void EncSlice::finishCompressSlice( Picture* pic, Slice& slice )
 {
   CodingStructure& cs = *pic->cs;
 
+  // every CTU is encoded: nothing reads the line bottoms any more, and this slice encoder will keep the next picture's
+  pic->m_ctuLineBottoms = nullptr;
+
   // finalize
   if( slice.sps->saoEnabled && pic->useSAO )
   {
@@ -874,6 +885,8 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
   // process ctu's until last ctu is done
   if( m_pcEncCfg->m_numThreads > 0 )
   {
+    // the picture started first gets free threads first: it frees its picture encoder soonest for the next ready picture
+    const int64_t taskPriority = 1 + pic->encStartOrder;
     for( auto& ctuEncParam : ctuEncParams )
     {
       m_threadPool->addBarrierTask( EncSlice::xProcessCtuTask<false>,
@@ -881,7 +894,8 @@ void EncSlice::xProcessCtus( Picture* pic, const unsigned startCtuTsAddr, const 
                                     m_ctuTasksDoneCounter,
                                     nullptr,
                                     {},
-                                    EncSlice::xProcessCtuTask<true> );
+                                    EncSlice::xProcessCtuTask<true>,
+                                    taskPriority );
     }
   }
   else
@@ -927,6 +941,20 @@ inline bool checkCtuTaskNbTopRgt( const PPS& pps, const int& ctuPosX, const int&
 inline bool checkCtuTaskNbBotRgt( const PPS& pps, const int& ctuPosX, const int& ctuPosY, const int& ctuRsAddr, const ProcessCtuState* processStates, const TaskType tskType, const int rightOffset = 1, bool override = false )
 {
   return ctuPosX + rightOffset < pps.pcv->widthInCtus && ctuPosY + 1 < pps.pcv->heightInCtus && ( override || pps.canFilterCtuBdry( ctuPosX, ctuPosY, rightOffset, 1 ) ) && processStates[ ctuRsAddr + rightOffset + pps.pcv->widthInCtus ] <= tskType;
+}
+
+// With IFP, below the derivation lines the CCALF statistics are read only by selectCcAlfFilterForCtuLine. They are unused
+// once the derivation has turned CCALF off for Cb and Cr, and are skipped then.
+bool EncSlice::xCcAlfStatsUnused( const ProcessCtuState* processStates, const int ctuRsAddr ) const
+{
+  if( !m_pcEncCfg->m_ifpLines )
+    return false;
+  // above the derivation lines the statistics feed the derivation; below them they are needed until its decision is known
+  if( ctuRsAddr <= (int)m_ccalfDeriveCtu || processStates[ m_ccalfDeriveCtu ] < CCALF_RECONSTRUCT )
+    return false;
+  // the flags are final here: the derivation task sets them before its atomic state store to CCALF_RECONSTRUCT
+  const CcAlfFilterParam& ccAlfParam = m_pALF->getCcAlfFilterParam();
+  return !ccAlfParam.ccAlfFilterEnabled[COMP_Cb - 1] && !ccAlfParam.ccAlfFilterEnabled[COMP_Cr - 1];
 }
 
 template<bool checkReadyState>
@@ -1015,6 +1043,12 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           lineEncRsrc->m_CachedBvs         .resetIbcBvCand();
         }
 
+        // the line below reads these rows unfiltered (Picture::getRecoAboveCtuTop), and deblocking may start before it does
+        if( ctuPosY + 1 < pcv.heightInCtus )
+        {
+          pic->keepCtuBottomRows( ctuArea );
+        }
+
         DTRACE_UPDATE( g_trace_ctx, std::make_pair( "final", 1 ) );
         ITT_TASKEND( itt_domain_encode, itt_handle_ctuEncode );
 
@@ -1049,11 +1083,15 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           if( pps.canFilterCtuBdry( ctuPosX, ctuPosY, i, 0 ) && processStates[ctuRsAddr + i] <= CTU_ENCODE )
             return false;
 
-        // check bottom right with 1 CTU delay (this is only required for intra pred)
-        // at the right picture border this will check the bottom CTU
-        const int checkBottomRight = std::min<int>( 1, lastCtuPosXInTile - ctuPosX );
-        if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, CTU_ENCODE, checkBottomRight ) ) 
-          return false;
+        // No wait for the line below: it reads the unfiltered rows above it from the kept CTU bottoms (keepCtuBottomRows).
+        // IBC reads far deeper into the unfiltered picture, so with IBC the bottom right CTU (1 CTU delay) must be encoded
+        // first; at the right picture border this checks the bottom CTU.
+        if( pic->useIBC )
+        {
+          const int checkBottomRight = std::min<int>( 1, lastCtuPosXInTile - ctuPosX );
+          if( checkCtuTaskNbBotRgt( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, CTU_ENCODE, checkBottomRight ) )
+            return false;
+        }
 
         if( checkReadyState )
           return true;
@@ -1307,29 +1345,34 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
 
         ITT_TASKEND( itt_domain_encode, itt_handle_alf_recon );
         processStates[ctuRsAddr] = CCALF_GET_STATISTICS;
+        // neighbours waiting for this state may run now, while this task goes on with the next stage
+        if( encSlice->m_threadPool )
+        {
+          encSlice->m_threadPool->signalProgress();
+        }
       }
       // dont break, no additional deps, can continue straigt away!
       //break;
 
     case CCALF_GET_STATISTICS:
       {
-        if( checkCtuTaskNbTop   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, ALF_RECONSTRUCT ) ) return false;
-        if( checkCtuTaskNbBot   ( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, ALF_RECONSTRUCT ) ) return false;
-
+        // No wait for the lines above and below: the statistics read their luma from the pre-ALF copy, complete since
+        // ALF_GET_STATISTICS waited for SAO below, and their chroma only inside this line
         if( checkReadyState )
           return true;
+
+        const bool statsUnused = encSlice->xCcAlfStatsUnused( processStates, ctuRsAddr );
 
         ITT_TASKSTART( itt_domain_encode, itt_handle_ccalf_stat );
 
         // ALF pre-processing
-        if( slice.sps->ccalfEnabled )
+        if( slice.sps->ccalfEnabled && !statsUnused )
         {
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_ALF, &cs, CH_L);
           const int firstCtuInRow = ctuRsAddr + 1 - slice.pps->tileColWidth[slice.pps->ctuToTileCol[ctuPosX]];
           for( int ctu = firstCtuInRow; ctu <= ctuRsAddr; ctu++ )
           {
-            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, COMP_Cb, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
-            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, COMP_Cr, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
+            encSlice->m_pALF->deriveStatsForCcAlfFilteringCTU( cs, ctu, encSlice->m_threadRsrc->get( threadIdx ).m_alfTempCtuBuf );
           }
           PROFILER_EXT_ACCUM_AND_START_NEW_SET( 1, _TPROF, P_IGNORE, &cs, CH_L );
         }
@@ -1389,6 +1432,12 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         }
         ITT_TASKEND( itt_domain_encode, itt_handle_ccalf_derive );
 
+        // IFP: the ALF filters (derived before, at ALF_DERIVE_FILTER) and the CC-ALF filters are final now
+        if( ctuRsAddr == deriveFilterCtu && syncLines && encSlice->m_alfFiltersDerived )
+        {
+          encSlice->m_alfFiltersDerived( *cs.picture );
+        }
+
         processStates[ctuRsAddr] = CCALF_RECONSTRUCT;
       }
       break;
@@ -1404,8 +1453,6 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
         {
           // ensure line-by-line reconstruction due to line synchronization
           if( checkCtuTaskNbTop( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, CCALF_RECONSTRUCT ) ) return false;
-          // check bottom due to rec. buffer usage in ccalf statistics
-          if( checkCtuTaskNbBot( pps, ctuPosX, ctuPosY, ctuRsAddr, processStates, CCALF_GET_STATISTICS ) ) return false;
         }
 
         if( checkReadyState )
@@ -1452,6 +1499,11 @@ bool EncSlice::xProcessCtuTask( int threadIdx, void* taskParam )
           return true;
         }
         processStates[ctuRsAddr] = FINISH_SLICE;
+        // the last row may make other pictures' CTU tasks ready, while this task goes on to finish the slice
+        if( encSlice->m_threadPool )
+        {
+          encSlice->m_threadPool->signalProgress();
+        }
       }
 
     case FINISH_SLICE:

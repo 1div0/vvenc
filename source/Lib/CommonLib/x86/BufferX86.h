@@ -1258,7 +1258,7 @@ void copyBufferSimd( const char* src, int srcStride, char* dst, int dstStride, i
 
 #if ENABLE_SIMD_OPT_BCW
 template< X86_VEXT vext, int W >
-void removeHighFreq_SSE(int16_t* src0, int src0Stride, const int16_t* src1, int src1Stride, int width, int height)
+void removeHighFreq_SSE(int16_t* dst, int dstStride, const int16_t* src0, int src0Stride, const int16_t* src1, int src1Stride, int width, int height)
 {
  if (W == 8)
  {
@@ -1268,13 +1268,14 @@ void removeHighFreq_SSE(int16_t* src0, int src0Stride, const int16_t* src1, int 
      {
        for (int col = 0; col < width; col += 8)
        {
-         __m128i vsrc0 = _mm_load_si128((const __m128i *)&src0[col]);
+         __m128i vsrc0 = _mm_loadu_si128((const __m128i *)&src0[col]);   // the original may be a view into a picture
          __m128i vsrc1 = _mm_loadu_si128((const __m128i *)&src1[col]);   // may be a view into a picture (SMVD cost)
 
          vsrc0 = _mm_sub_epi16(_mm_slli_epi16(vsrc0, 1), vsrc1);
-         _mm_store_si128((__m128i *)&src0[col], vsrc0);
+         _mm_store_si128((__m128i *)&dst[col], vsrc0);
        }
 
+       dst  += dstStride;
        src0 += src0Stride;
        src1 += src1Stride;
      }
@@ -1293,9 +1294,10 @@ void removeHighFreq_SSE(int16_t* src0, int src0Stride, const int16_t* src1, int 
      vsrc1 = _mm_unpacklo_epi64(vsrc1, vsrc1_2);
 
      vsrc0 = _mm_sub_epi16(_mm_slli_epi16(vsrc0, 1), vsrc1);
-     _vv_storel_epi64((__m128i *)src0, vsrc0);
-     _vv_storel_epi64((__m128i *)(src0 + src0Stride), _mm_unpackhi_epi64(vsrc0, vsrc0));
+     _vv_storel_epi64((__m128i *)dst, vsrc0);
+     _vv_storel_epi64((__m128i *)(dst + dstStride), _mm_unpackhi_epi64(vsrc0, vsrc0));
 
+     dst  += (dstStride << 1);
      src0 += (src0Stride << 1);
      src1 += (src1Stride << 1);
    }
@@ -1312,27 +1314,50 @@ void sub_SSE( const Pel* src0, int src0Stride, const Pel* src1, int src1Stride, 
 {
   if( W == 8 )
   {
-    while( height-- )
+#if USE_AVX2
+    if( ( width & 15 ) == 0 && vext >= AVX2 )
     {
-      for( int x = 0; x < width; x += 8 )
+      while( height-- )
       {
-        __m128i vsrc0 = _mm_load_si128( ( const __m128i* ) &src0[x] );
-        __m128i vsrc1 = _mm_load_si128( ( const __m128i* ) &src1[x] );
-        __m128i vdest = _mm_sub_epi16 ( vsrc0, vsrc1 );
+        for( int x = 0; x < width; x += 16 )
+        {
+          __m256i vsrc0 = _mm256_loadu_si256( ( const __m256i* ) &src0[x] );
+          __m256i vsrc1 = _mm256_loadu_si256( ( const __m256i* ) &src1[x] );
+          __m256i vdest = _mm256_sub_epi16  ( vsrc0, vsrc1 );
 
-        _mm_storeu_si128( ( __m128i* ) &dest[x], vdest );
+          _mm256_storeu_si256( ( __m256i* ) &dest[x], vdest );
+        }
+
+        src0 += src0Stride;
+        src1 += src1Stride;
+        dest += destStride;
       }
+    }
+    else
+#endif
+    {
+      while( height-- )
+      {
+        for( int x = 0; x < width; x += 8 )
+        {
+          __m128i vsrc0 = _mm_load_si128( ( const __m128i* ) &src0[x] );
+          __m128i vsrc1 = _mm_load_si128( ( const __m128i* ) &src1[x] );
+          __m128i vdest = _mm_sub_epi16 ( vsrc0, vsrc1 );
 
-      src0 += src0Stride;
-      src1 += src1Stride;
-      dest += destStride;
+          _mm_storeu_si128( ( __m128i* ) &dest[x], vdest );
+        }
+
+        src0 += src0Stride;
+        src1 += src1Stride;
+        dest += destStride;
+      }
     }
   }
   else if( W == 4 )
   {
     while( height-- )
     {
-      for( int x = 0; x < width; x += 8 )
+      for( int x = 0; x < width; x += 4 )
       {
         __m128i vsrc0 = _vv_loadl_epi64( ( const __m128i* ) &src0[x] );
         __m128i vsrc1 = _vv_loadl_epi64( ( const __m128i* ) &src1[x] );
@@ -2717,6 +2742,84 @@ uint64_t sumSquaredError_SIMD( const Pel* src0, const ptrdiff_t stride0, const P
   return sum + uint64_t( _vv_sum_epi64( acc ) );
 }
 
+#if USE_AVX2
+// adds the squares of height rows of 16 * numVecs columns to acc, as 32-bit pair sums
+template<int numVecs>
+static inline void addSquaresOfRows_AVX2( __m256i* acc, const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int height )
+{
+  for( int y = 0; y < height; y++, src0 += stride0, src1 += stride1 )
+  {
+    for( int v = 0; v < numVecs; v++ )
+    {
+      const __m256i diff = _mm256_sub_epi16( _mm256_loadu_si256( ( const __m256i* ) &src0[16 * v] ), _mm256_loadu_si256( ( const __m256i* ) &src1[16 * v] ) );
+      acc[v] = _mm256_add_epi32( acc[v], _mm256_madd_epi16( diff, diff ) );
+    }
+  }
+}
+
+// the squares of height rows of 2, 4 or 8 columns, as 32-bit pair sums
+template<int width>
+static inline __m128i squaresOfRows_128( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int height )
+{
+  __m128i acc = _mm_setzero_si128();
+  for( int y = 0; y < height; y++, src0 += stride0, src1 += stride1 )
+  {
+    const __m128i a    = width == 8 ? _mm_loadu_si128( ( const __m128i* ) src0 ) : width == 4 ? _vv_loadl_epi64( ( const __m128i* ) src0 ) : _mm_loadu_si32( src0 );
+    const __m128i b    = width == 8 ? _mm_loadu_si128( ( const __m128i* ) src1 ) : width == 4 ? _vv_loadl_epi64( ( const __m128i* ) src1 ) : _mm_loadu_si32( src1 );
+    const __m128i diff = _mm_sub_epi16( a, b );
+    acc = _mm_add_epi32( acc, _mm_madd_epi16( diff, diff ) );
+  }
+  return acc;
+}
+
+static void sumSquaredErrorParts_AVX2( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int lengthX, const int lengthY, const int numX, const int numY, uint32_t sums[][4] )
+{
+  const int width = lengthX * numX;
+  CHECKD( width > 8 && numX != 4, "only four parts in a row from width 16 up" );
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    __m128i parts;
+    if( width == 16 )
+    {
+      // each part is a 64-bit lane
+      __m256i acc = _mm256_setzero_si256();
+      addSquaresOfRows_AVX2<1>( &acc, src0, stride0, src1, stride1, lengthY );
+      acc   = _mm256_add_epi32( acc, _mm256_srli_epi64( acc, 32 ) );
+      parts = _mm256_castsi256_si128( _mm256_permutevar8x32_epi32( acc, _mm256_setr_epi32( 0, 2, 4, 6, 0, 2, 4, 6 ) ) );
+    }
+    else if( width == 32 )
+    {
+      // each part is a 128-bit lane
+      __m256i acc[2] = { _mm256_setzero_si256(), _mm256_setzero_si256() };
+      addSquaresOfRows_AVX2<2>( acc, src0, stride0, src1, stride1, lengthY );
+      __m256i sum = _mm256_hadd_epi32( acc[0], acc[1] );
+      sum   = _mm256_hadd_epi32( sum, sum );
+      parts = _mm_unpacklo_epi32( _mm256_castsi256_si128( sum ), _mm256_extracti128_si256( sum, 1 ) );
+    }
+    else if( width == 64 )
+    {
+      // each part is a vector
+      __m256i acc[4] = { _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256(), _mm256_setzero_si256() };
+      addSquaresOfRows_AVX2<4>( acc, src0, stride0, src1, stride1, lengthY );
+      const __m256i sum = _mm256_hadd_epi32( _mm256_hadd_epi32( acc[0], acc[1] ), _mm256_hadd_epi32( acc[2], acc[3] ) );
+      parts = _mm_add_epi32( _mm256_castsi256_si128( sum ), _mm256_extracti128_si256( sum, 1 ) );
+    }
+    else
+    {
+      parts = width == 8 ? squaresOfRows_128<8>( src0, stride0, src1, stride1, lengthY )
+            : width == 4 ? squaresOfRows_128<4>( src0, stride0, src1, stride1, lengthY )
+                         : squaresOfRows_128<2>( src0, stride0, src1, stride1, lengthY );
+      // the parts of width 2 are a pair sum each, those of width 4 two of them
+      if( lengthX == 4 )
+      {
+        parts = _mm_hadd_epi32( parts, parts );
+      }
+    }
+    _mm_storeu_si128( ( __m128i* ) sums[j], parts );
+  }
+}
+#endif
+
 // sum of the samples of a block and, if withSquares, of their squares
 template<X86_VEXT vext, bool withSquares>
 static inline void sumBlock_SIMD( const Pel* src, const ptrdiff_t stride, const int width, const int height, int64_t& sum, int64_t& sumSquares )
@@ -2848,8 +2951,10 @@ void padHorizontal_SIMD( Pel* src, const ptrdiff_t stride, const int width, cons
 {
   for( int y = 0; y < height; y++, src += stride )
   {
-    fillRun_SIMD<vext>( src - marginLeft, marginLeft, src[0] );
-    fillRun_SIMD<vext>( src + width, marginRight, src[width - 1] );
+    // read an edge sample only when its margin is filled: callers pad one side of a CTU row while
+    // other threads may still be writing the opposite edge (e.g. deblocking of the last CTU column)
+    if( marginLeft > 0 )  fillRun_SIMD<vext>( src - marginLeft, marginLeft, src[0] );
+    if( marginRight > 0 ) fillRun_SIMD<vext>( src + width, marginRight, src[width - 1] );
   }
 }
 
@@ -3176,7 +3281,7 @@ void blockStats4x4_SIMD( const Pel* src, const ptrdiff_t stride, const int numBl
 }
 
 // Sums of the absolute differences between neighbouring samples of a block in four directions (the content based
-// split decision of EncModeCtrl::initCULevel), over the ( width - 1 ) x ( height - 1 ) top-left positions:
+// split decision of EncCu::xInitCULevel), over the ( width - 1 ) x ( height - 1 ) top-left positions:
 // sums[0] horizontal, sums[1] vertical, sums[2] down-left diagonal, sums[3] down-right diagonal. For samples in
 // 0 ... 2^15 - 1 the differences fit 16 bits; they are added in 32 bit with madd.
 template<typename V> static inline V _vv_absDiffPairSum( V a, V b );
@@ -3379,6 +3484,64 @@ uint32_t pictureChecksum_SIMD( const Pel* plane, const ptrdiff_t stride, const i
   return tail + uint32_t( _mm_cvtsi128_si32( _mm_hadd_epi32( acc, acc ) ) );
 }
 
+#if USE_AVX2
+// A group of eight columns gives each lane's eight absolute differences, which transposed are per column the differences
+// of all lanes; those add to one vector of running sums, stored whole, so each position takes one store.
+static void geoPrefixSums_AVX2( const Pel* org, int orgStride, const Pel* const* pred, int predStride, int width, int height, const bool* /*all lanes are computed*/, uint32_t* prefix )
+{
+  CHECKD( width % 8 != 0, "GEO widths are multiples of 8" );
+  static_assert( GEO_PREFIX_LANES == 8, "one vector of 32-bit sums" );
+
+  for( int y = 0; y < height; y++ )
+  {
+    __m256i sums = _mm256_setzero_si256();
+    _mm256_storeu_si256( ( __m256i* ) prefix, sums );
+    prefix += GEO_PREFIX_LANES;
+
+    for( int x = 0; x < width; x += 8 )
+    {
+      const __m128i orgs = _mm_loadu_si128( ( const __m128i* ) &org[x] );
+      __m128i r[8];
+      for( int lane = 0; lane < 8; lane++ )
+      {
+        const __m128i preds = _mm_loadu_si128( ( const __m128i* ) &pred[lane][y * predStride + x] );
+        r[lane] = _mm_abs_epi16( _mm_sub_epi16( orgs, preds ) );
+      }
+
+      const __m128i a0 = _mm_unpacklo_epi16( r[0], r[1] ), a1 = _mm_unpackhi_epi16( r[0], r[1] );
+      const __m128i a2 = _mm_unpacklo_epi16( r[2], r[3] ), a3 = _mm_unpackhi_epi16( r[2], r[3] );
+      const __m128i a4 = _mm_unpacklo_epi16( r[4], r[5] ), a5 = _mm_unpackhi_epi16( r[4], r[5] );
+      const __m128i a6 = _mm_unpacklo_epi16( r[6], r[7] ), a7 = _mm_unpackhi_epi16( r[6], r[7] );
+      const __m128i b0 = _mm_unpacklo_epi32( a0, a2 ), b1 = _mm_unpackhi_epi32( a0, a2 );
+      const __m128i b2 = _mm_unpacklo_epi32( a1, a3 ), b3 = _mm_unpackhi_epi32( a1, a3 );
+      const __m128i b4 = _mm_unpacklo_epi32( a4, a6 ), b5 = _mm_unpackhi_epi32( a4, a6 );
+      const __m128i b6 = _mm_unpacklo_epi32( a5, a7 ), b7 = _mm_unpackhi_epi32( a5, a7 );
+      const __m128i columns[8] = { _mm_unpacklo_epi64( b0, b4 ), _mm_unpackhi_epi64( b0, b4 ), _mm_unpacklo_epi64( b1, b5 ), _mm_unpackhi_epi64( b1, b5 ),
+                                   _mm_unpacklo_epi64( b2, b6 ), _mm_unpackhi_epi64( b2, b6 ), _mm_unpacklo_epi64( b3, b7 ), _mm_unpackhi_epi64( b3, b7 ) };
+      for( int k = 0; k < 8; k++ )
+      {
+        sums = _mm256_add_epi32( sums, _mm256_cvtepu16_epi32( columns[k] ) );
+        _mm256_storeu_si256( ( __m256i* ) prefix, sums );
+        prefix += GEO_PREFIX_LANES;
+      }
+    }
+    org += orgStride;
+  }
+}
+
+static void geoRunSads_AVX2( const uint32_t* prefix, const uint8_t* runStart, const uint8_t* runEnd, int width, int height, const bool* /*all lanes are computed*/, uint32_t* sad )
+{
+  __m256i sums = _mm256_setzero_si256();
+  for( int y = 0; y < height; y++, prefix += ( width + 1 ) * GEO_PREFIX_LANES )
+  {
+    const __m256i atEnd   = _mm256_loadu_si256( ( const __m256i* ) ( prefix + runEnd  [y] * GEO_PREFIX_LANES ) );
+    const __m256i atStart = _mm256_loadu_si256( ( const __m256i* ) ( prefix + runStart[y] * GEO_PREFIX_LANES ) );
+    sums = _mm256_add_epi32( sums, _mm256_sub_epi32( atEnd, atStart ) );
+  }
+  _mm256_storeu_si256( ( __m256i* ) sad, sums );
+}
+#endif // USE_AVX2
+
 template<X86_VEXT vext>
 void PelBufferOps::_initPelBufOpsX86()
 {
@@ -3386,6 +3549,10 @@ void PelBufferOps::_initPelBufOpsX86()
   reco     = recoCore_SSE<vext>;
   copyClip = copyClip_SSE<vext>;
   roundGeo = roundGeo_SSE<vext>;
+#if USE_AVX2
+  geoPrefixSums = geoPrefixSums_AVX2;
+  geoRunSads    = geoRunSads_AVX2;
+#endif
 
   addAvg4  = addAvg_SSE<vext, 4>;
   addAvg8  = addAvg_SSE<vext, 8>;
@@ -3443,6 +3610,9 @@ void PelBufferOps::_initPelBufOpsX86()
   HDHighPass2 = HDHighPass2_SIMD<vext>;
 
   sumSquaredError  = sumSquaredError_SIMD<vext>;
+#if USE_AVX2
+  sumSquaredErrorParts = sumSquaredErrorParts_AVX2;
+#endif
   sum              = sum_SIMD<vext>;
   sumAndSumSquares = sumAndSumSquares_SIMD<vext>;
   padHorizontal    = padHorizontal_SIMD<vext>;

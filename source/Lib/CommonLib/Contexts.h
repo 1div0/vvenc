@@ -48,6 +48,7 @@ POSSIBILITY OF SUCH DAMAGE.
 #include "CommonDef.h"
 #include "Slice.h"
 
+#include <utility>
 #include <vector>
 
 //! \ingroup CommonLib
@@ -73,6 +74,8 @@ class ProbModelTables
 protected:
   static const BinFracBits m_binFracBits[256];
   static const uint8_t      m_RenormTable_32  [ 32];          // Std         MP   MPI
+  static const uint16_t     m_upMove0         [ 16];          // ( 0x7fff >> rate ) & MASK_0
+  static const uint16_t     m_upMove1         [ 16];          // ( 0x7fff >> rate ) & MASK_1
 };
 
 
@@ -93,6 +96,7 @@ public:
     m_state[0]    = half;
     m_state[1]    = half;
     m_rate        = DWS;
+    m_padding     = 0;
   }
 
 public:
@@ -105,8 +109,9 @@ public:
     m_state[0] -= ( m_state[0] >> rate0 ) & MASK_0;
     m_state[1] -= ( m_state[1] >> rate1 ) & MASK_1;
 
-    m_state[0] += ( ( -static_cast< int >( bin ) & 0x7fffu ) >> rate0 ) & MASK_0;
-    m_state[1] += ( ( -static_cast< int >( bin ) & 0x7fffu ) >> rate1 ) & MASK_1;
+    const int mask = -static_cast< int >( bin );
+    m_state[0] += m_upMove0[rate0] & mask;
+    m_state[1] += m_upMove1[rate1] & mask;
   }
   void setLog2WindowSize(uint8_t log2WindowSize)
   {
@@ -150,6 +155,7 @@ public:
 private:
   uint16_t m_state[2];
   uint8_t  m_rate;
+  uint8_t  m_padding;   // named and set so that all six bytes are defined: RateEstimator::initCtx compares them
 };
 
 
@@ -286,6 +292,8 @@ public:
 public:
   void copyFrom   ( const CtxStore& src )                        { checkInit(); ::memcpy( m_Ctx,               src.m_Ctx,               sizeof( BinProbModel ) * ContextSetCfg::NumberOfContexts ); }
   void copyFrom   ( const CtxStore& src, const CtxSet& ctxSet )  { checkInit(); ::memcpy( m_Ctx+ctxSet.Offset, src.m_Ctx+ctxSet.Offset, sizeof( BinProbModel ) * ctxSet.Size ); }
+  // exchanges the contexts of two stores without copying them (both get a buffer first, a default-constructed store has none)
+  void swap       ( CtxStore& other )                            { checkInit(); other.checkInit(); m_CtxBuffer.swap( other.m_CtxBuffer ); std::swap( m_Ctx, other.m_Ctx ); }
   void init       ( int qp, int initId );
   void setWinSizes( const std::vector<uint8_t>&   log2WindowSizes );
   void loadPStates( const std::vector<uint16_t>&  probStates );
@@ -324,6 +332,11 @@ private:
 class Ctx : public ContextSetCfg
 {
 public:
+  // The context sets residual_coding of a channel type codes outside transform skip (CoeffCodingContext), then the
+  // channel type's transform skip flag: all that a TU's residual of that channel type changes (checked in
+  // CABACWriter::residual_coding with DEBUG_EXTRA_CHECKS).
+  static const std::vector<CtxSet>& residualCodingSets( const ChannelType chType );
+
   Ctx();
   Ctx( const BinProbModel*    dummy );
   Ctx( const Ctx&                 ctx   );
@@ -333,6 +346,12 @@ public:
   {
     m_CtxStore  .copyFrom( ctx.m_CtxStore);
     return *this;
+  }
+
+  // for a save whose source is overwritten before it is read again: O(1) instead of a copy of every context
+  void swap( Ctx& other )
+  {
+    m_CtxStore  .swap( other.m_CtxStore );
   }
 
   SubCtx operator= ( SubCtx&& subCtx )

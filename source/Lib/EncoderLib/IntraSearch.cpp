@@ -108,6 +108,11 @@ void IntraSearch::init(const VVEncCfg &encCfg, TrQuant *pTrQuant, RdCost *pRdCos
     m_orgResiCb[i].create( chromaArea );
     m_orgResiCr[i].create( chromaArea );
   }
+
+  const int maxTbSize = std::min( maxCUSize, MAX_TB_SIZEY );
+  CompArea  preselPredArea( COMP_Cb, chrFormat, Area( 0, 0, maxTbSize, maxTbSize ), true );
+  m_preselPredMaxArea = preselPredArea.area();
+  m_preselPreds.resize( 2 * NUM_PRESEL_CHROMA_PREDS * m_preselPredMaxArea );
 }
 
 void IntraSearch::destroy()
@@ -168,6 +173,49 @@ double IntraSearch::xFindInterCUCost( CodingUnit &cu )
   return COST_UNKNOWN;
 }
 
+// The bits of a mode only add to its cost, so a mode whose distortion alone reaches the last entry of the full cost list
+// cannot enter that list, whatever its bits. The list is the only reader of the bits, and coding them takes longer than this test.
+template<size_t N>
+static inline bool xCostCannotEnterList( const Distortion dist, const static_vector<double, N>& costs, const size_t numCands )
+{
+  return costs.size() >= numCands && ( double ) dist >= costs[numCands - 1];
+}
+
+// Within one candidate loop of xEstimateLumaRdModeList (MIP, MRL and ISP fixed) every intra_luma_pred_mode estimate starts from
+// the same contexts and reads each of them at most once, so a mode's bits depend only on its class: the first mode of a class
+// is coded, the others of that class take its bits.
+static constexpr int NUM_MODE_BIT_CLASSES = NUM_MOST_PROBABLE_MODES + 2;
+
+// The number of symbols of a truncated binary code of numSymbols (<= 256) symbols that take one bin less than the others
+// (see CABACWriter::xWriteTruncBinCode)
+static constexpr int truncBinNumShort( const int numSymbols )
+{
+  return ( 2 << g_tbMax[numSymbols] ) - numSymbols;
+}
+
+// A regular mode's class: its index in the MPM list, else the length of the truncated binary code of its rank among the other
+// modes
+static inline int lumaModeBitsClass( const unsigned mode, const unsigned* mpmLst )
+{
+  static constexpr int numShort = truncBinNumShort( NUM_LUMA_MODE - NUM_MOST_PROBABLE_MODES );
+  int rank = mode;
+  for( int i = 0; i < NUM_MOST_PROBABLE_MODES; i++ )
+  {
+    if( mode == mpmLst[i] )
+    {
+      return i;
+    }
+    rank -= mpmLst[i] < mode ? 1 : 0;
+  }
+  return NUM_MOST_PROBABLE_MODES + ( rank < numShort ? 0 : 1 );
+}
+
+// A MIP mode's class: the length of its truncated binary code (the transposed flag is one bypass bin either way)
+static inline int mipModeBitsClass( const unsigned mode, const int numModes )
+{
+  return int( mode ) < truncBinNumShort( numModes ) ? 0 : 1;
+}
+
 void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
   static_vector<ModeInfo, FAST_UDI_MAX_RDMODE_NUM>& RdModeList,
   static_vector<ModeInfo, FAST_UDI_MAX_RDMODE_NUM>& HadModeList,
@@ -219,6 +267,25 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
   bool satdChecked[NUM_INTRA_MODE] = { false };
 
   const unsigned* mpmLst = m_searchMpmLst;   // derived for this CU in estIntraPredLumaQT
+
+  // the bits of each class (see lumaModeBitsClass) in the current candidate loop, unknownBits until its first mode is coded
+  const uint64_t unknownBits = std::numeric_limits<uint64_t>::max();
+  uint64_t classBits[NUM_MODE_BIT_CLASSES];
+  std::fill_n( classBits, NUM_MODE_BIT_CLASSES, unknownBits );
+  auto fracModeBitsOfClass = [&]( const int cls ) -> uint64_t
+  {
+#if !defined( _DEBUG )   // debug builds code every mode and check it against its class
+    if( classBits[cls] != unknownBits )
+    {
+      return classBits[cls];
+    }
+#endif
+    const uint64_t fracModeBits = xFracModeBitsIntraLuma( cu, mpmLst );
+    m_CABACEstimator->getCtx() = SubCtx( CtxSet( Ctx::IntraLumaMpmFlag(), intra_ctx_size ), ctxStartIntraCtx );
+    CHECKD( classBits[cls] != unknownBits && classBits[cls] != fracModeBits, "intra mode bits differ within a class" );
+    classBits[cls] = fracModeBits;
+    return fracModeBits;
+  };
 
   const int decMsk = ( 1 << m_pcEncCfg->m_IntraEstDecBit ) - 1;
 
@@ -279,10 +346,14 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         // SAD is scaled by 2 to align with the scaling of HAD
         Distortion minSadHad = distParam.distFunc( distParam );
 
-        uint64_t fracModeBits = xFracModeBitsIntraLuma( cu, mpmLst );
+        if( xCostCannotEnterList( minSadHad, CandCostList, numModesForFullRD ) )
+        {
+          updateCandList( ModeInfo( false, false, 0, NOT_INTRA_SUBPARTITIONS, mode ), ( double ) minSadHad, HadModeList, CandHadList, numHadCand );
+          satdChecked[mode] = true;
+          continue;
+        }
 
-        //restore ctx
-        m_CABACEstimator->getCtx() = SubCtx( CtxSet( Ctx::IntraLumaMpmFlag(), intra_ctx_size ), ctxStartIntraCtx );
+        const uint64_t fracModeBits = fracModeBitsOfClass( lumaModeBitsClass( mode, mpmLst ) );
 
         double cost = ( double ) minSadHad + ( double ) fracModeBits * sqrtLambdaForFirstPass;
         DTRACE( g_trace_ctx, D_INTRA_COST, "IntraHAD: %u, %llu, %f (%d)\n", minSadHad, fracModeBits, cost, mode );
@@ -325,6 +396,12 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
         // SAD is scaled by 2 to align with the scaling of HAD
         Distortion minSadHad = distParam.distFunc(distParam);
 
+        if( xCostCannotEnterList( minSadHad, CandCostList, numModesForFullRD ) )
+        {
+          updateCandList( ModeInfo( false, false, multiRefIdx, NOT_INTRA_SUBPARTITIONS, cu.intraDir[0] ), ( double ) minSadHad, HadModeList, CandHadList, numHadCand );
+          continue;
+        }
+
         // NB xFracModeBitsIntra will not affect the mode for chroma that may have already been pre-estimated.
         uint64_t fracModeBits = xFracModeBitsIntraLuma( cu, mpmLst );
 
@@ -348,13 +425,16 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
     cu.mipFlag = true;
     cu.multiRefIdx = 0;
 
-    double mipHadCost[MAX_NUM_MIP_MODE] = { MAX_DOUBLE };
+    double mipHadCost[MAX_NUM_MIP_MODE];
+    std::fill_n( mipHadCost, MAX_NUM_MIP_MODE, MAX_DOUBLE );
 
     initIntraPatternChType(cu, cu.Y());
     initIntraMip( cu );
 
     const int transpOff    = getNumModesMip( cu.Y() );
     const int numModesFull = (transpOff << 1);
+    std::fill_n( classBits, NUM_MODE_BIT_CLASSES, unknownBits );   // MIP's own classes
+
     for( uint32_t uiModeFull = 0; uiModeFull < numModesFull; uiModeFull++ )
     {
       const bool     isTransposed = (uiModeFull >= transpOff ? true : false);
@@ -369,10 +449,7 @@ void IntraSearch::xEstimateLumaRdModeList(int& numModesForFullRD,
       // SAD is scaled by 2 to align with the scaling of HAD
       Distortion minSadHad = distParam.distFunc(distParam);
 
-      uint64_t fracModeBits = xFracModeBitsIntraLuma( cu, mpmLst );
-
-      //restore ctx
-      m_CABACEstimator->getCtx() = SubCtx(CtxSet(Ctx::IntraLumaMpmFlag(), intra_ctx_size), ctxStartIntraCtx);
+      const uint64_t fracModeBits = fracModeBitsOfClass( mipModeBitsClass( uiMode, transpOff ) );
 
       double cost = double(minSadHad) + double(fracModeBits) * sqrtLambdaForFirstPass;
       mipHadCost[uiModeFull] = cost;
@@ -438,6 +515,7 @@ bool IntraSearch::xEstIntraPredLumaQT(CodingUnit &cu, Partitioner &partitioner, 
   //===== loop over partitions =====
 
   const TempCtx ctxStart           ( m_CtxCache, m_CABACEstimator->getCtx() );
+  m_modeBestResi.known = false;
 
   // variables for saving fast intra modes scan results across multiple LFNST passes
   double costInterCU = xFindInterCUCost( cu );
@@ -644,7 +722,8 @@ bool IntraSearch::xEstIntraPredLumaQT(CodingUnit &cu, Partitioner &partitioner, 
       // determine residual for partition
       cs.initSubStructure(*csTemp, partitioner.chType, cs.area, true);
       int doISP = (((cu.ispMode == 0) && noLFNST) || (useISPlfnst && mode && cu.ispMode && (bestLfnstIdx == 0)) || disableLFNST) ? -mode : mode;
-      xIntraCodingLumaQT(*csTemp, partitioner, m_SortedPelUnitBufs->getBufFromSortedList(mode), bestCost, doISP, disableMTS);
+      // the contexts are ctxStart's on entry (the reset below follows every call)
+      xIntraCodingLumaQT(*csTemp, partitioner, m_SortedPelUnitBufs->getBufFromSortedList(mode), bestCost, doISP, disableMTS, ctxStart);
 
       DTRACE(g_trace_ctx, D_INTRA_COST, "IntraCost T [x=%d,y=%d,w=%d,h=%d] %f (%d,%d,%d,%d,%d,%d) \n", cu.blocks[0].x,
         cu.blocks[0].y, width, height, csTemp->cost, testMode.modeId, testMode.ispMod,
@@ -666,6 +745,7 @@ bool IntraSearch::xEstIntraPredLumaQT(CodingUnit &cu, Partitioner &partitioner, 
       {
         validReturn   = true;
         std::swap(csTemp, csBest);
+        m_modeBestResi.swap( m_trialBestResi );
         bestPUMode    = testMode;
         bestLfnstIdx  = csBest->cus[0]->lfnstIdx;
         bestISP       = csBest->cus[0]->ispMode;
@@ -683,7 +763,8 @@ bool IntraSearch::xEstIntraPredLumaQT(CodingUnit &cu, Partitioner &partitioner, 
         }
       }
 
-      // reset context models
+      // reset context models (xIntraCodingLumaQT leaves its last test's contexts or, where xKeepLumaResiOfTrial took
+      // those, a stale set: nothing reads them)
       m_CABACEstimator->getCtx() = ctxStart;
 
       csTemp->releaseIntermediateData();
@@ -744,6 +825,7 @@ void IntraSearch::estIntraPredChromaQT( CodingUnit& cu, Partitioner& partitioner
   uint32_t   uiBestMode = 0;
   Distortion uiBestDist = 0;
   double     dBestCost  = MAX_DOUBLE;
+  bool       ctxCoded   = false;   // the estimator holds ctxStart's contexts until the first mode is coded
 
   //----- init mode list ----
   {
@@ -820,6 +902,23 @@ void IntraSearch::estIntraPredChromaQT( CodingUnit& cu, Partitioner& partitioner
     initIntraPatternChType(cu, cu.Cr());
     loadLMLumaRecPels(cu, cu.Cb());
 
+    // keep the predictions for the RD checks when the CU's chroma block fits a slot (the RD checks reuse them only when
+    // it is one transform block) and the pre-selection does not predict with a chroma BDPCM left on the CU, which the
+    // RD checks of these modes reset
+    const bool keepPreds = areaCb.area() <= m_preselPredMaxArea && !cu.bdpcmM[CH_C];
+    const SizeType slotSize = areaCb.area(); // the Cr block has the Cb block's size
+    Pel* const     slots    = m_preselPreds.data();
+    int            numKept  = 0;
+    if( keepPreds )
+    {
+      // point the prediction and distortion views at slot 0 with the block's width as stride; per mode, only their
+      // buffer pointers move to the next slot
+      predCb = preselPred( 0, COMP_Cb, areaCb );
+      predCr = preselPred( 0, COMP_Cr, areaCr );
+      distParamSadCb.cur = distParamSatdCb.cur = predCb;
+      distParamSadCr.cur = distParamSatdCr.cur = predCr;
+    }
+
     for (int idx = uiMinMode; idx < uiMaxMode; idx++)
     {
       int mode = chromaCandModes[idx];
@@ -831,6 +930,15 @@ void IntraSearch::estIntraPredChromaQT( CodingUnit& cu, Partitioner& partitioner
       if ((mode == LM_CHROMA_IDX) || (mode == PLANAR_IDX) || (mode == DM_CHROMA_IDX)) // only pre-check regular modes and MDLM modes, not including DM ,Planar, and LM
       {
         continue;
+      }
+
+      if( keepPreds )
+      {
+        CHECKD( numKept == NUM_PRESEL_CHROMA_PREDS, "more pre-checked chroma modes than slots" );
+        Pel* slotCb = slots + 2 * numKept * slotSize;
+        distParamSadCb.cur.buf = distParamSatdCb.cur.buf = predCb.buf = slotCb;
+        distParamSadCr.cur.buf = distParamSatdCr.cur.buf = predCr.buf = slotCb + slotSize;
+        m_preselPredMode[numKept++] = mode;
       }
 
       cu.intraDir[1]    = mode; // temporary assigned, for SATD checking.
@@ -863,6 +971,7 @@ void IntraSearch::estIntraPredChromaQT( CodingUnit& cu, Partitioner& partitioner
       sad += std::min(sadCr, satdCr);
       satdSortedCost[idx] = sad;
     }
+    m_numPreselPreds = numKept;
 
     // sort the mode based on the cost from small to large.
     for (int i = uiMinMode; i <= uiMaxMode - 1; i++)
@@ -919,14 +1028,20 @@ void IntraSearch::estIntraPredChromaQT( CodingUnit& cu, Partitioner& partitioner
         }
       }
       cs.dist = baseDist;
-      //----- restore context models -----
-      m_CABACEstimator->getCtx() = ctxStart;
+      //----- restore context models (still ctxStart's until a mode is coded) -----
+      if( ctxCoded )
+      {
+        m_CABACEstimator->getCtx() = ctxStart;
+      }
+      ctxCoded = true;
 
       //----- chroma coding -----
       cu.intraDir[1] = chromaIntraMode;
       m_ispTestedModes[0].IspType = ispType;
       m_ispTestedModes[0].subTuCounter = -1;
-      xIntraChromaCodingQT( cs, partitioner );
+      // with transform skip in the SPS the contexts are reset to ctxStart right after it (below, same condition): it need not
+      // keep its best ones
+      xIntraChromaCodingQT( cs, partitioner, !cs.sps->transformSkip );
       if (lumaUsesISP && cs.dist == MAX_UINT)
       {
         continue;
@@ -982,6 +1097,7 @@ void IntraSearch::estIntraPredChromaQT( CodingUnit& cu, Partitioner& partitioner
         orgTUs[ j ]->copyComponentFrom( *saveCS.tus[ j ], area.compID );
       }
     }
+    m_numPreselPreds = 0;
   }
   cu.intraDir[1] = uiBestMode;
   cs.dist        = uiBestDist;
@@ -1066,11 +1182,25 @@ void IntraSearch::xEncIntraHeader( CodingStructure &cs, Partitioner &partitioner
   }
 }
 
+TransformUnit& IntraSearch::xCurrTU( CodingStructure& cs, Partitioner& partitioner ) const
+{
+  if( cs.tus.size() == 1 )
+  {
+    return *cs.tus[0];
+  }
+  const int subTu = m_ispTestedModes[0].subTuCounter;
+  if( subTu >= 0 && isLuma( partitioner.chType ) )
+  {
+    return *cs.tus[subTu];
+  }
+  return *cs.getTU( partitioner.currArea().blocks[partitioner.chType], partitioner.chType );
+}
+
 void IntraSearch::xEncSubdivCbfQT( CodingStructure &cs, Partitioner &partitioner, const bool luma )
 {
   const UnitArea& currArea = partitioner.currArea();
   int subTuCounter = m_ispTestedModes[0].subTuCounter;
-  TransformUnit  &currTU   = *cs.getTU(currArea.blocks[partitioner.chType], partitioner.chType, subTuCounter);
+  TransformUnit  &currTU   = xCurrTU( cs, partitioner );
   CodingUnit     &currCU   = *currTU.cu;
   const uint32_t currDepth = partitioner.currTrDepth;
   const bool  subdiv = currTU.depth > currDepth;
@@ -1159,7 +1289,7 @@ void IntraSearch::xEncCoeffQT(CodingStructure& cs, Partitioner& partitioner, con
   const UnitArea& currArea  = partitioner.currArea();
 
   int subTuCounter          = m_ispTestedModes[0].subTuCounter;
-  TransformUnit& currTU     = *cs.getTU(currArea.blocks[partitioner.chType], partitioner.chType, subTuCounter);
+  TransformUnit& currTU     = xCurrTU( cs, partitioner );
   uint32_t   currDepth      = partitioner.currTrDepth;
   const bool subdiv         = currTU.depth > currDepth;
 
@@ -1197,7 +1327,16 @@ void IntraSearch::xEncCoeffQT(CodingStructure& cs, Partitioner& partitioner, con
     {
       if( isLuma(compID) )
       {
-        m_CABACEstimator->residual_coding( currTU, compID, cuCtx );
+        // kept for the CU's final count (xKeepLumaResiOfTrial): the residual's bits and the flags it sets
+        const uint64_t bitsBefore = m_CABACEstimator->getEstFracBits();
+        m_lumaResiCallFlags       = CUCtx();
+        m_CABACEstimator->residual_coding( currTU, compID, &m_lumaResiCallFlags );
+        m_lumaResiCallBits        = m_CABACEstimator->getEstFracBits() - bitsBefore;
+        m_lumaResiCalls++;
+        if( cuCtx )
+        {
+          cuCtx->addResidualFlags( m_lumaResiCallFlags );
+        }
         m_CABACEstimator->mts_idx( *currTU.cu, cuCtx );
       }
       else
@@ -1215,6 +1354,7 @@ uint64_t IntraSearch::xGetIntraFracBitsQT( CodingStructure &cs, Partitioner &par
 
   if( luma )
   {
+    m_lumaResiCalls = 0;
     xEncCoeffQT( cs, partitioner, COMP_Y, cuCtx );
 
     CodingUnit &cu = *cs.cus[0];
@@ -1275,7 +1415,7 @@ uint64_t IntraSearch::xGetIntraFracBitsQTChroma(const TransformUnit& currTU, con
   return fracBits;
 }
 
-void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compID, const bool checkCrossCPrediction, Distortion &ruiDist, uint32_t *numSig, PelUnitBuf *predBuf, const bool loadTr)
+void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compID, const bool checkCrossCPrediction, Distortion &ruiDist, uint32_t *numSig, PelUnitBuf *predBuf, const bool loadTr, const QpParam* lumaQP, const bool predKnown, const LfnstPrimary lfnstPrimary)
 {
   if (!tu.blocks[compID].valid())
   {
@@ -1335,7 +1475,11 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
     }
     else
     {
-      if( predBuf )
+      if( predKnown )
+      {
+        // this TU's previous transform left it in piPred
+      }
+      else if( predBuf )
       {
         piPred.copyFrom( predBuf->Y() );
       }
@@ -1355,14 +1499,16 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
   if (isLuma(compID))
   {
     //===== get residual signal =====
-    piResi.subtract( piOrg, piPred );
+    if( lfnstPrimary != LFNST_PRIMARY_KNOWN )
+    {
+      piResi.subtract( piOrg, piPred );
+    }
   }
 
   //===== transform and quantization =====
   //--- init rate estimation arrays for RDOQ ---
   //--- transform and quantization           ---
   TCoeff uiAbsSum = 0;
-  const QpParam cQP(tu, compID);
 
   m_pcTrQuant->selectLambda(compID);
 
@@ -1380,7 +1526,8 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
 
   if( isLuma(compID) )
   {
-    m_pcTrQuant->transformNxN(tu, compID, cQP, uiAbsSum, m_CABACEstimator->getCtx(), loadTr);
+    const QpParam cQP = lumaQP ? *lumaQP : QpParam( tu, compID );
+    m_pcTrQuant->transformNxN(tu, compID, cQP, uiAbsSum, m_CABACEstimator->getCtx(), loadTr, lfnstPrimary);
 
     DTRACE( g_trace_ctx, D_TU_ABS_SUM, "%d: comp=%d, abssum=%d\n", DTRACE_GET_COUNTER( g_trace_ctx, D_TU_ABS_SUM ), compID, uiAbsSum );
     if (tu.cu->ispMode && isLuma(compID) && CU::isISPLast(*tu.cu, area, area.compID) && CU::allLumaCBFsAreZero(*tu.cu))
@@ -1465,9 +1612,10 @@ void IntraSearch::xIntraCodingTUBlock(TransformUnit &tu, const ComponentID compI
   }
 }
 
-void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partitioner, PelUnitBuf* predBuf, const double bestCostSoFar, int numMode, bool disableMTS)
+void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partitioner, PelUnitBuf* predBuf, const double bestCostSoFar, int numMode, bool disableMTS, const Ctx& ctxStart)
 {
   PROFILER_SCOPE_AND_STAGE_EXT( 0, _TPROF, P_INTRA_RD_SEARCH_LUMA, &cs, partitioner.chType );
+  m_trialBestResi.known     = false;
   const UnitArea& currArea  = partitioner.currArea();
   uint32_t        currDepth = partitioner.currTrDepth;
   Distortion singleDistLuma = 0;
@@ -1524,8 +1672,6 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
     Distortion       singleDistTmpLuma = 0;
     uint64_t         singleTmpFracBits = 0;
     double           singleCostTmp     = 0;
-    const TempCtx    ctxStart          (m_CtxCache, m_CABACEstimator->getCtx());
-          TempCtx    ctxBest           (m_CtxCache);
     CodingStructure &saveCS            = *m_pSaveCS[cu.ispMode?0:1];
     TransformUnit *  tmpTU             = nullptr;
     int              bestLfnstIdx      = 0;
@@ -1625,6 +1771,10 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
     }
 
     bool NStopMTS = true;
+    // All candidates here have the same residual. Without implicit MTS the first one's primary transform is the DCT2 that LFNST
+    // works on, otherwise only the second LFNST can use the first one's.
+    const LfnstPrimary lfnstPrimaryOfDct2 = endLfnstIdx && !sps.getUseImplicitMTS() ? LFNST_PRIMARY_KEEP : LFNST_PRIMARY_NEW;
+    const QpParam lumaQP( tu, COMP_Y );   // the CU's QP doesn't change in these loops
 
     for (int modeId = 0; modeId <= EndMTS && NStopMTS; modeId++)
     {
@@ -1632,6 +1782,9 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
       {
         trGrpBestCost = MAX_DOUBLE;
       }
+      // LFNST is only tested with the first transform, and ISP transforms a different block each time. Where the LFNST
+      // candidates use the first one's primary transform (lfnstPrimaryOfDct2), they don't read kept coefficients.
+      m_pcTrQuant->keepPrimaryCoeffs( modeId == 0 && !cu.ispMode && startLfnstIdx != endLfnstIdx && lfnstPrimaryOfDct2 == LFNST_PRIMARY_NEW );
       for (int lfnstIdx = startLfnstIdx; lfnstIdx <= endLfnstIdx; lfnstIdx++)
       {
         if (lfnstIdx && modeId)
@@ -1668,6 +1821,7 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
         cuCtx.lfnstLastScanPos               = false;
         cuCtx.violatesLfnstConstrained[CH_L] = false;
         cuCtx.violatesLfnstConstrained[CH_C] = false;
+        cuCtx.violatesMtsCoeffConstraint     = false;
 
         if ((lfnstIdx != startLfnstIdx) || (modeId))
         {
@@ -1707,11 +1861,15 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
         {
           bool TrLoad = (EndMTS && !m_pcEncCfg->m_LFNST) || (tsAllowed && !mtsAllowed && (lfnstIdx == 0)) ? true : false;
 
-          xIntraCodingTUBlock(tu, COMP_Y, false, singleDistTmpLuma, &numSig, predBuf, TrLoad);
+          const LfnstPrimary lfnstPrimary = lfnstIdx == 0 ? ( modeId == 0 ? lfnstPrimaryOfDct2 : LFNST_PRIMARY_NEW )
+                                          : lfnstIdx == 2 || lfnstPrimaryOfDct2 == LFNST_PRIMARY_KEEP ? LFNST_PRIMARY_KNOWN : LFNST_PRIMARY_KEEP;
+          xIntraCodingTUBlock(tu, COMP_Y, false, singleDistTmpLuma, &numSig, predBuf, TrLoad, &lumaQP, modeId != 0 || lfnstIdx != 0, lfnstPrimary);
 
           cuCtx.mtsLastScanPos = false;
           //----- determine rate and r-d cost -----
-        if ((sps.LFNST ? (modeId == EndMTS && modeId != 0 && checkTransformSkip) : (trModes[modeId].first != 0)) && !TU::getCbfAtDepth(tu, COMP_Y, currDepth))
+        // the bits of a later transform are only compared with the best so far, and can't help if its distortion alone doesn't beat that.
+        const bool lostOnDist = dSingleCost != MAX_DOUBLE && m_pcRdCost->calcRdCost( 0, singleDistTmpLuma ) >= dSingleCost;
+        if (lostOnDist || ((sps.LFNST ? (modeId == EndMTS && modeId != 0 && checkTransformSkip) : (trModes[modeId].first != 0)) && !TU::getCbfAtDepth(tu, COMP_Y, currDepth)))
         {
           singleCostTmp = MAX_DOUBLE;
         }
@@ -1785,6 +1943,7 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
           singleFracBits = singleTmpFracBits;
           bestLfnstIdx   = lfnstIdx;
           bestMTS        = modeId;
+          xKeepLumaResiOfTrial( cu, tu );
 
           if (dSingleCost < bestCostForISP)
           {
@@ -1821,13 +1980,10 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
             }
             else
             {
-              saveCS.getPredBuf(tu.Y()).copyFrom(cs.getPredBuf(tu.Y()));
               saveCS.getRecoBuf(tu.Y()).copyFrom(cs.getRecoBuf(tu.Y()));
 
               tmpTU->copyComponentFrom(tu, COMP_Y);
             }
-
-            ctxBest = m_CABACEstimator->getCtx();
           }
       
         }
@@ -1852,6 +2008,7 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
         }
       }
     }
+    m_pcTrQuant->keepPrimaryCoeffs( false );
 
     cu.lfnstIdx = bestLfnstIdx;
     if (dSingleCost != MAX_DOUBLE)
@@ -1888,8 +2045,6 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
 
           tu.copyComponentFrom(*tmpTU, COMP_Y);
         }
-
-        m_CABACEstimator->getCtx() = ctxBest;
       }
 
       // otherwise this would've happened in useSubStructure
@@ -1929,6 +2084,7 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
       m_ispTestedModes[0].subTuCounter = -1;
       singleFracBits = xGetIntraFracBitsQT(cs, partitioner, true);
       dSingleCost = m_pcRdCost->calcRdCost(singleFracBits, singleDistLuma);
+      xKeepLumaResiOfTrial( cu, tu );
     }
   }
 
@@ -1950,7 +2106,49 @@ void IntraSearch::xIntraCodingLumaQT(CodingStructure& cs, Partitioner& partition
   STAT_COUNT_CU_MODES( partitioner.chType == CH_L && !cs.slice->isIntra(), g_cuCounters2D[CU_RD_TESTS][Log2( cs.area.lheight() )][Log2( cs.area.lwidth() )] );
 }
 
-ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& partitioner)
+// Called when a luma trial of xIntraCodingLumaQT has just counted its bits and become the best: keeps what its luma
+// residual_coding counted, for the CU's final count (takeLumaResiOfSearch). That count repeats the trial's estimate:
+// the same coefficients from the same contexts, since every trial starts from the search's start contexts, as the
+// final count does, and codes only other contexts before the residual. Kept only for a CU coded as one luma TU with a
+// regular residual: not for ISP (its sub-TUs pass contexts on to each other) nor for transform skip and BDPCM (their
+// residual contexts are shared with chroma).
+void IntraSearch::xKeepLumaResiOfTrial( const CodingUnit& cu, const TransformUnit& tu )
+{
+  m_trialBestResi.known = m_lumaResiCalls == 1 && !cu.ispMode && !cu.bdpcmM[CH_L] && tu.mtsIdx[COMP_Y] != MTS_SKIP;
+  if( m_trialBestResi.known )
+  {
+    m_trialBestResi.bits  = m_lumaResiCallBits;
+    m_trialBestResi.flags = m_lumaResiCallFlags;
+    // takes the trial's end contexts without a copy: the estimator's are not read again before the next trial or the
+    // mode loop restores the start contexts
+    m_trialBestResi.ctx.swap( m_CABACEstimator->getCtx() );
+  }
+}
+
+// For EncCu's final count of the CU that estIntraPredLumaQT searched last: when the chosen trial's luma residual count
+// can stand in for the final one, sets the estimator's luma residual contexts to what that count left and returns
+// its bits and flags (once); nullptr otherwise. Called before the count, which codes nothing that reads these contexts
+// before luma's residual; the chroma transform skip flag's context, which the trial did not code, keeps its value.
+const IntraSearch::LumaResi* IntraSearch::takeLumaResiOfSearch( const CodingUnit& cu )
+{
+  if( !m_modeBestResi.known || cu.firstTU != cu.lastTU || cu.ispMode || cu.colorTransform || cu.bdpcmM[CH_L]
+      || !TU::getCbf( *cu.firstTU, COMP_Y ) || cu.firstTU->mtsIdx[COMP_Y] == MTS_SKIP )
+  {
+    return nullptr;
+  }
+  m_modeBestResi.known = false;
+
+  Ctx& ctx = m_CABACEstimator->getCtx();
+  for( const CtxSet& set : Ctx::residualCodingSets( CH_L ) )
+  {
+    ctx = SubCtx( set, m_modeBestResi.ctx );
+  }
+  return &m_modeBestResi;
+}
+
+// keepBestCtx: leave the best mode's contexts in the estimator; when false the caller overwrites them, so the copies that only
+// carry them to the end (the saves after Cr and after the LFNST / joint CbCr candidates) are skipped
+ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& partitioner, const bool keepBestCtx)
 {
   UnitArea    currArea      = partitioner.currArea();
 
@@ -1999,12 +2197,44 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
     PelBuf piPredCb = cs.getPredBuf(COMP_Cb);
     PelBuf piPredCr = cs.getPredBuf(COMP_Cr);
 
-    initIntraPatternChType(*currTU.cu, cbArea);
-    initIntraPatternChType(*currTU.cu, crArea);
-
-    if (CU::isLMCMode(predMode))
+    // estIntraPredChromaQT has read the samples around the whole chroma block, and only writes inside the block
+    const bool samplesKept = cbArea == cu.Cb();
+    if( samplesKept )
     {
-      loadLMLumaRecPels(cu, cbArea);
+      keepIntraPatternChType(*currTU.cu, cbArea);
+      keepIntraPatternChType(*currTU.cu, crArea);
+    }
+    else
+    {
+      initIntraPatternChType(*currTU.cu, cbArea);
+      initIntraPatternChType(*currTU.cu, crArea);
+    }
+
+    // the pre-selection's prediction of this mode, made with the same reference samples, if it kept one
+    int keptIdx = -1;
+    if( samplesKept && !cu.bdpcmM[CH_C] )
+    {
+      for( int i = 0; i < m_numPreselPreds; i++ )
+      {
+        if( m_preselPredMode[i] == cu.intraDir[CH_C] )
+        {
+          keptIdx = i;
+          break;
+        }
+      }
+    }
+
+    if( keptIdx >= 0 )
+    {
+      piPredCb.copyFrom( preselPred( keptIdx, COMP_Cb, cbArea ) );
+      piPredCr.copyFrom( preselPred( keptIdx, COMP_Cr, crArea ) );
+    }
+    else if (CU::isLMCMode(predMode))
+    {
+      if( !samplesKept )
+      {
+        loadLMLumaRecPels(cu, cbArea);
+      }
       predIntraChromaLM(COMP_Cb, piPredCb, cu, cbArea, predMode);
       predIntraChromaLM(COMP_Cr, piPredCr, cu, crArea, predMode);
     }
@@ -2091,6 +2321,8 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
 
     double dSingleCostAll = MAX_DOUBLE;
     double singleCostTmpAll = 0;
+
+    m_pcTrQuant->keepPrimaryCoeffs( startLfnstIdx != endLfnstIdx );
 
     for (int lfnstIdx = startLfnstIdx; lfnstIdx <= endLfnstIdx; lfnstIdx++)
     {
@@ -2212,7 +2444,11 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
           {
             saveCS.getRecoBuf(area).copyFrom(cs.getRecoBuf(area));
             tmpTU.copyComponentFrom(currTU, compID);
-            ctxBest = m_CABACEstimator->getCtx();
+            // The save after Cb is read only after a transform skip test (below), the save after Cr only at the end
+            if( compID == COMP_Cb ? testTS : keepBestCtx )
+            {
+              ctxBest = m_CABACEstimator->getCtx();
+            }
           }
         }
         }
@@ -2268,7 +2504,10 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
           tmpTUcur.copyComponentFrom(tmpTU, COMP_Cb);
           tmpTUcur.copyComponentFrom(tmpTU, COMP_Cr);
         }
-        ctxBestTUL = m_CABACEstimator->getCtx();
+        if( keepBestCtx )
+        {
+          ctxBestTUL = m_CABACEstimator->getCtx();
+        }
       }
     }
     if ((testLFNST && (bestLfnstIdx != endLfnstIdx)) || testTS)
@@ -2286,7 +2525,11 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
         currTU.copyComponentFrom(tmpTUcur, COMP_Cb);
         currTU.copyComponentFrom(tmpTUcur, COMP_Cr);
 
-        m_CABACEstimator->getCtx() = ctxBestTUL;
+        // swapped, not copied: ctxBestTUL is not read again without joint CbCr
+        if( keepBestCtx )
+        {
+          m_CABACEstimator->getCtx().swap( ctxBestTUL );
+        }
       }
     }
 
@@ -2301,8 +2544,12 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
 
         tmpTU.copyComponentFrom(tmpTUcur, COMP_Cb);
         tmpTU.copyComponentFrom(tmpTUcur, COMP_Cr);
-        m_CABACEstimator->getCtx() = ctxBestTUL;
-        ctxBest = m_CABACEstimator->getCtx();
+        // the best contexts go to ctxBest only (swapped, not copied): every joint candidate below starts from ctxStartTU, and
+        // when none is coded the contexts are restored from ctxBest at the end
+        if( keepBestCtx )
+        {
+          static_cast<Ctx&>( ctxBest ).swap( ctxBestTUL );
+        }
       }
       // Test using joint chroma residual coding
       double     bestCostCbCr = bestCostCb + bestCostCr;
@@ -2327,6 +2574,11 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
         }
       }
 
+      // The candidates and their residuals don't depend on the LFNST index, so the rounds after the first don't select again
+      std::vector<int> jointCbfCandidates;
+      const std::vector<int> noJointCbfCandidates;
+      bool jointCbfSelected = false;
+
       for (int lfnstIdxj = startLfnstIdx; lfnstIdxj <= endLfnstIdx; lfnstIdxj++)
       {
         if (rapidLFNST && noLFNST1 && (lfnstIdxj == 1))
@@ -2334,11 +2586,13 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
           continue;
         }
         currTU.cu->lfnstIdx = lfnstIdxj;
-        std::vector<int> jointCbfMasksToTest;
-        if (TU::getCbf(tmpTU, COMP_Cb) || TU::getCbf(tmpTU, COMP_Cr))
+        const bool testJointCbf = TU::getCbf(tmpTU, COMP_Cb) || TU::getCbf(tmpTU, COMP_Cr);
+        if( testJointCbf && !jointCbfSelected )
         {
-          jointCbfMasksToTest = m_pcTrQuant->selectICTCandidates(currTU, m_orgResiCb, m_orgResiCr);
+          jointCbfCandidates = m_pcTrQuant->selectICTCandidates(currTU, m_orgResiCb, m_orgResiCr);
+          jointCbfSelected   = true;
         }
+        const std::vector<int>& jointCbfMasksToTest = testJointCbf ? jointCbfCandidates : noJointCbfCandidates;
         for (int cbfMask : jointCbfMasksToTest)
         {
           currTU.jointCbCr = (uint8_t)cbfMask;
@@ -2446,7 +2700,10 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
                 tmpTU.copyComponentFrom(currTU, COMP_Cb);
                 tmpTU.copyComponentFrom(currTU, COMP_Cr);
 
-                ctxBest = m_CABACEstimator->getCtx();
+                if( keepBestCtx )
+                {
+                  ctxBest = m_CABACEstimator->getCtx();
+                }
               }
               else
               {
@@ -2467,10 +2724,15 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
         cs.cus[0]->lfnstIdx = bestLfnstIdx;
         currTU.copyComponentFrom(tmpTU, COMP_Cb);
         currTU.copyComponentFrom(tmpTU, COMP_Cr);
-        m_CABACEstimator->getCtx() = ctxBest;
+        if( keepBestCtx )
+        {
+          m_CABACEstimator->getCtx().swap( ctxBest );   // ctxBest is not read again
+        }
       }
       currTU.jointCbCr = (TU::getCbf(currTU, COMP_Cb) || TU::getCbf(currTU, COMP_Cr)) ? bestJointCbCr : 0;
     } // jointCbCr
+
+    m_pcTrQuant->keepPrimaryCoeffs( false );
 
     cs.dist += bestDistCbCr;
     cuCtx.violatesLfnstConstrained[CH_L] = false;
@@ -2499,7 +2761,7 @@ ChromaCbfs IntraSearch::xIntraChromaCodingQT(CodingStructure& cs, Partitioner& p
 
     do
     {
-      ChromaCbfs subCbfs = xIntraChromaCodingQT(cs, partitioner);
+      ChromaCbfs subCbfs = xIntraChromaCodingQT(cs, partitioner, true);   // the next sub-TU starts from these contexts
 
       for (uint32_t ch = COMP_Cb; ch < numValidTBlocks; ch++)
       {
@@ -2733,7 +2995,7 @@ double IntraSearch::xTestISP(CodingStructure& cs, Partitioner& subTuPartitioner,
 
     subTuCounter++;
 
-    splitCbfLuma |= TU::getCbfAtDepth( *cs.getTU(subTuPartitioner.currArea().lumaPos(), subTuPartitioner.chType, subTuCounter - 1), 
+    splitCbfLuma |= TU::getCbfAtDepth( tmpTUcur, 
                                        COMP_Y, subTuPartitioner.currTrDepth);
     int nSubPartitions = m_ispTestedModes[cu.lfnstIdx].numTotalParts[cu.ispMode - 1];
     bool doStop = (m_pcEncCfg->m_ISP != 1) || (subTuCounter < nSubPartitions);

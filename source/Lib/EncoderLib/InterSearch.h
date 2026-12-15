@@ -101,6 +101,16 @@ struct BlkUniMvInfoBuffer
 {
   const BlkUniMvInfo* getBlkUniMvInfo(int i) const { return &m_uniMvList[(m_uniMvListIdx - 1 - i + m_uniMvListMaxSize) % (m_uniMvListMaxSize)]; }
         BlkUniMvInfo* getBlkUniMvInfo(int i)       { return &m_uniMvList[(m_uniMvListIdx - 1 - i + m_uniMvListMaxSize) % (m_uniMvListMaxSize)]; }
+  // calls fn with each entry from the newest, in the order of getBlkUniMvInfo( 0 ... m_uniMvListSize - 1 ), without its modulo
+  template<typename Fn>
+  void forEachNewestFirst( Fn&& fn ) const
+  {
+    for( int i = 0, idx = m_uniMvListIdx; i < m_uniMvListSize; i++ )
+    {
+      idx = idx == 0 ? m_uniMvListMaxSize - 1 : idx - 1;
+      fn( m_uniMvList[idx] );
+    }
+  }
 
   void insertUniMvCands( const Area& blkArea, const Mv* cMvTemp)
   {
@@ -201,7 +211,7 @@ struct BlkUniMvInfoBuffer
 };
 
 class EncPicture;
-class EncModeCtrl;
+class CacheBlkInfoCtrl;
 class EncCu;
 
 struct AffineMVInfo
@@ -335,14 +345,239 @@ struct ReuseUniMv
   void resetReusedUniMvs();
 };
 
+// The SATDs of the affine AMVP candidates tested for the CU under test. Later searches of the CU bring many candidates
+// back, and the same inputs give the same prediction and SATD. A full table overwrites its oldest entry: a lost entry
+// only costs the test again.
+class AffineTemplateDistCache
+{
+public:
+  void startCu( const Picture* picture, const int poc, const Area& area )
+  {
+    if( picture != m_picture || poc != m_poc || !( area == m_area ) )
+    {
+      m_picture = picture;
+      m_poc     = poc;
+      m_area    = area;
+      m_size    = 0;
+      m_next    = 0;
+    }
+  }
+
+  bool find( const Picture* ref, const Mv* mv, const int mvNum, const int predSettings, Distortion& dist ) const
+  {
+    for( int i = 0; i < m_size; i++ )
+    {
+      const Entry& entry = m_entries[i];
+      if( entry.ref == ref && entry.predSettings == predSettings && entry.mv[0] == mv[0] && entry.mv[1] == mv[1] && ( mvNum == 2 || entry.mv[2] == mv[2] ) )
+      {
+        dist = entry.dist;
+        return true;
+      }
+    }
+    return false;
+  }
+
+  void add( const Picture* ref, const Mv* mv, const int predSettings, const Distortion dist )
+  {
+    Entry& entry = m_entries[m_next];
+    entry.ref          = ref;
+    entry.mv[0]        = mv[0];
+    entry.mv[1]        = mv[1];
+    entry.mv[2]        = mv[2];
+    entry.predSettings = predSettings;
+    entry.dist         = dist;
+    m_next             = ( m_next + 1 ) % NUM_ENTRIES;
+    if( m_size < NUM_ENTRIES )
+    {
+      m_size++;
+    }
+  }
+
+private:
+  struct Entry
+  {
+    const Picture* ref;
+    Mv             mv[3];
+    int            predSettings;
+    Distortion     dist;
+  };
+  static const int NUM_ENTRIES = 32;
+
+  Entry          m_entries[NUM_ENTRIES];
+  const Picture* m_picture = nullptr;
+  int            m_poc     = 0;
+  Area           m_area;
+  int            m_size    = 0;
+  int            m_next    = 0;
+};
+
+// What affine motion searches of one block found at the control-point MVs they tested: the distortion of the prediction
+// and the gradient step from there. A block is searched many times (per reference and list, per model, again when other
+// split paths reach it), and the searches come back to the same MVs. Both numbers depend only on the key, so they are read
+// back. A direct-mapped table: a new set takes the slot of an old one, and a new picture empties the table.
+class AffineMeResultCache
+{
+public:
+  static constexpr int NUM_ENTRIES_LOG2 = 10;
+  static constexpr int NUM_ENTRIES      = 1 << NUM_ENTRIES_LOG2;
+
+  void startSearch( const Picture* picture, const int poc, const Picture* ref, const Area& area, const int settings, const int otherRefIdx, const Mv* otherMv, const int mvNum )
+  {
+    if( m_entries.empty() )
+    {
+      m_entries.resize( NUM_ENTRIES );
+    }
+    if( picture != m_picture || poc != m_poc )
+    {
+      m_picture = picture;
+      m_poc     = poc;
+      m_generation++;
+    }
+    m_search.ref         = ref;
+    m_search.x           = area.x;
+    m_search.y           = area.y;
+    m_search.width       = area.width;
+    m_search.height      = area.height;
+    m_search.settings    = settings;
+    m_search.otherRefIdx = otherRefIdx;
+    for( int i = 0; i < 3; i++ )
+    {
+      m_search.otherMv[i] = otherMv && i < mvNum ? otherMv[i] : Mv();
+    }
+    m_mvNum = mvNum;
+    uint64_t h = ( uint64_t( uintptr_t( ref ) ) >> 4 ) ^ ( uint64_t( uint32_t( area.x ) ) << 40 ) ^ ( uint64_t( uint32_t( area.y ) ) << 24 ) ^ ( uint64_t( uint32_t( area.width ) ) << 12 ) ^ uint64_t( uint32_t( area.height ) );
+    h = ( h ^ uint64_t( uint32_t( settings ) ) ) * HASH_MUL;
+    if( otherMv )
+    {
+      h = ( h ^ uint64_t( uint32_t( otherRefIdx ) ) ) * HASH_MUL;
+      for( int i = 0; i < mvNum; i++ )
+      {
+        h = ( h ^ uint64_t( uint32_t( otherMv[i].hor ) ) ^ ( uint64_t( uint32_t( otherMv[i].ver ) ) << 32 ) ) * HASH_MUL;
+      }
+    }
+    m_searchHash = h;
+  }
+
+  bool findDist( const Mv* mv, Distortion& dist ) const
+  {
+    const Entry& entry = m_entries[slot( mv )];
+    if( entry.hasDist && isFor( entry, mv ) )
+    {
+      dist = entry.dist;
+      return true;
+    }
+    return false;
+  }
+
+  void addDist( const Mv* mv, const Distortion dist )
+  {
+    Entry& entry   = claim( mv );
+    entry.dist     = dist;
+    entry.hasDist  = true;
+  }
+
+  bool findStep( const Mv* mv, double* step, const int numParams ) const
+  {
+    const Entry& entry = m_entries[slot( mv )];
+    if( entry.hasStep && isFor( entry, mv ) )
+    {
+      std::copy_n( entry.step, numParams, step );
+      return true;
+    }
+    return false;
+  }
+
+  void addStep( const Mv* mv, const double* step, const int numParams )
+  {
+    Entry& entry = claim( mv );
+    std::copy_n( step, numParams, entry.step );
+    entry.hasStep = true;
+  }
+
+private:
+  static constexpr uint64_t HASH_MUL = 0x9E3779B97F4A7C15ull;
+
+  struct Search
+  {
+    const Picture* ref = nullptr;
+    int            x = 0, y = 0, width = 0, height = 0;
+    int            settings = 0, otherRefIdx = 0;
+    Mv             otherMv[3];
+  };
+
+  struct Entry
+  {
+    Search     search;
+    Mv         mv[3];
+    uint32_t   generation = 0;
+    bool       hasDist    = false;
+    bool       hasStep    = false;
+    Distortion dist       = 0;
+    double     step[6];
+  };
+
+  int slot( const Mv* mv ) const
+  {
+    uint64_t h = m_searchHash;
+    for( int i = 0; i < m_mvNum; i++ )
+    {
+      h = ( h ^ uint64_t( uint32_t( mv[i].hor ) ) ^ ( uint64_t( uint32_t( mv[i].ver ) ) << 32 ) ) * HASH_MUL;
+    }
+    return int( h >> ( 64 - NUM_ENTRIES_LOG2 ) );
+  }
+
+  bool isFor( const Entry& entry, const Mv* mv ) const
+  {
+    for( int i = 0; i < m_mvNum; i++ )
+    {
+      if( entry.mv[i] != mv[i] )
+      {
+        return false;
+      }
+    }
+    const Search& a = entry.search;
+    const Search& b = m_search;
+    return entry.generation == m_generation && a.ref == b.ref && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height
+        && a.settings == b.settings && a.otherRefIdx == b.otherRefIdx && a.otherMv[0] == b.otherMv[0] && a.otherMv[1] == b.otherMv[1] && a.otherMv[2] == b.otherMv[2];
+  }
+
+  Entry& claim( const Mv* mv )
+  {
+    Entry& entry = m_entries[slot( mv )];
+    if( !isFor( entry, mv ) )
+    {
+      entry.search     = m_search;
+      entry.generation = m_generation;
+      for( int i = 0; i < 3; i++ )
+      {
+        entry.mv[i] = i < m_mvNum ? mv[i] : Mv();
+      }
+      entry.hasDist = false;
+      entry.hasStep = false;
+    }
+    return entry;
+  }
+
+  std::vector<Entry> m_entries;
+  Search             m_search;
+  uint64_t           m_searchHash = 0;
+  int                m_mvNum      = 0;
+  const Picture*     m_picture    = nullptr;
+  int                m_poc        = 0;
+  uint32_t           m_generation = 1;
+};
+
 /// encoder search class
 class InterSearch : public InterPrediction, AffineGradientSearch
 {
 private:
-  EncModeCtrl*      m_modeCtrl;
+  CacheBlkInfoCtrl* m_blkInfoCache;
 
   PelStorage        m_tmpPredStorage[NUM_REF_PIC_LIST_01];
+  PelStorage        m_symStartPredB;   // luma only: the SMVD start search's list-B prediction kept for the next list-A candidate
   PelStorage        m_tmpStorageLCU;
+  AffineTemplateDistCache m_affineTemplateDists;
+  AffineMeResultCache     m_affineMeResults;
   CodingStructure** m_pSaveCS;
 
   ClpRng            m_lumaClpRng;
@@ -388,9 +623,26 @@ protected:
   uint32_t          m_auiMVPIdxCost[AMVP_MAX_NUM_CANDS+1][AMVP_MAX_NUM_CANDS+1];
   Distortion        m_estMinDistSbt[NUMBER_SBT_MODE + 1]; // estimated minimum SSE value of the PU if using a SBT mode
   uint8_t           m_sbtRdoOrder[NUMBER_SBT_MODE];       // order of SBT mode in RDO
+  uint64_t          m_tuResiBits[MAX_NUM_TBLOCKS];        // residual bits per component of the CU's single TU
+  bool              m_tuResiBitsValid = false;
+  Ctx               m_tuLumaCtx;                          // what luma's coefficients of that TU left in the coefficient contexts
+  Ctx               m_tuChromaCtx;                        // what chroma's left there
   bool              m_skipSbtAll;                         // to skip all SBT modes for the current PU
 
   BcwMotionParam    m_uniMotions;
+  uint64_t          m_modeTestId = 1;
+
+  // The BCW passes of a mode test repeat the AMVP derivation with the same inputs: the block, its neighbours, the list, the reference
+  // and the MV resolution. So each result holds for the mode test it was found in.
+  struct AmvpResult
+  {
+    uint64_t   modeTestId = 0;
+    AMVPInfo   info;
+    Mv         mvPred;
+    Distortion dist;
+    int        mvpIdx;
+  };
+  AmvpResult        m_amvpResults[IMV_HPEL + 1][NUM_REF_PIC_LIST_01][MAX_REF_PICS];
   uint8_t           m_estWeightIdxBits[BCW_NUM] = { 4, 3, 1, 2, 4 };
   bool              m_affineModeSelected;
 
@@ -404,16 +656,18 @@ public:
   InterSearch();
   virtual ~InterSearch();
 
-  void init                         ( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, EncModeCtrl* pModeCtrl, CodingStructure **pSaveCS );
+  void init                         ( const VVEncCfg& encCfg, TrQuant* pTrQuant, RdCost* pRdCost, CacheBlkInfoCtrl* pBlkInfoCache, CodingStructure **pSaveCS );
   void setCtuEncRsrc                ( CABACWriter* cabacEstimator, CtxCache* ctxCache, ReuseUniMv* pReuseUniMv, BlkUniMvInfoBuffer* pBlkUniMvInfoBuffer, AffineProfList* pAffineProfList, IbcBvCand* pCachedBvs );
 
   void destroy                      ();
 
   /// encoder estimation - inter prediction (non-skip)
-  bool predInterSearch              ( CodingUnit& cu, Partitioner& partitioner, double& bestCostInter);
+  // bestCU: the best CU of the CU level so far, or null
+  bool predInterSearch              ( CodingUnit& cu, Partitioner& partitioner, double& bestCostInter, const CodingUnit* bestCU );
 
   /// set ME search range
-  void encodeResAndCalcRdInterCU    ( CodingStructure &cs, Partitioner &partitioner, const bool skipResidual );
+  // bestCost: the cost to beat. A candidate at or above it needs no contexts left behind.
+  void encodeResAndCalcRdInterCU    ( CodingStructure &cs, Partitioner &partitioner, const bool skipResidual, const double bestCost = MAX_DOUBLE );
 
   void setSearchRange               ( const Slice* slice, const VVEncCfg& encCfg );
 
@@ -433,7 +687,7 @@ public:
 
   void       resetCtuRecordIBC      () { m_ctuRecord.clear(); }
 
-  void       resetBufferedUniMotions() { m_uniMotions.reset(); }
+  void       resetBufferedUniMotions() { m_uniMotions.reset(); m_modeTestId++; }
   uint8_t    getWeightIdxBits       ( uint8_t bcwIdx ) { return m_estWeightIdxBits[bcwIdx]; }
   void       setAffineModeSelected  ( bool flag ) { m_affineModeSelected = flag; }
 
@@ -444,8 +698,10 @@ private:
   const unsigned* xGetBvBitsRow     ( const int x0, const int xStep, const int count, const int y, const bool useIMV );
   const unsigned* xGetBvBitsColumn  ( const int x, const int y0, const int yStep, const int count, const bool useIMV );
   void       xCalcMinDistSbt        ( CodingStructure &cs, const CodingUnit& cu, const uint8_t sbtAllowed );
-  /// sub-function for motion vector refinement used in fractional-pel accuracy
-  Distortion xPatternRefinement     ( const CPelBuf* pcPatternKey, Mv baseRefMv, int iFrac, Mv& rcMvFrac, Distortion& uiDistBest, int& patternId, CPelBuf* pattern, bool useAltHpelIf );
+  /// sub-function for motion vector refinement used in fractional-pel accuracy; centreDistNoMv is the centre position's
+  /// distortion without the MV cost when already known (else MAX_DISTORTION), bestDistNoMv returns the winner's
+  Distortion xPatternRefinement     ( const CPelBuf* pcPatternKey, Mv baseRefMv, int iFrac, Mv& rcMvFrac, Distortion& uiDistBest, int& patternId, CPelBuf* pattern, bool useAltHpelIf,
+                                      Distortion centreDistNoMv, Distortion& bestDistNoMv );
 
    typedef struct
    {
@@ -474,7 +730,24 @@ private:
   } TZSearchStruct;
 
   // sub-functions for ME
+  struct StartPositions;
+  struct BlockMvClip;
+  template<typename OnCost>
+  void xCostsOfStartPositions       ( const StartPositions& startPositions, const int first, const TZSearchStruct& cStruct, OnCost&& onCost );
   inline void xTZSearchHelp         ( TZSearchStruct& rcStruct, const int iSearchX, const int iSearchY, const uint8_t ucPointNr, const uint32_t uiDistance );
+  inline void xTZSearchQueued       ( TZSearchStruct& rcStruct, const int iSearchX, const int iSearchY, const uint8_t ucPointNr, const uint32_t uiDistance );
+  inline void xTZSearchFlush        ( TZSearchStruct& rcStruct );
+  struct TZCandidate
+  {
+    int        x;
+    int        y;
+    Distortion mvCost;
+    uint32_t   distance;
+    uint8_t    pointNr;
+  };
+  TZCandidate m_tzQueue[4];
+  int         m_tzQueued = 0;
+  inline void xTZAcceptIfBetter     ( TZSearchStruct& rcStruct, const TZCandidate& candidate, const Distortion sad );
   inline void xTZ2PointSearch       ( TZSearchStruct& rcStruct );
   inline void xTZ4PointSquareSearch ( TZSearchStruct& rcStruct, const int iStartX, const int iStartY, const int iDist );
   inline void xTZ8PointSquareSearch ( TZSearchStruct& rcStruct, const int iStartX, const int iStartY, const int iDist );
@@ -540,7 +813,9 @@ private:
 
   void xPatternSearch             ( TZSearchStruct&       cStruct,
                                     Mv&                   rcMv,
-                                    Distortion&           ruiSAD
+                                    Distortion&           ruiSAD,
+                                    const Mv&             knownPosition,
+                                    const Distortion      knownCost
                                   );
 
   void xPatternSearchIntRefine    ( CodingUnit&         cu,
@@ -564,6 +839,8 @@ private:
                                     Distortion&           ruiCost
                                   );
 
+  // the bi search reads only the luma of the other list's prediction (2 * org - other)
+  void xPredOtherListLuma( CodingUnit& cu, PelUnitBuf& pred, const RefPicList list );
   void xPredAffineInterSearch     ( CodingUnit&           cu,
                                     CPelUnitBuf&          origBuf,
                                     int                   puIdx,
@@ -593,12 +870,19 @@ private:
   bool        xEstimateAffineAMVP     ( CodingUnit& cu, AffineAMVPInfo& affineAMVPInfo, CPelUnitBuf& origBuf, RefPicList refPicList, int iRefIdx, Mv acMvPred[3], Distortion& distBiP);
 
   Distortion  xGetAffineTemplateCost  ( CodingUnit& cu, CPelUnitBuf& origBuf, PelUnitBuf& predBuf, Mv acMvCand[3], int iMVPIdx, int iMVPNum, RefPicList refPicList, int iRefIdx);
+  int         xAffinePredSettings     ( const CodingUnit& cu ) const;
+#if DEBUG_EXTRA_CHECKS
+  void        xCheckAffineDist        ( CodingUnit& cu, const Picture* refPic, const Mv* mv, RefPicList refPicList, const CPelBuf& target, Distortion dist );
+#endif
   void        xCopyAffineAMVPInfo     ( AffineAMVPInfo& src, AffineAMVPInfo& dst );
   void        xCheckBestAffineMVP     ( CodingUnit& cu, AffineAMVPInfo &affineAMVPInfo, RefPicList refPicList, Mv acMv[3], Mv acMvPred[3], int& riMVPIdx, uint32_t& ruiBits, Distortion& ruiCost );
   uint32_t    xCalcAffineMVBits       ( CodingUnit& cu, Mv mvCand[3], Mv mvPred[3]);
 
   Distortion  xGetSymCost             ( const CodingUnit& cu, CPelUnitBuf& origBuf, RefPicList eCurRefPicList, const MvField& cCurMvField, MvField& cTarMvField , int BcwIdx );
-  CPelUnitBuf xPredSymLuma            ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
+  CPelBuf     xSymPred                ( const CodingUnit& cu, RefPicList refList, const MvField& mvField, PelUnitBuf& predStorage );
+  CPelBuf     xSymHighFreq            ( const CodingUnit& cu, CPelUnitBuf& origBuf, const CPelBuf& predBufA );
+  Distortion  xSymHadCost             ( const CodingUnit& cu, const CPelBuf& highFreqA, const CPelBuf& predBufB, RefPicList eTarRefPicList );
+  CPelBuf     xPredLumaReadOnly       ( const CodingUnit& cu, const Picture* refPic, const Mv& mv, PelUnitBuf& predBuf );
   Distortion  xSymRefineMvSearch      ( CodingUnit& cu, CPelUnitBuf& origBuf, Mv& rcMvCurPred, Mv& rcMvTarPred, RefPicList refPicList,
                                         MvField& rCurMvField, MvField& rTarMvField, Distortion uiMinCost, int searchPattern, int nSearchStepShift, uint32_t uiMaxSearchRounds, int BcwIdx );
   void        xSymMotionEstimation    ( CodingUnit& cu, CPelUnitBuf& origBuf, Mv& rcMvCurPred, Mv& rcMvTarPred, RefPicList refPicList, MvField& rCurMvField, MvField& rTarMvField, Distortion& ruiCost, int BcwIdx );
@@ -615,7 +899,7 @@ private:
   void xExtDIFUpSamplingQ             ( CPelBuf* pcPatternKey, Mv halfPelRef, int& patternId );
 
   void xEncodeInterResidualQT         ( CodingStructure &cs, Partitioner &partitioner, const ComponentID compID );
-  void xEstimateInterResidualQT       ( CodingStructure &cs, Partitioner &partitioner, Distortion *puiZeroDist = NULL );
+  void xEstimateInterResidualQT       ( CodingStructure &cs, Partitioner &partitioner, const Ctx& ctxStart, Distortion *puiZeroDist = NULL );
   uint64_t xGetSymbolFracBitsInter    ( CodingStructure &cs, Partitioner &partitioner );
   void  xSetIntraSearchRangeIBC       ( CodingUnit& pu, int iRoiWidth, int iRoiHeight, Mv& rcMvSrchRngLT, Mv& rcMvSrchRngRB);
   void  xIBCEstimation                ( CodingUnit& cu, PelUnitBuf& origBuf, Mv* pcMvPred, Mv& rcMv, Distortion& ruiCost );

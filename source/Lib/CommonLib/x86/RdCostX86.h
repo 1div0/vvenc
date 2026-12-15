@@ -61,6 +61,19 @@ namespace vvenc {
 typedef Pel Torg;
 typedef Pel Tcur;
 
+#ifdef USE_AVX2
+// The sum of a vector's eight 32-bit lanes, wrapping as 32-bit adds do: the two 128-bit halves added, then within the half by
+// two shuffles and adds. This takes fewer shuffle uops than two hadds and a cross-lane permute (on Intel the shuffles share
+// port 5 with the kernels' own shuffles).
+static ALWAYS_INLINE int32_t xSumOfLanes32_AVX2( const __m256i v )
+{
+  __m128i sum4 = _mm_add_epi32( _mm256_castsi256_si128( v ), _mm256_extracti128_si256( v, 1 ) );
+  sum4         = _mm_add_epi32( sum4, _mm_shuffle_epi32( sum4, 0x4e ) );
+  sum4         = _mm_add_epi32( sum4, _mm_shuffle_epi32( sum4, 0xb1 ) );
+  return _mm_cvtsi128_si32( sum4 );
+}
+#endif
+
 template<X86_VEXT vext >
 Distortion RdCost::xGetSSE_SIMD( const DistParam &rcDtParam )
 {
@@ -91,9 +104,7 @@ Distortion RdCost::xGetSSE_SIMD( const DistParam &rcDtParam )
       pSrc1   += iStrideSrc1;
       pSrc2   += iStrideSrc2;
     }
-    Sum = _mm256_hadd_epi32( Sum, Sum );
-    Sum = _mm256_hadd_epi32( Sum, Sum );
-    uiRet = ( _mm_cvtsi128_si32( _mm256_castsi256_si128( Sum ) ) + _mm_cvtsi128_si32( _mm256_castsi256_si128( _mm256_permute2x128_si256( Sum, Sum, 0x11 ) ) ) ) >> uiShift;
+    uiRet = xSumOfLanes32_AVX2( Sum ) >> uiShift;
 #endif
   }
   else if( ( iCols & 7 ) == 0 )
@@ -634,6 +645,131 @@ Distortion RdCost::xGetSAD_NxN_SIMD( const DistParam &rcDtParam )
   uiSum <<= iSubShift;
   return uiSum >> DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth);
 }
+
+#ifdef USE_AVX2
+// The SADs of four reference positions, for the full search and the TZ search: the same values as four calls of
+// xGetSAD_NxN_SIMD. One call per position would load each original row four times and sum
+// across the vector four times; here both happen once. From width 64 on it stops early like that kernel, once all four
+// sums are above maximumDistortionForEarlyExit: the callers only compare the results with that threshold.
+// An absolute difference is below 2^11 (10-bit samples, and the doubled original minus the other prediction in
+// bi-prediction search), so 16 of them added in one element stay below 2^15, the limit of madd's signed input.
+
+static inline void xStoreFourSads( const __m128i sums, const DistParam& rcDtParam, Distortion* sads )
+{
+  uint32_t values[4];
+  _mm_storeu_si128( ( __m128i* ) values, sums );
+  for( int k = 0; k < 4; k++ )
+  {
+    sads[k] = ( values[k] << rcDtParam.subShift ) >> DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
+  }
+}
+
+static inline __m256i xAddAbsDiff_AVX2( const __m256i sum16, const __m256i orgRow, const short* ref )
+{
+  return _mm256_add_epi16( sum16, _mm256_abs_epi16( _mm256_sub_epi16( orgRow, _mm256_loadu_si256( ( const __m256i* ) ref ) ) ) );
+}
+
+static inline __m128i xAddAbsDiff_SSE( const __m128i sum16, const __m128i orgRow, const short* ref )
+{
+  return _mm_add_epi16( sum16, _mm_abs_epi16( _mm_sub_epi16( orgRow, _mm_loadu_si128( ( const __m128i* ) ref ) ) ) );
+}
+
+// widths 16 and up
+template<int iWidth>
+static void xGetFourSads_AVX2( const DistParam& rcDtParam, const Pel* const* refs, Distortion* sads )
+{
+  const short* org       = ( const short* ) rcDtParam.org.buf;
+  const short* ref0 = refs[0], *ref1 = refs[1], *ref2 = refs[2], *ref3 = refs[3];
+  const int    rows      = rcDtParam.org.height;
+  const int    rowStep   = 1 << rcDtParam.subShift;
+  const int    orgStride = rcDtParam.org.stride * rowStep;
+  const int    refStride = rcDtParam.cur.stride * rowStep;
+  const int    rowsPerWidening = 16 * 16 / iWidth;   // each row adds iWidth / 16 differences to one element
+  const __m256i one = _mm256_set1_epi16( 1 );
+
+  // two horizontal adds leave the sum of each position's lane in element k of both lanes
+  const auto storeSums = [&]( const __m256i s0, const __m256i s1, const __m256i s2, const __m256i s3 )
+  {
+    const __m256i sums = _mm256_hadd_epi32( _mm256_hadd_epi32( s0, s1 ), _mm256_hadd_epi32( s2, s3 ) );
+    xStoreFourSads( _mm_add_epi32( _mm256_castsi256_si128( sums ), _mm256_extracti128_si256( sums, 1 ) ), rcDtParam, sads );
+  };
+
+  int blocksUntilCheck = 8 / rowsPerWidening;
+  __m256i sum32_0 = _mm256_setzero_si256(), sum32_1 = sum32_0, sum32_2 = sum32_0, sum32_3 = sum32_0;
+  for( int y = 0; y < rows; )
+  {
+    const int yEnd = std::min( rows, y + rowsPerWidening * rowStep );
+    __m256i sum16_0 = _mm256_setzero_si256(), sum16_1 = sum16_0, sum16_2 = sum16_0, sum16_3 = sum16_0;
+    for( ; y < yEnd; y += rowStep )
+    {
+      for( int x = 0; x < iWidth; x += 16 )
+      {
+        const __m256i orgRow = _mm256_loadu_si256( ( const __m256i* ) ( org + x ) );
+        sum16_0 = xAddAbsDiff_AVX2( sum16_0, orgRow, ref0 + x );
+        sum16_1 = xAddAbsDiff_AVX2( sum16_1, orgRow, ref1 + x );
+        sum16_2 = xAddAbsDiff_AVX2( sum16_2, orgRow, ref2 + x );
+        sum16_3 = xAddAbsDiff_AVX2( sum16_3, orgRow, ref3 + x );
+      }
+      org += orgStride;
+      ref0 += refStride;
+      ref1 += refStride;
+      ref2 += refStride;
+      ref3 += refStride;
+    }
+    sum32_0 = _mm256_add_epi32( sum32_0, _mm256_madd_epi16( sum16_0, one ) );
+    sum32_1 = _mm256_add_epi32( sum32_1, _mm256_madd_epi16( sum16_1, one ) );
+    sum32_2 = _mm256_add_epi32( sum32_2, _mm256_madd_epi16( sum16_2, one ) );
+    sum32_3 = _mm256_add_epi32( sum32_3, _mm256_madd_epi16( sum16_3, one ) );
+
+    if( iWidth >= 64 && --blocksUntilCheck == 0 && y < rows )
+    {
+      blocksUntilCheck = 8 / rowsPerWidening;
+      storeSums( sum32_0, sum32_1, sum32_2, sum32_3 );
+      if( std::min( std::min( sads[0], sads[1] ), std::min( sads[2], sads[3] ) ) > rcDtParam.maximumDistortionForEarlyExit )
+      {
+        return;   // all four lose whatever the remaining rows add, and the caller only compares
+      }
+    }
+  }
+  storeSums( sum32_0, sum32_1, sum32_2, sum32_3 );
+}
+
+static void xGetFourSads8_AVX2( const DistParam& rcDtParam, const Pel* const* refs, Distortion* sads )
+{
+  const short* org       = ( const short* ) rcDtParam.org.buf;
+  const short* ref0 = refs[0], *ref1 = refs[1], *ref2 = refs[2], *ref3 = refs[3];
+  const int    rows      = rcDtParam.org.height;
+  const int    rowStep   = 1 << rcDtParam.subShift;
+  const int    orgStride = rcDtParam.org.stride * rowStep;
+  const int    refStride = rcDtParam.cur.stride * rowStep;
+  const __m128i one = _mm_set1_epi16( 1 );
+
+  __m128i sum32_0 = _mm_setzero_si128(), sum32_1 = sum32_0, sum32_2 = sum32_0, sum32_3 = sum32_0;
+  for( int y = 0; y < rows; )
+  {
+    const int yEnd = std::min( rows, y + 16 * rowStep );
+    __m128i sum16_0 = _mm_setzero_si128(), sum16_1 = sum16_0, sum16_2 = sum16_0, sum16_3 = sum16_0;
+    for( ; y < yEnd; y += rowStep )
+    {
+      const __m128i orgRow = _mm_loadu_si128( ( const __m128i* ) org );
+      sum16_0 = xAddAbsDiff_SSE( sum16_0, orgRow, ref0 );
+      sum16_1 = xAddAbsDiff_SSE( sum16_1, orgRow, ref1 );
+      sum16_2 = xAddAbsDiff_SSE( sum16_2, orgRow, ref2 );
+      sum16_3 = xAddAbsDiff_SSE( sum16_3, orgRow, ref3 );
+      org += orgStride;
+      ref0 += refStride;
+      ref1 += refStride;
+      ref2 += refStride;
+      ref3 += refStride;
+    }
+    sum32_0 = _mm_add_epi32( sum32_0, _mm_madd_epi16( sum16_0, one ) );
+    sum32_1 = _mm_add_epi32( sum32_1, _mm_madd_epi16( sum16_1, one ) );
+    sum32_2 = _mm_add_epi32( sum32_2, _mm_madd_epi16( sum16_2, one ) );
+    sum32_3 = _mm_add_epi32( sum32_3, _mm_madd_epi16( sum16_3, one ) );
+  }
+  xStoreFourSads( _mm_hadd_epi32( _mm_hadd_epi32( sum32_0, sum32_1 ), _mm_hadd_epi32( sum32_2, sum32_3 ) ), rcDtParam, sads );
+}
+#endif // USE_AVX2
 
 static uint32_t xCalcHAD4x4_SSE( const Torg *piOrg, const Tcur *piCur, const int iStrideOrg, const int iStrideCur )
 {
@@ -1716,8 +1852,9 @@ static uint32_t xCalcHAD4x8_SSE( const Torg *piOrg, const Tcur *piCur, const int
 #ifdef USE_AVX2
 // The helpers below compute SATDs of residuals of at most 12 bits (|value| <= 2047): 10-bit input gives 11 bits,
 // and bi-prediction motion estimation compares against 2 * org - pred, which is not clipped, so its residuals reach
-// +-2046. Each butterfly stage can double the values, so at most four stages run on 16-bit values
-// (16 * 2047 = 32752) and the others on 32-bit values.
+// +-2046. Each butterfly stage can double the values, so four stages always fit 16-bit values (16 * 2047 = 32752).
+// The later stages stay in 16 bits when the values after those four allow it, which nearly all blocks do, and run
+// on 32-bit values otherwise.
 
 // The normalization ( uint32_t )( sad / sqrt( n ) * 2 ) of the n = 16 * 8 and n = 4 * 8 SATDs without the double
 // division: ( sad * M ) >> 42 with M = ceil( 2^43 / c ), c the double sqrt( n ). The result is identical for every sad
@@ -1814,9 +1951,46 @@ static inline void xAddMaxAbsOfPairs32_AVX2( const __m256i r[8], __m256i& sum )
   }
 }
 
-// The SATDs of two 8x8 blocks of residuals, one per 128-bit lane (register k holds row k of both), added up as the
-// 16x16 and 32x32 kernels do: ( SATD + 2 ) >> 2 per block.
-static inline uint32_t xCalcHAD8x8Pair_AVX2( __m256i rows[8] )
+// The same on 16-bit values, which must be below 2^15 in magnitude. The sum is still 32 bits per value.
+static inline void xAddMaxAbsOfPairs16_AVX2( const __m256i r[8], __m256i& sum )
+{
+  const __m256i one = _mm256_set1_epi16( 1 );
+  for( int k = 0; k < 8; k += 2 )
+  {
+    const __m256i maxAbs = _mm256_max_epi16( _mm256_abs_epi16( r[k] ), _mm256_abs_epi16( r[k + 1] ) );
+    sum = _mm256_add_epi32( sum, _mm256_madd_epi16( maxAbs, one ) );
+  }
+}
+
+// Whether all 16-bit values have a magnitude below limit, a power of two: no magnitude has a bit from limit upwards.
+static inline bool xAllMagnitudesBelow_AVX2( const __m256i r[8], const int16_t limit )
+{
+  __m256i bits = _mm256_setzero_si256();
+  for( int k = 0; k < 8; k++ )
+  {
+    bits = _mm256_or_si256( bits, _mm256_abs_epi16( r[k] ) );
+  }
+  return _mm256_testz_si256( bits, _mm256_set1_epi16( -limit ) ) != 0;
+}
+
+// The sum of the four 32-bit values of each 128-bit lane, in every value of that lane. Two in-lane shuffles and adds:
+// fewer uops and less latency than two phaddd.
+static inline __m256i xSumInLanes_AVX2( __m256i v )
+{
+  v = _mm256_add_epi32( v, _mm256_shuffle_epi32( v, 0x4e ) );    // plus the other 64-bit half of the lane
+  return _mm256_add_epi32( v, _mm256_shuffle_epi32( v, 0xb1 ) ); // plus the neighbouring 32-bit value
+}
+
+// a + b as 32 bits, for the first 16-bit value of a and of b in each lane, in the first 32-bit value of that lane.
+static inline __m256i xAddFirstValues16_AVX2( const __m256i a, const __m256i b )
+{
+  return _mm256_madd_epi16( _mm256_unpacklo_epi16( a, b ), _mm256_set1_epi16( 1 ) );
+}
+
+// The SATDs of two 8x8 blocks of residuals, one per 128-bit lane (register k holds row k of both), as the 16x16 and
+// 32x32 kernels add them up: ( SATD + 2 ) >> 2 per block, in the first 32-bit value of its lane (the other values
+// are not meaningful).
+static ALWAYS_INLINE __m256i xCalcHAD8x8Pair_AVX2( __m256i rows[8] )
 {
   // the vertical transform and the first horizontal stage on 16-bit values
   xHadamardStage16_AVX2( rows, 4 );
@@ -1825,45 +1999,54 @@ static inline uint32_t xCalcHAD8x8Pair_AVX2( __m256i rows[8] )
   xTranspose8x8Lanes_AVX2( rows );
   xHadamardStage16_AVX2( rows, 4 );
 
-  // the rest on 32-bit values, each block staying in its lane: low[k] holds values 0 to 3 of both lanes of rows[k],
-  // high[k] values 4 to 7
-  __m256i low[8], high[8];
-  for( int k = 0; k < 8; k++ )
+  // the DC coefficient of each block is the first value of its lane in registers 0 and 1, added after the next stage
+  __m256i dc, iSum = _mm256_setzero_si256();
+  if( xAllMagnitudesBelow_AVX2( rows, 1 << 14 ) )
   {
-    const __m256i sign = _mm256_srai_epi16( rows[k], 15 );
-    low[k]  = _mm256_unpacklo_epi16( rows[k], sign );
-    high[k] = _mm256_unpackhi_epi16( rows[k], sign );
+    // the next stage stays below 2^15
+    xHadamardStage16_AVX2( rows, 2 );
+    dc = xAddFirstValues16_AVX2( rows[0], rows[1] );
+    xAddMaxAbsOfPairs16_AVX2( rows, iSum );
   }
-  xHadamardStage32_AVX2( low, 2 );
-  xHadamardStage32_AVX2( high, 2 );
-
-  // the DC coefficient of each block is the lane's first value of low[0] + low[1]
-  const __m256i dc       = _mm256_add_epi32( low[0], low[1] );
-  const uint32_t absDc[2] = { (uint32_t) abs( _mm256_extract_epi32( dc, 0 ) ), (uint32_t) abs( _mm256_extract_epi32( dc, 4 ) ) };
-
-  __m256i iSum = _mm256_setzero_si256();
-  xAddMaxAbsOfPairs32_AVX2( low, iSum );
-  xAddMaxAbsOfPairs32_AVX2( high, iSum );
-  iSum = _mm256_slli_epi32( iSum, 1 );      // the sum of absolute values after the last horizontal stage
-  iSum = _mm256_hadd_epi32( iSum, iSum );
-  iSum = _mm256_hadd_epi32( iSum, iSum );   // the sum of each block in the first value of its lane
-
-  uint32_t sad = 0;
-  for( int lane = 0; lane < 2; lane++ )
+  else
   {
-    uint32_t tmp = lane ? _mm256_extract_epi32( iSum, 4 ) : _mm256_extract_epi32( iSum, 0 );
-    tmp -= absDc[lane];
-    tmp += absDc[lane] >> 2;
-    sad += ( tmp + 2 ) >> 2;
+    // on 32-bit values, each block staying in its lane: low[k] holds values 0 to 3 of both lanes of rows[k], high[k]
+    // values 4 to 7
+    __m256i low[8], high[8];
+    for( int k = 0; k < 8; k++ )
+    {
+      const __m256i sign = _mm256_srai_epi16( rows[k], 15 );
+      low[k]  = _mm256_unpacklo_epi16( rows[k], sign );
+      high[k] = _mm256_unpackhi_epi16( rows[k], sign );
+    }
+    xHadamardStage32_AVX2( low, 2 );
+    xHadamardStage32_AVX2( high, 2 );
+    dc = _mm256_add_epi32( low[0], low[1] );
+    xAddMaxAbsOfPairs32_AVX2( low, iSum );
+    xAddMaxAbsOfPairs32_AVX2( high, iSum );
   }
-  return sad;
+  // the sum of absolute values after the last horizontal stage, of each block in every value of its lane
+  iSum = xSumInLanes_AVX2( _mm256_slli_epi32( iSum, 1 ) );
+
+  // per block, in the first value of its lane: ( sum - |DC| + ( |DC| >> 2 ) + 2 ) >> 2, 32-bit modular with logical
+  // shifts as the scalar uint32 code
+  const __m256i absDc  = _mm256_abs_epi32( dc );
+  const __m256i blocks = _mm256_add_epi32( _mm256_sub_epi32( iSum, absDc ), _mm256_srli_epi32( absDc, 2 ) );
+  return _mm256_srli_epi32( _mm256_add_epi32( blocks, _mm256_set1_epi32( 2 ) ), 2 );
+}
+
+// The sum of the per-block values of xCalcHAD8x8Pair_AVX2 results (added up as vectors): the first value of each lane.
+static inline uint32_t xSumHAD8x8Pairs_AVX2( const __m256i blocks )
+{
+  const __m256i sum = _mm256_add_epi32( blocks, _mm256_permute2x128_si256( blocks, blocks, 0x11 ) );
+  return _mm_cvtsi128_si32( _mm256_castsi256_si128( sum ) );
 }
 
 // The SATD of a 16x8 or an 8x16 block. rows[] holds its residuals as two 8x8 blocks, one per 128-bit lane: for 16x8,
 // register k is row k, columns 0 to 7 in the low lane and 8 to 15 in the high lane; for 8x16, register k is row k in
 // the low lane and row k + 8 in the high lane. Either way the block's Hadamard transform is the 8x8 transform of each
 // lane plus one stage between the lanes, and the stages may run in any order.
-static inline uint32_t xCalcHAD16x8Lanes_AVX2( __m256i rows[8] )
+static ALWAYS_INLINE uint32_t xCalcHAD16x8Lanes_AVX2( __m256i rows[8] )
 {
   // the vertical transform of both lanes and the first horizontal stage on 16-bit values
   xHadamardStage16_AVX2( rows, 4 );
@@ -1872,30 +2055,43 @@ static inline uint32_t xCalcHAD16x8Lanes_AVX2( __m256i rows[8] )
   xTranspose8x8Lanes_AVX2( rows );
   xHadamardStage16_AVX2( rows, 4 );
 
-  // the rest on 32-bit values, starting with the stage between the lanes: their sum and their difference
-  __m256i sum[8], dif[8];
-  for( int k = 0; k < 8; k++ )
-  {
-    const __m256i low  = _mm256_cvtepi16_epi32( _mm256_castsi256_si128   ( rows[k] ) );
-    const __m256i high = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( rows[k], 1 ) );
-    sum[k] = _mm256_add_epi32( low, high );
-    dif[k] = _mm256_sub_epi32( low, high );
-  }
-  xHadamardStage32_AVX2( sum, 2 );
-  xHadamardStage32_AVX2( dif, 2 );
-
-  // the DC coefficient is the first value of sum[0] + sum[1]
-  const uint32_t absDc = abs( _mm256_extract_epi32( sum[0], 0 ) + _mm256_extract_epi32( sum[1], 0 ) );
-
+  // Next the stage between the lanes, their sum and their difference, and one more stage. The DC coefficient is the
+  // first value of the sums in registers 0 and 1 after them.
+  uint32_t absDc;
   __m256i iSum = _mm256_setzero_si256();
-  xAddMaxAbsOfPairs32_AVX2( sum, iSum );
-  xAddMaxAbsOfPairs32_AVX2( dif, iSum );
-  iSum = _mm256_slli_epi32( iSum, 1 );      // the sum of absolute values after the last horizontal stage
-  iSum = _mm256_hadd_epi32( iSum, iSum );
-  iSum = _mm256_hadd_epi32( iSum, iSum );
-  iSum = _mm256_add_epi32( iSum, _mm256_permute2x128_si256( iSum, iSum, 0x11 ) );
-
-  uint32_t sad = _mm_cvtsi128_si32( _mm256_castsi256_si128( iSum ) );
+  if( xAllMagnitudesBelow_AVX2( rows, 1 << 13 ) )
+  {
+    // Both stages stay below 2^15. With r = [a|b], r + [b|-a] = [a + b|b - a] needs no second register: the low lane
+    // gets the sum, the high lane the difference, whose sign does not matter as only absolute values are used.
+    const __m256i lowPlusHighMinus = _mm256_setr_epi16( 1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1, -1, -1, -1 );
+    for( int k = 0; k < 8; k++ )
+    {
+      const __m256i swapped = _mm256_permute2x128_si256( rows[k], rows[k], 0x01 );
+      rows[k] = _mm256_add_epi16( rows[k], _mm256_sign_epi16( swapped, lowPlusHighMinus ) );
+    }
+    xHadamardStage16_AVX2( rows, 2 );
+    absDc = abs( _mm256_extract_epi32( xAddFirstValues16_AVX2( rows[0], rows[1] ), 0 ) );
+    xAddMaxAbsOfPairs16_AVX2( rows, iSum );
+  }
+  else
+  {
+    __m256i sum[8], dif[8];
+    for( int k = 0; k < 8; k++ )
+    {
+      const __m256i low  = _mm256_cvtepi16_epi32( _mm256_castsi256_si128   ( rows[k] ) );
+      const __m256i high = _mm256_cvtepi16_epi32( _mm256_extracti128_si256( rows[k], 1 ) );
+      sum[k] = _mm256_add_epi32( low, high );
+      dif[k] = _mm256_sub_epi32( low, high );
+    }
+    xHadamardStage32_AVX2( sum, 2 );
+    xHadamardStage32_AVX2( dif, 2 );
+    absDc = abs( _mm256_extract_epi32( sum[0], 0 ) + _mm256_extract_epi32( sum[1], 0 ) );
+    xAddMaxAbsOfPairs32_AVX2( sum, iSum );
+    xAddMaxAbsOfPairs32_AVX2( dif, iSum );
+  }
+  // The 32-bit adds of the eight partial sums wrap as the uint32 arithmetic does, so doubling the total equals doubling each
+  // partial sum.
+  uint32_t sad = ( uint32_t ) xSumOfLanes32_AVX2( iSum ) << 1;   // the sum of absolute values after the last horizontal stage
   sad -= absDc;
   sad += absDc >> 2;
   return xScaleHAD( sad, HAD_SCALE_16x8_MULT );
@@ -1911,6 +2107,7 @@ static uint32_t xCalcHAD32x32_fast_AVX2( const Torg *piOrg, const Tcur *piCur, c
 
   // The 32x32 block is subsampled to 16x16 by averaging 2x2 samples, and the SATD of the 16x16 block is the sum of
   // its four 8x8 SATDs, two rows of two blocks.
+  __m256i blocks = _mm256_setzero_si256();
   for( int l = 0; l < 2; l++ )
   {
     __m256i rows[8];
@@ -1945,8 +2142,9 @@ static uint32_t xCalcHAD32x32_fast_AVX2( const Torg *piOrg, const Tcur *piCur, c
       piCur += iStrideCur * 2;
       piOrg += iStrideOrg * 2;
     }
-    sad += xCalcHAD8x8Pair_AVX2( rows );
+    blocks = _mm256_add_epi32( blocks, xCalcHAD8x8Pair_AVX2( rows ) );
   }
+  sad = xSumHAD8x8Pairs_AVX2( blocks );
 
 #endif
   return ( sad << 2 );
@@ -1960,6 +2158,7 @@ static uint32_t xCalcHAD16x16_AVX2( const Torg *piOrg, const Tcur *piCur, const 
   CHECK( iBitDepth > 10, "Only bitdepths up to 10 supported!" );
 
   // the SATD of a 16x16 block is the sum of its four 8x8 SATDs, two rows of two blocks
+  __m256i blocks = _mm256_setzero_si256();
   for( int l = 0; l < 2; l++ )
   {
     __m256i rows[8];
@@ -1969,8 +2168,9 @@ static uint32_t xCalcHAD16x16_AVX2( const Torg *piOrg, const Tcur *piCur, const 
       piCur += iStrideCur;
       piOrg += iStrideOrg;
     }
-    sad += xCalcHAD8x8Pair_AVX2( rows );
+    blocks = _mm256_add_epi32( blocks, xCalcHAD8x8Pair_AVX2( rows ) );
   }
+  sad = xSumHAD8x8Pairs_AVX2( blocks );
 
 #endif
   return ( sad );
@@ -2285,100 +2485,7 @@ Distortion RdCost::xGetHAD2SADs_SIMD( const DistParam &rcDtParam )
   return std::min( distHad, 2*distSad);
 }
 
-template<X86_VEXT vext> 
-Distortion RdCost::xGetSADwMask_SIMD(const DistParam &rcDtParam)
-{
-  if (rcDtParam.org.width < 4 || rcDtParam.bitDepth > 10 || rcDtParam.applyWeight)
-    return RdCost::xGetSADwMask(rcDtParam);
-
-  const short *src1       = (const short *) rcDtParam.org.buf;
-  const short *src2       = (const short *) rcDtParam.cur.buf;
-  const short *weightMask = (const short *) rcDtParam.mask;
-  int          rows       = rcDtParam.org.height;
-  int          cols       = rcDtParam.org.width;
-  int          subShift   = rcDtParam.subShift;
-  int          subStep    = (1 << subShift);
-  const int    strideSrc1 = rcDtParam.org.stride * subStep;
-  const int    strideSrc2 = rcDtParam.cur.stride * subStep;
-  const int    strideMask = rcDtParam.maskStride * subStep;
-
-  Distortion sum = 0;
-  if (vext >= AVX2 && (cols & 15) == 0)
-  {
-#if defined( USE_AVX2 )
-    // Do for width that multiple of 16
-    __m256i vzero  = _mm256_setzero_si256();
-    __m256i vsum32 = vzero;
-    for (int y = 0; y < rows; y += subStep)
-    {
-      for (int x = 0; x < cols; x += 16)
-      {
-        __m256i vsrc1 = _mm256_loadu_si256((__m256i *) (&src1[x]));
-        __m256i vsrc2 = _mm256_loadu_si256((__m256i *) (&src2[x]));
-        __m256i vmask;
-
-        if (rcDtParam.stepX == -1)
-        {
-          vmask                      = _mm256_loadu_si256((__m256i *) ((&weightMask[x]) - (x << 1) - (16 - 1)));
-          const __m256i shuffle_mask = _mm256_set_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14, 1, 0, 3, 2,
-                                                       5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-          vmask                      = _mm256_shuffle_epi8(vmask, shuffle_mask);
-          vmask                      = _mm256_permute4x64_epi64(vmask, _MM_SHUFFLE(1, 0, 3, 2));
-        }
-        else
-        {
-          vmask                      = _mm256_loadu_si256( ( __m256i * ) ( &weightMask[x] ) );
-        }
-
-        vsum32 = _mm256_add_epi32(vsum32, _mm256_madd_epi16(vmask, _mm256_abs_epi16(_mm256_sub_epi16(vsrc1, vsrc2))));
-      }
-      src1       += strideSrc1;
-      src2       += strideSrc2;
-      weightMask += strideMask;
-    }
-    vsum32 = _mm256_hadd_epi32(vsum32, vzero);
-    vsum32 = _mm256_hadd_epi32(vsum32, vzero);
-    sum    = _mm_cvtsi128_si32(_mm256_castsi256_si128(vsum32))
-           + _mm_cvtsi128_si32(_mm256_castsi256_si128(_mm256_permute2x128_si256(vsum32, vsum32, 0x11)));
-#endif
-  }
-  else
-  {
-    // Do with step of 8
-    __m128i vzero  = _mm_setzero_si128();
-    __m128i vsum32 = vzero;
-    for (int y = 0; y < rows; y += subStep)
-    {
-      for (int x = 0; x < cols; x += 8)
-      {
-        __m128i vsrc1 = _mm_loadu_si128((const __m128i *) (&src1[x]));
-        __m128i vsrc2 = _mm_loadu_si128((const __m128i *) (&src2[x]));
-        __m128i vmask;
-        if (rcDtParam.stepX == -1)
-        {
-          vmask                      = _mm_loadu_si128((__m128i *) ((&weightMask[x]) - (x << 1) - (8 - 1)));
-          const __m128i shuffle_mask = _mm_set_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
-          vmask                      = _mm_shuffle_epi8(vmask, shuffle_mask);
-        }
-        else
-        {
-          vmask = _mm_loadu_si128((const __m128i *) (&weightMask[x]));
-        }
-        vsum32 = _mm_add_epi32(vsum32, _mm_madd_epi16(vmask, _mm_abs_epi16(_mm_sub_epi16(vsrc1, vsrc2))));
-      }
-      src1 += strideSrc1;
-      src2 += strideSrc2;
-      weightMask += strideMask;
-    }
-    vsum32 = _mm_hadd_epi32(vsum32, vzero);
-    vsum32 = _mm_hadd_epi32(vsum32, vzero);
-    sum    = _mm_cvtsi128_si32(vsum32);
-  }
-  sum <<= subShift;
-  return sum >> DISTORTION_PRECISION_ADJUSTMENT(rcDtParam.bitDepth);
-}
-
-template<X86_VEXT vext, bool fastHad>
+template<X86_VEXT vext, bool fastHad, bool stop>
 Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
 {
   const Pel*  piOrg = rcDtParam.org.buf;
@@ -2391,6 +2498,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
 
   int  x, y;
   Distortion uiSum = 0;
+  // With stop, each row of tiles is checked once it is summed: the sum so far is returned once it exceeds
+  // maximumDistortionForEarlyExit. The tiles stay those of the whole block, so a complete sum is unchanged.
 
   if( iCols > iRows && ( iCols & 15 ) == 0 && ( iRows & 7 ) == 0 )
   {
@@ -2405,6 +2514,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 8*iStrideOrg;
       piCur += 8*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( iCols < iRows && ( iRows & 15 ) == 0 && ( iCols & 7 ) == 0 )
@@ -2420,6 +2531,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 16*iStrideOrg;
       piCur += 16*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( iCols > iRows && ( iCols & 7 ) == 0 && ( iRows & 3 ) == 0 )
@@ -2435,6 +2548,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 4*iStrideOrg;
       piCur += 4*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( iCols < iRows && ( iRows & 7 ) == 0 && ( iCols & 3 ) == 0 )
@@ -2450,6 +2565,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 8*iStrideOrg;
       piCur += 8*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( fastHad && vext >= AVX2 && ( ( ( iRows | iCols ) & 31 ) == 0 ) && ( iRows == iCols ) )
@@ -2462,6 +2579,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 32 * iStrideOrg;
       piCur += 32 * iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( fastHad && ( ( ( iRows | iCols ) & 31 ) == 0 ) && ( iRows == iCols ) )
@@ -2474,6 +2593,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 16 * iStrideOrg;
       piCur += 16 * iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( vext >= AVX2 && ( ( ( iRows | iCols ) & 15 ) == 0 ) && ( iRows == iCols ) )
@@ -2486,6 +2607,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 16*iStrideOrg;
       piCur += 16*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( ( ( ( iRows | iCols ) & 7 ) == 0 ) && ( iRows == iCols ) )
@@ -2501,6 +2624,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 8*iStrideOrg;
       piCur += 8*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( ( iRows % 4 == 0 ) && ( iCols % 4 == 0 ) )
@@ -2513,6 +2638,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 4*iStrideOrg;
       piCur += 4*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else if( ( iRows % 2 == 0 ) && ( iCols % 2 == 0 ) )
@@ -2525,6 +2652,8 @@ Distortion RdCost::xGetHADs_SIMD( const DistParam &rcDtParam )
       }
       piOrg += 2*iStrideOrg;
       piCur += 2*iStrideCur;
+      if( stop && xHadStops( uiSum, rcDtParam ) )
+        break;
     }
   }
   else
@@ -3230,14 +3359,27 @@ void RdCost::_initRdCostX86()
   m_afpDistortFunc[0][DF_HAD64_fast]   = RdCost::xGetHADs_SIMD<vext, true>;
   m_afpDistortFunc[0][DF_HAD128_fast]  = RdCost::xGetHADs_SIMD<vext, true>;
 
+  m_afpDistortFunc[0][DF_HAD_STOP]      = RdCost::xGetHADs_SIMD<vext, false, true>;
+  m_afpDistortFunc[0][DF_HAD_STOP_fast] = RdCost::xGetHADs_SIMD<vext, true, true>;
+
   m_afpDistortFunc[0][DF_HAD_2SAD ]     = RdCost::xGetHAD2SADs_SIMD<vext>;
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = xGetSADwMask_SIMD<vext>;
 
   m_fxdWtdPredPtr = fixWeightedSSE_SIMD <vext>;
   m_bvBitsLineIBC = bvBitsLine_SIMD<vext>;
 
   m_afpDistortFuncX5[0] = xGetSADX5_8xN_SIMD <vext>;
   m_afpDistortFuncX5[1] = xGetSADX5_16xN_SIMD_X86<vext>;
+
+#ifdef USE_AVX2
+  if( vext >= AVX2 )
+  {
+    m_afpSadFourPositions[3] = xGetFourSads8_AVX2;
+    m_afpSadFourPositions[4] = xGetFourSads_AVX2<16>;
+    m_afpSadFourPositions[5] = xGetFourSads_AVX2<32>;
+    m_afpSadFourPositions[6] = xGetFourSads_AVX2<64>;
+    m_afpSadFourPositions[7] = xGetFourSads_AVX2<128>;
+  }
+#endif
 }
 
 template void RdCost::_initRdCostX86<SIMDX86>();

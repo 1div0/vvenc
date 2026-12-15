@@ -61,89 +61,87 @@ namespace vvenc
 
 #if ENABLE_SIMD_OPT_DIST && defined( TARGET_SIMD_ARM )
 
-static inline int64x2_t xGetSADwMask_sve_step( const short* src1, const short* src2, const short* weightMask, int stepX,
-                                               int x, int64x2_t sum )
+// The squared differences of one vector of 8, added to acc in one 16-bit dot product (64-bit lanes).
+static inline int64x2_t sseAccumulate8_sve( const Pel* org, const Pel* cur, const int64x2_t acc )
 {
-  int16x8_t vsrc1 = vld1q_s16( src1 + x );
-  int16x8_t vsrc2 = vld1q_s16( src2 + x );
-  int16x8_t vmask;
-  if( stepX == -1 )
-  {
-    vmask = vld1q_s16( weightMask - x - 7 );
-    vmask = reverse_vector_s16x8( vmask );
-  }
-  else
-  {
-    vmask = vld1q_s16( weightMask + x );
-  }
-  int16x8_t diff = vabdq_s16( vsrc1, vsrc2 );
-  return vvenc_sdotq_s16( sum, diff, vmask );
+  const int16x8_t o    = vld1q_s16( org );
+  const int16x8_t c    = vld1q_s16( cur );
+  const int16x8_t diff = vsubq_s16( o, c );
+  return vvenc_sdotq_s16( acc, diff, diff );
 }
 
-Distortion xGetSADwMask_sve( const DistParam& rcDtParam )
+// DF_SSE8 .. DF_SSE128 as xGetSSE_NxN_neon, with each vector's eight squares added in one dot product into four
+// independent accumulators: the exact sum in 64 bits, as the C code. The NEON kernel's wrapping 32-bit lanes give the
+// same sum for samples of up to 10 bits (a lane of a 128 x 128 block takes 512 squares below 2^20), but not for deeper
+// samples, where this kernel stays exact.
+template<int iWidth>
+Distortion xGetSSE_NxN_sve( const DistParam& rcDtParam )
 {
-  if( rcDtParam.org.width < 4 || rcDtParam.bitDepth > 10 || rcDtParam.applyWeight )
+  const Pel*     org       = rcDtParam.org.buf;
+  const Pel*     cur       = rcDtParam.cur.buf;
+  const int      rows      = rcDtParam.org.height;
+  const int      orgStride = rcDtParam.org.stride;
+  const int      curStride = rcDtParam.cur.stride;
+  const uint32_t shift     = DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth ) << 1;
+
+  int64x2_t acc[4];
+  for( int k = 0; k < 4; k++ )
   {
-    return RdCost::xGetSADwMask( rcDtParam );
+    acc[k] = vdupq_n_s64( 0 );
   }
 
-  const short* src1 = ( const short* )rcDtParam.org.buf;
-  const short* src2 = ( const short* )rcDtParam.cur.buf;
-  const short* weightMask = ( const short* )rcDtParam.mask;
-  int rows = rcDtParam.org.height;
-  int cols = rcDtParam.org.width;
-  int subShift = rcDtParam.subShift;
-  int subStep = 1 << subShift;
-  const int strideSrc1 = rcDtParam.org.stride * subStep;
-  const int strideSrc2 = rcDtParam.cur.stride * subStep;
-  const int strideMask = rcDtParam.maskStride * subStep;
-
-  int64x2_t sum0 = vdupq_n_s64( 0 );
-
-  if( cols == 8 )
+  if( iWidth == 8 || iWidth == 16 )
   {
-    do
+    // two rows per step: 2 (W 8) or 4 (W 16) chains
+    int y = 0;
+    for( ; y + 2 <= rows; y += 2, org += 2 * orgStride, cur += 2 * curStride )
     {
-      sum0 = xGetSADwMask_sve_step( src1, src2, weightMask, rcDtParam.stepX, 0, sum0 );
-
-      src1 += strideSrc1;
-      src2 += strideSrc2;
-      weightMask += strideMask;
-      rows -= subStep;
-    } while( rows != 0 );
+      acc[0] = sseAccumulate8_sve( org, cur, acc[0] );
+      acc[1] = sseAccumulate8_sve( org + orgStride, cur + curStride, acc[1] );
+      if( iWidth == 16 )
+      {
+        acc[2] = sseAccumulate8_sve( org + 8, cur + 8, acc[2] );
+        acc[3] = sseAccumulate8_sve( org + orgStride + 8, cur + curStride + 8, acc[3] );
+      }
+    }
+    if( y < rows )
+    {
+      acc[0] = sseAccumulate8_sve( org, cur, acc[0] );
+      if( iWidth == 16 )
+      {
+        acc[2] = sseAccumulate8_sve( org + 8, cur + 8, acc[2] );
+      }
+    }
   }
   else
   {
-    int64x2_t sum1 = vdupq_n_s64( 0 );
-
-    do
+    // one row per step, the vectors of 8 in turn on 4 chains
+    for( int y = 0; y < rows; y++, org += orgStride, cur += curStride )
     {
-      int x = 0;
-      do
+      for( int x = 0; x < iWidth; x += 32 )
       {
-        sum0 = xGetSADwMask_sve_step( src1, src2, weightMask, rcDtParam.stepX, x + 0, sum0 );
-        sum1 = xGetSADwMask_sve_step( src1, src2, weightMask, rcDtParam.stepX, x + 8, sum1 );
-        x += 16;
-      } while( x != cols );
-
-      src1 += strideSrc1;
-      src2 += strideSrc2;
-      weightMask += strideMask;
-      rows -= subStep;
-    } while( rows != 0 );
-
-    sum0 = vaddq_s64( sum0, sum1 );
+        acc[0] = sseAccumulate8_sve( org + x + 0, cur + x + 0, acc[0] );
+        acc[1] = sseAccumulate8_sve( org + x + 8, cur + x + 8, acc[1] );
+        acc[2] = sseAccumulate8_sve( org + x + 16, cur + x + 16, acc[2] );
+        acc[3] = sseAccumulate8_sve( org + x + 24, cur + x + 24, acc[3] );
+      }
+    }
   }
 
-  Distortion sum = horizontal_add_s64x2( sum0 );
-  sum <<= subShift;
-  return sum >> DISTORTION_PRECISION_ADJUSTMENT( rcDtParam.bitDepth );
+  const int64x2_t sum = vaddq_s64( vaddq_s64( acc[0], acc[1] ), vaddq_s64( acc[2], acc[3] ) );
+  return Distortion( horizontal_add_s64x2( sum ) ) >> shift;
 }
 
 template<>
 void RdCost::_initRdCostARM<SVE>()
 {
-  m_afpDistortFunc[0][DF_SAD_WITH_MASK] = xGetSADwMask_sve;
+
+  // DF_SSE4 stays with xGetSSE_NxN_neon<4>
+  m_afpDistortFunc[0][DF_SSE8]   = xGetSSE_NxN_sve<8>;
+  m_afpDistortFunc[0][DF_SSE16]  = xGetSSE_NxN_sve<16>;
+  m_afpDistortFunc[0][DF_SSE32]  = xGetSSE_NxN_sve<32>;
+  m_afpDistortFunc[0][DF_SSE64]  = xGetSSE_NxN_sve<64>;
+  m_afpDistortFunc[0][DF_SSE128] = xGetSSE_NxN_sve<128>;
 }
 
 #endif // defined( TARGET_SIMD_ARM )

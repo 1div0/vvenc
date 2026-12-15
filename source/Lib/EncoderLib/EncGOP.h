@@ -58,6 +58,7 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include <map>
 #include <set>
+#include <tuple>
 #include "EncStage.h"
 #include "SEIFilmGrainAnalyzer.h"
 
@@ -91,8 +92,9 @@ struct FinishTaskParam {
   EncGOP*     gopEncoder;
   EncPicture* picEncoder;
   Picture*    pic;
-  FinishTaskParam()                                          : gopEncoder( nullptr ), picEncoder( nullptr ), pic( nullptr ) {}
-  FinishTaskParam( EncGOP* _g, EncPicture* _e, Picture* _p ) : gopEncoder( _g ),      picEncoder( _e ),      pic( _p )      {}
+  unsigned    setupNum;   ///< the picture's place in the order of the setup tasks (when its setup runs as a task)
+  FinishTaskParam()                                          : gopEncoder( nullptr ), picEncoder( nullptr ), pic( nullptr ), setupNum( 0 ) {}
+  FinishTaskParam( EncGOP* _g, EncPicture* _e, Picture* _p ) : gopEncoder( _g ),      picEncoder( _e ),      pic( _p ),      setupNum( 0 ) {}
 };
 
 // ====================================================================================================================
@@ -150,6 +152,9 @@ private:
   NoMallocThreadPool*       m_threadPool;
   std::mutex                m_gopEncMutex;
   std::condition_variable   m_gopEncCond;
+  // pictures finished so far and the count waitForFreeEncoders last returned on (both guarded by m_gopEncMutex)
+  uint64_t                  m_numPicsFinished       = 0;
+  uint64_t                  m_numPicsFinishedWaited = 0;
   XUCache                   m_shrdUnitCache;
   std::mutex                m_unitCacheMutex;
 
@@ -185,6 +190,10 @@ private:
   RateCapParam              m_rcap;
 
   ThreadRsrcPool            m_threadRsrc;          ///< CU encoders of the worker threads, shared by all picture encoders
+  bool                      m_picSetupTasks;       ///< the pictures' setups run as thread pool tasks, see xEncodePicture
+  unsigned                  m_numSetupsQueued;     ///< setup tasks queued so far (main thread only)
+  std::atomic<unsigned>     m_numSetupsDone;       ///< setup tasks finished so far, which lets the next one in order run
+  int64_t                   m_numPicsStarted;      ///< pictures that got a picture encoder so far (main thread only)
   std::list<EncPicture*>    m_freePicEncoderList;
   std::list<Picture*>       m_gopEncListInput;
   std::list<Picture*>       m_gopEncListOutput;
@@ -197,14 +206,14 @@ private:
 
   FGAnalyzer              m_fgAnalyzer;                 ///< film grain analysis (--fga)
 
-  // An analysis, run as a thread pool task. The tasks run one after the other in coding order (each waits
-  // for the previous one), because every analysis adds to the statistics of the previous ones.
+  // An analysis, run as a thread pool task. The tasks run one after the other in POC order (each waits for the
+  // previous one), because every analysis adds to the statistics of the previous ones.
   struct FgaTask
   {
     EncGOP*        gop       = nullptr;
     Picture*       pic       = nullptr;
-    int            codingNum = 0;
-    int            startPoc  = std::numeric_limits<int>::min();   ///< the first picture in output order its result applies to
+    int            codingNum = 0;   ///< the picture with whose access unit the result is taken
+    int            startPoc  = std::numeric_limits<int>::min();   ///< the first picture in output order its result is for; written pictures keep theirs
     bool           sceneCut  = false;   ///< a scene cut lies between the previously analysed picture and this one
     FilmGrainParam result;
     WaitCounter    counter;
@@ -214,15 +223,52 @@ private:
   FgaTask*                             m_fgaLast = nullptr;   ///< the last submitted task
   int                                  m_fgaPrevAnalysedPoc = std::numeric_limits<int>::min();   ///< POC of the last analysed picture
   // The film grain parameter sets by the POC from which they apply in output order: an analysis applies from the
-  // picture after the previously analysed one, or from a scene cut between them. The latest few are kept.
-  static constexpr size_t   FGC_PARAM_SETS  = 8;
+  // picture after the previously analysed one, or from a scene cut between them, but never before the picture after
+  // the last written one. A set is kept while a picture not written yet may need it (xAddFilmGrainParameters).
   std::map<int, FilmGrainParam> m_fgcByStartPoc;
+  // The lowest POC whose access unit is not written yet, and the written POCs above it; in the pass that analyses.
+  int                       m_fgcFirstUnwrittenPoc = 0;
+  std::set<int>             m_fgcWrittenAfterUnwritten;
   bool                      m_fgcCompSignalled[ MAX_NUM_COMP ] = { false, false, false };   ///< components present in a parameter set so far
-  // The POCs of the latest access units written in the current coded layer video sequence (more than two GOPs), and
-  // whether a RASL picture carried a film grain SEI since the last other picture; to decide where the SEI is needed.
+  // The latest access units written in the current coded layer video sequence (more than two GOPs), with the film
+  // grain characteristics in effect for each, and whether a RASL picture carried a film grain SEI since the last other
+  // picture; to decide where the SEI is needed.
   static constexpr size_t   FGC_SEI_HISTORY = 160;
-  std::set<int>             m_fgcWrittenPocs;
+  std::map<int, SeiFgc>     m_fgcWritten;
   bool                      m_fgcRaslSeiPending = false;
+  // The film grain SEI fitted to the grain the coding lost (xScaleToLostGrain): per component, intensity interval and
+  // temporal layer, the interval's summed spectra of the latest LOST_GRAIN_POOL pictures of that layer and the last
+  // cut-offs and scaling factor written; per component and temporal layer, the last cut-off shift. Cleared at every
+  // random access point (--fga 2 and 3).
+  struct LostGrainSums
+  {
+    double orig[ 256 ] = {};
+    double reco[ 256 ] = {};
+    int    blocks      = 0;
+    int    poc         = 0;
+  };
+  // Only the layer's pictures at most this many pictures before the current one are pooled: the lower temporal layers'
+  // pictures are 4, 8 or more apart, so their pools reached 12, 24 or more pictures back, into different content, while
+  // the highest layer's reached 6. On gangster_chase the pictures of layers 3 and 4 then got 1.6-2.2 times the scaling
+  // factor of the layer-5 pictures between them (--fga 3: 112 / 84 / 82 against 49-53).
+  static constexpr int LOST_GRAIN_POOL_SPAN = 6;
+  struct LostGrainFitted
+  {
+    int h, w, scale;
+  };
+  using LostGrainKey = std::tuple<int, int, int, unsigned>;   ///< component, interval lower and upper bound, temporal layer
+  static constexpr size_t LOST_GRAIN_POOL = 4;
+  std::map<LostGrainKey, std::deque<LostGrainSums>>        m_lostGrainHistory;
+  std::map<LostGrainKey, LostGrainFitted>                  m_lostGrainFitted;
+  std::map<std::pair<int, unsigned>, std::pair<int, int>> m_lostGrainShift;   ///< (component, layer) -> (dh, dw)
+  // With the auto-regressive model (--fga 3): per component, the grain of the filter last signalled (FGAnalyzer::arGrain
+  // is computed once per filter, the fit runs for every picture).
+  struct ArGrainOfFilter
+  {
+    std::vector<int>    filter;   ///< log2 scale factor, then the model values after the scaling factor
+    FGAnalyzer::ArGrain grain;
+  };
+  ArGrainOfFilter           m_arGrain[ MAX_NUM_COMP ];
 
 public:
   EncGOP( MsgLog& msglog );
@@ -237,14 +283,20 @@ public:
 protected:
   virtual void initPicture    ( Picture* pic );
   virtual void processPictures( const PicList& picList, AccessUnitList& auList, PicList& doneList, PicList& freeList );
+  virtual bool hasEnoughPictures( const PicList& picList ) const;
   virtual bool waitForFreeEncoders();
+  virtual void startReadyPictures();
 
 private:
   void xUpdateRasInit                 ( Slice* slice );
   void xProcessPictures               ( AccessUnitList& auList, PicList& doneList );
+  bool xIsLockStep                    () const;
+  bool xFetchOnEveryPass              ( bool lockStepMode ) const;
+  void xStartPictures                 ( bool lockStepMode, bool fetchOnEveryPass, int maxStarts );   // maxStarts 0: no limit
   void xEncodePicture                 ( Picture* pic, EncPicture* picEncoder );
   void xOutputRecYuv                  ( const PicList& picList );
   void xReleasePictures               ( const PicList& picList, PicList& freeList );
+  bool xFgaReadsSource                ( const Picture& pic ) const;
 
   void xInitVPS                       ( VPS &vps ) const;
   void xInitDCI                       ( DCI &dci, const SPS &sps, const int dciId ) const;
@@ -259,7 +311,8 @@ private:
   bool xIsSliceTemporalSwitchingPoint ( const Slice* slice, const PicList& picList ) const;
 
   void xSetupPicAps                   ( Picture* pic );
-  void xAnalyzeFilmGrain              ( Picture& pic );
+  void xAnalyzeFilmGrain              ( const Picture& current, const PicList& picList );
+  void xIssueFgaTask                  ( Picture& pic, int codingNum );
   void xRunFgaTask                  ( FgaTask& task );
   void xWaitFgaTasks                ();
   void xInitPicsInCodingOrder         ( const PicList& picList );
@@ -280,8 +333,17 @@ private:
   void xAddFilmGrainParameters       ( const FgaTask& task );
   const FilmGrainParam& xFilmGrainParametersAt( int poc ) const;
   SeiFgc xFilmGrainSei                ( const FilmGrainParam& param, ChromaFormat chromaFormat );
-  bool xFilmGrainSeiNeeded           ( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat );
-  void xWriteLeadingSEIs              ( const Picture& pic, AccessUnitList& accessUnit );
+  bool xFilmGrainSeiNeeded           ( const Slice& slice, const SeiFgc& sei, ChromaFormat chromaFormat, bool scaled );
+  bool xAnalysesFilmGrain            ( ) const;
+  void xMarkFilmGrainPocWritten      ( int poc );
+  bool xFitsLostGrain                ( ) const;
+  void xStoreLostGrainSpectra        ( Picture& pic ) const;
+  void xScaleToLostGrain             ( Picture& pic, const Slice& slice, SeiFgc& sei );
+  void xFitLostGrainAr               ( int c, unsigned layer, int bitDepth, int log2ScaleFactor,
+                                       const std::vector<FGAnalyzer::LostGrainPower>& power, SeiFgc::CompModel& cm );
+  void xFitLostGrain                 ( int c, unsigned layer, int bitDepth, bool chroma420, int log2ScaleFactor,
+                                       const std::vector<FGAnalyzer::LostGrainPower>& power, SeiFgc::CompModel& cm );
+  void xWriteLeadingSEIs              ( Picture& pic, AccessUnitList& accessUnit );
   void xWriteTrailingSEIs             ( const Picture& pic, AccessUnitList& accessUnit, std::string& digestStr );
   int  xWriteVPS                      ( AccessUnitList &accessUnit, const VPS *vps, HLSWriter& hlsWriter );
   int  xWriteDCI                      ( AccessUnitList &accessUnit, const DCI *dci, HLSWriter& hlsWriter );

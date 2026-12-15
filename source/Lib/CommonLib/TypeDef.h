@@ -126,8 +126,6 @@ namespace vvenc {
 #define INTRA_FULL_SEARCH                                 0 ///< enables full mode search for intra estimation
 #define INTER_FULL_SEARCH                                 0 ///< enables full mode search for intra estimation
 
-#define CLEAR_AND_CHECK_TUIDX                             0 ///< add additional checks to tu-map management (not accessing the map when dirty)
-
 // SIMD optimizations
 #define SIMD_ENABLE                                       1
 #define ENABLE_SIMD_OPT                                 ( SIMD_ENABLE )                                     ///< SIMD optimizations, no impact on RD performance
@@ -367,8 +365,6 @@ enum DFunc : uint8_t
 
   DF_HAD_2SAD        = 24,            //tbd th remove
 
-  DF_SAD_WITH_MASK   = 25,
-  
   DF_HAD_fast        = 26,            ///< general size Hadamard
   DF_HAD2_fast       = DF_HAD_fast+1,      ///<   2xM fast HAD
   DF_HAD4_fast       = DF_HAD_fast+2,      ///<   4xM fast HAD
@@ -378,7 +374,10 @@ enum DFunc : uint8_t
   DF_HAD64_fast      = DF_HAD_fast+6,      ///<  64xM fast HAD
   DF_HAD128_fast     = DF_HAD_fast+7,      ///< 16NxM fast HAD
 
-  DF_TOTAL_FUNCTIONS = 34,
+  DF_HAD_STOP        = 34,            ///< general size HAD that stops after a row of tiles once its sum exceeds maximumDistortionForEarlyExit
+  DF_HAD_STOP_fast   = 35,            ///< the same for the fast HAD
+
+  DF_TOTAL_FUNCTIONS = 36,
 };
 
 /// motion vector predictor direction used in AMVP
@@ -647,6 +646,13 @@ private:
 #define CHECKD(c,x)
 #endif // _DEBUG
 
+// Extra consistency checks of speed-ups: most of them run the slower code path a speed-up replaces as well (a whole
+// solve, the full trellis, the sub-block loop, a new prediction for a cache hit, ...) and compare the results, so they
+// make encodes much slower. Off by default; they work in any build (-DDEBUG_EXTRA_CHECKS=1), not only in debug builds.
+#ifndef DEBUG_EXTRA_CHECKS
+#define DEBUG_EXTRA_CHECKS 0
+#endif
+
 // ---------------------------------------------------------------------------
 // static vector
 // ---------------------------------------------------------------------------
@@ -678,12 +684,12 @@ public:
   static_vector( It _it1, It _it2 )                { while( _it1 < _it2 ) _arr[ _size++ ] = *_it1++; }
   static_vector( std::initializer_list<T> _il )
   {
+    CHECKD( _il.size() > N, "capacity exceeded" );
+
     auto _src1 = _il.begin();
     auto _src2 = _il.end();
 
     while( _src1 < _src2 ) _arr[ _size++ ] = *_src1++;
-
-    CHECKD( _size > N, "capacity exceeded" );
   }
   static_vector( const static_vector<T, N>& other ) : _size( other._size )
   {
@@ -693,6 +699,8 @@ public:
   }
   static_vector& operator=( std::initializer_list<T> _il )
   {
+    CHECKD( _il.size() > N, "capacity exceeded" );
+
     _size = 0;
 
     auto _src1 = _il.begin();
@@ -700,7 +708,7 @@ public:
 
     while( _src1 < _src2 ) _arr[ _size++ ] = *_src1++;
 
-    CHECKD( _size > N, "capacity exceeded" );
+    return *this;
   }
   
   void resize_noinit( size_t N_ )               { CHECKD( N_ > N, "capacity exceeded" ); _size = N_; }
@@ -869,9 +877,11 @@ typedef struct GOPEntry : vvencGOPEntry
   int       m_gopNum;
   int       m_defaultRPLIdx;
   int       m_mctfIndex;
+  int       m_fgaLayer;          // film grain analysis: the temporal id; in low delay the hierarchical layer of the position in the GOP
   bool      m_isSTSA;
   bool      m_useBckwdOnly;
   bool      m_isStartOfGop;
+  bool      m_isFgaPicture;      // film grain analysis: a picture also analysed besides the GOP's first (FgaMaxTempDepth)
   bool      m_isStartOfIntra;
   bool      m_isValid;
   bool      m_skipFirstPass;
@@ -885,9 +895,11 @@ typedef struct GOPEntry : vvencGOPEntry
     m_gopNum           = -1;
     m_defaultRPLIdx    = -1;
     m_mctfIndex        = -1;
+    m_fgaLayer         = 0;
     m_isSTSA           = false;
     m_useBckwdOnly     = false;
     m_isStartOfGop     = false;
+    m_isFgaPicture     = false;
     m_isStartOfIntra   = false;
     m_isValid          = false;
     m_skipFirstPass    = false;

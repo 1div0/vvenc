@@ -73,6 +73,8 @@ class DistParam;
 // for function pointer
 typedef Distortion( *FpDistFunc   )( const DistParam& );
 typedef void      ( *FpDistFuncX5 )( const DistParam&, Distortion*, bool );
+// The SADs of four reference positions. A result above maximumDistortionForEarlyExit may be a partial sum.
+typedef void      ( *FpSadFourPositions )( const DistParam&, const Pel* const*, Distortion* );
 
 // ====================================================================================================================
 // Class definition
@@ -86,6 +88,7 @@ public:
   CPelBuf               cur;
   FpDistFunc            distFunc  = nullptr;
   FpDistFuncX5          dmvrSadX5 = nullptr;
+  FpSadFourPositions    sadFourPositions = nullptr; // SADs of four reference positions; null where no kernel exists
 #if ENABLE_MEASURE_SEARCH_SPACE
   FpDistFunc            xDistFunc = nullptr;
 #endif
@@ -97,16 +100,18 @@ public:
   const WPScalingParam* wpCur   = nullptr;           // weighted prediction scaling parameters for current ref
   const CPelBuf*        orgLuma = nullptr;
 
-  const Pel*            mask        = nullptr;
-  int                   maskStride  = 0;
-  int                   stepX       = 0;
-  int                   maskStride2 = 0;
-
   DistParam() = default;
 
-  DistParam( const CPelBuf& _org, const CPelBuf& _cur,  FpDistFunc _distFunc, int _bitDepth, int _subShift, ComponentID _compID )
-    : org(_org), cur(_cur), distFunc(_distFunc), bitDepth(_bitDepth), subShift(_subShift), compID(_compID)
+  // org and cur have the same size and the kernels only read org's, so cur's width and height stay 0
+  DistParam( const Pel* _org, int _orgStride, const Pel* _cur, int _curStride, int _width, int _height, FpDistFunc _distFunc, int _bitDepth, int _subShift, ComponentID _compID )
+    : distFunc(_distFunc), bitDepth(_bitDepth), subShift(_subShift), compID(_compID)
   {
+    org.buf    = _org;
+    org.stride = _orgStride;
+    org.width  = _width;
+    org.height = _height;
+    cur.buf    = _cur;
+    cur.stride = _curStride;
   }
 };
 
@@ -121,6 +126,7 @@ public:
   // for distortion
   FpDistFunc              m_afpDistortFunc[2][DF_TOTAL_FUNCTIONS]; // [eDFunc]
   FpDistFuncX5            m_afpDistortFuncX5[2]; // [eDFunc]
+  FpSadFourPositions      m_afpSadFourPositions[8] = {}; // [log2 of the width], SAD at bit depths up to 10 without weights
 
 private:
   vvencCostMode           m_costMode;
@@ -140,6 +146,9 @@ private:
   Mv                      m_mvPredictor;
   Mv                      m_bvPredictors[2];
   double                  m_motionLambda;
+  // The motion search asks for the cost of a bit count at every position it tests. A multiplication and a conversion back take longer than this lookup.
+  static const uint32_t   MOTION_COST_TABLE_SIZE = 128;
+  Distortion              m_motionCost[MOTION_COST_TABLE_SIZE];
   int                     m_iCostScale;
   double                  m_dCostIBC;
 public:
@@ -174,13 +183,12 @@ public:
   void          setDistParam        ( DistParam &rcDP, const CPelBuf& org, const Pel* piRefY , int iRefStride, int bitDepth, ComponentID compID, int subShiftMode = 0, int useHadamard = 0 );
   DistParam     setDistParam        ( const CPelBuf& org, const CPelBuf& cur, int bitDepth, DFunc dfunc );
   DistParam     setDistParam        ( const Pel* pOrg, const Pel* piRefY, int iOrgStride, int iRefStride, int bitDepth, ComponentID compID, int width, int height, int subShift, bool isDMVR = false );
-  void          setDistParamGeo     ( DistParam &rcDP, const CPelBuf& org, const Pel *piRefY, int iRefStride, const Pel *mask, int iMaskStride, int stepX, int iMaskStride2, int bitDepth, ComponentID compID );
 
   double        getMotionLambda     ()                      const { return m_dLambdaMotionSAD; }
-  void          selectMotionLambda  ()                            { m_motionLambda = getMotionLambda(); }
+  void          selectMotionLambda  ()                            { if( m_motionLambda != getMotionLambda() ) { setMotionLambda( getMotionLambda() ); } }
   void          setPredictor        ( const Mv& rcMv )            { m_mvPredictor = rcMv; }
   void          setCostScale        ( int iCostScale )            { m_iCostScale = iCostScale; }
-  Distortion    getCost             ( uint32_t b )          const { return Distortion( m_motionLambda * b ); }
+  Distortion    getCost             ( uint32_t b )          const { return b < MOTION_COST_TABLE_SIZE ? m_motionCost[b] : Distortion( m_motionLambda * b ); }
   // for motion cost
   static uint32_t    xGetExpGolombNumberOfBits( int iVal )
   {
@@ -201,13 +209,16 @@ public:
     return uiLength2 + ( Log2(uiTemp2) << 1 );
 #endif
   }
-  Distortion     getCostOfVectorWithPredictor( const int x, const int y, const unsigned imvShift )  { return Distortion( m_motionLambda * getBitsOfVectorWithPredictor(x, y, imvShift )); }
+  Distortion     getCostOfVectorWithPredictor( const int x, const int y, const unsigned imvShift )  { return getCost( getBitsOfVectorWithPredictor( x, y, imvShift ) ); }
   uint32_t       getBitsOfVectorWithPredictor( const int x, const int y, const unsigned imvShift )  { return getBitsOfVectorHor( x, imvShift ) + getBitsOfVectorVer( y, imvShift ); }
+  // the Exp-Golomb bits of an MVD by itself (no predictor, no cost scale), its components shifted right by shift
+  static uint32_t getMvdBits( const Mv& mvd, const unsigned shift ) { return xGetExpGolombNumberOfBits( mvd.hor >> shift ) + xGetExpGolombNumberOfBits( mvd.ver >> shift ); }
   // the two halves of getBitsOfVectorWithPredictor: each depends on one component only
   uint32_t       getBitsOfVectorHor( const int x, const unsigned imvShift ) const { return xGetExpGolombNumberOfBits( ( ( x * ( 1 << m_iCostScale ) ) - m_mvPredictor.hor ) >> imvShift ); }
   uint32_t       getBitsOfVectorVer( const int y, const unsigned imvShift ) const { return xGetExpGolombNumberOfBits( ( ( y * ( 1 << m_iCostScale ) ) - m_mvPredictor.ver ) >> imvShift ); }
 
   void           saveUnadjustedLambda ();
+  void           setMotionLambda      ( double motionLambda );
   void           setChromaFormat      ( ChromaFormat cf )   { m_cf = cf; }
   void           setPredictorsIBC     (Mv* pcMv)
   {
@@ -250,14 +261,15 @@ public:
   static Distortion xGetSAD32         ( const DistParam& pcDtParam );
   static Distortion xGetSAD64         ( const DistParam& pcDtParam );
   static Distortion xGetSAD128        ( const DistParam& pcDtParam );
-  static Distortion xGetSADwMask      ( const DistParam &pcDtParam );
   
   static void       xGetSAD8X5        ( const DistParam& pcDtParam, Distortion* cost, bool isCalCentrePos );
   
   static Distortion xCalcHADs2x2      ( const Pel* piOrg, const Pel* piCur, int iStrideOrg, int iStrideCur );
   static Distortion xGetHAD2SADs      ( const DistParam& pcDtParam );
-  template<bool fastHad>
+  // stop: return the partial sum after a row of tiles once it exceeds maximumDistortionForEarlyExit (DF_HAD_STOP*)
+  template<bool fastHad, bool stop = false>
   static Distortion xGetHADs          ( const DistParam& pcDtParam );
+  static bool       xHadStops         ( Distortion sum, const DistParam& dp ) { return ( sum >> DISTORTION_PRECISION_ADJUSTMENT( dp.bitDepth ) ) > dp.maximumDistortionForEarlyExit; }
 
 #if defined(TARGET_SIMD_X86)  && ENABLE_SIMD_OPT_DIST
 
@@ -276,13 +288,10 @@ public:
   template <X86_VEXT vext>
   static void xGetSADX5_16xN_SIMD_X86   ( const DistParam& rcDtParam, Distortion* cost, bool isCalCentrePos );
 
-  template<X86_VEXT vext, bool fastHad>
+  template<X86_VEXT vext, bool fastHad, bool stop = false>
   static Distortion xGetHADs_SIMD   ( const DistParam& pcDtParam );
   template<X86_VEXT vext>
   static Distortion xGetHAD2SADs_SIMD( const DistParam &rcDtParam );
-
-  template<X86_VEXT vext> 
-  static Distortion xGetSADwMask_SIMD( const DistParam &pcDtParam );
 #endif
 
   unsigned int   getBitsMultiplePredsIBC(int x, int y, bool useIMV);

@@ -51,8 +51,10 @@ POSSIBILITY OF SUCH DAMAGE.
 
 #include "CommonDefARM.h"
 #include "CommonLib/DepQuant.h"
+#include "CommonLib/DepQuantDecide.h"
 #include "CommonLib/arm/mem_neon.h"
 #include "CommonLib/arm/neon/permute_neon.h"
+#include "CommonLib/arm/neon/sum_neon.h"
 
 #include <string.h>
 
@@ -190,22 +192,24 @@ void updateStates_neon( const ScanInfo& scanInfo, const Decisions& decisions, St
   static_assert( sizeof( curr.rdCost ) == sizeof( decisions.rdCost ), "Non-matching array size" );
   ::memcpy( curr.rdCost, decisions.rdCost, sizeof( decisions.rdCost ) );
 
-  static constexpr int regSize = 4;
-  static constexpr int ctxSize = 16 * regSize;
-
   uint8x8_t hasPrevMask;
   uint8x16_t stateShuffle16;
   const int8x8_t prevState = load_s8x4( decisions.prevId );
   buildStateShuffle_neon( prevState, hasPrevMask, stateShuffle16 );
-  uint8_t* tplAccBuf = &curr.tplAcc[0][0];
-  uint8_t* absValBuf = &curr.absVal[0][0];
-  uint8_t* sum1stBuf = &curr.sum1st[0][0];
 
-  for( int i = 0; i < ctxSize; i += 32 )
+  uint8_t* tplAccBuf = &curr.tplAcc[0][0];
+  uint8_t* sum1stBuf = &curr.sum1st[0][0];
+  uint8_t* absValBuf = &curr.absVal[0][0];
+  shuffleStateBuf_neon( tplAccBuf, stateShuffle16 );
+  shuffleStateBuf_neon( sum1stBuf, stateShuffle16 );
+  shuffleStateBuf_neon( absValBuf, stateShuffle16 );
+  shuffleStateBuf_neon( absValBuf + 32, stateShuffle16 );
+
+  // Only positions below insidePos still need template and Rice sums; EOS rebuilds both arrays.
+  if( scanInfo.insidePos > 8 )
   {
-    shuffleStateBuf_neon( tplAccBuf + i, stateShuffle16 );
-    shuffleStateBuf_neon( absValBuf + i, stateShuffle16 );
-    shuffleStateBuf_neon( sum1stBuf + i, stateShuffle16 );
+    shuffleStateBuf_neon( tplAccBuf + 32, stateShuffle16 );
+    shuffleStateBuf_neon( sum1stBuf + 32, stateShuffle16 );
   }
 
   const uint8x8_t stateShuffle4 = vget_low_u8( stateShuffle16 );
@@ -278,6 +282,53 @@ static inline void updateAllLvls_neon( const ScanInfo& scanInfo, const uint8_t* 
   }
 }
 
+// CommonCtx::updateTemplates for the 16 positions of a 4x4 SBB at once, as x86's templateSums16. absLevels points to the
+// SBB's start; nbSbb and shuffle give where the outside neighbours of its positions lie: each neighbour is a table
+// lookup in the 16 levels of one neighbouring SBB (index 0x80 gives 0, as for pshufb). All sums fit bytes: sum1st =
+// min( 255, sumAbs ) is a saturating byte sum, sumAbs1 <= 5 * 5 and sumNum <= 5, so sumNum << 5 stays in the byte.
+static inline void templateSums16_neon( const uint8_t* absLevels, const NbSbbStarts& nbSbb,
+                                        const NbOutShuffle16& shuffle, uint8x16_t& tplAcc, uint8x16_t& sum1st )
+{
+  uint8x16_t levels[NUM_NB_SBB];
+  for( int s = 0; s < NUM_NB_SBB; s++ )
+  {
+    levels[s] = nbSbb.start[s] >= 0 ? vld1q_u8( absLevels + nbSbb.start[s] ) : vdupq_n_u8( 0 );
+  }
+
+  // (x+1,y) and (x+2,y) lie in the right SBB, (x,y+1) and (x,y+2) in the one below, (x+1,y+1) in any of the three
+  const uint8x16_t idxRight0 = vld1q_u8( shuffle.idx[0][NB_SBB_RIGHT] );
+  const uint8x16_t idxRight1 = vld1q_u8( shuffle.idx[1][NB_SBB_RIGHT] );
+  const uint8x16_t idxRight2 = vld1q_u8( shuffle.idx[2][NB_SBB_RIGHT] );
+  const uint8x16_t idxBelow2 = vld1q_u8( shuffle.idx[2][NB_SBB_BELOW] );
+  const uint8x16_t idxDiag2  = vld1q_u8( shuffle.idx[2][NB_SBB_DIAG] );
+  const uint8x16_t idxBelow3 = vld1q_u8( shuffle.idx[3][NB_SBB_BELOW] );
+  const uint8x16_t idxBelow4 = vld1q_u8( shuffle.idx[4][NB_SBB_BELOW] );
+
+  const uint8x16_t diagRight = vvenc_vqtbl1q_u8( levels[NB_SBB_RIGHT], idxRight2 );
+  const uint8x16_t diagBelow = vvenc_vqtbl1q_u8( levels[NB_SBB_BELOW], idxBelow2 );
+  const uint8x16_t diagDiag  = vvenc_vqtbl1q_u8( levels[NB_SBB_DIAG], idxDiag2 );
+
+  uint8x16_t nbLevel[5];
+  nbLevel[0] = vvenc_vqtbl1q_u8( levels[NB_SBB_RIGHT], idxRight0 );
+  nbLevel[1] = vvenc_vqtbl1q_u8( levels[NB_SBB_RIGHT], idxRight1 );
+  nbLevel[2] = vorrq_u8( vorrq_u8( diagRight, diagBelow ), diagDiag );
+  nbLevel[3] = vvenc_vqtbl1q_u8( levels[NB_SBB_BELOW], idxBelow3 );
+  nbLevel[4] = vvenc_vqtbl1q_u8( levels[NB_SBB_BELOW], idxBelow4 );
+
+  uint8x16_t sumAbs  = vdupq_n_u8( 0 );
+  uint8x16_t sumAbs1 = vdupq_n_u8( 0 );
+  uint8x16_t sumNum  = vdupq_n_u8( 0 );
+  for( int k = 0; k < 5; k++ )
+  {
+    const uint8x16_t t = nbLevel[k];
+    sumAbs  = vqaddq_u8( sumAbs, t );
+    sumAbs1 = vaddq_u8( sumAbs1, vminq_u8( t, vaddq_u8( vandq_u8( t, vdupq_n_u8( 1 ) ), vdupq_n_u8( 4 ) ) ) );   // min( 4 + ( t & 1 ), t )
+    sumNum  = vaddq_u8( sumNum, vminq_u8( t, vdupq_n_u8( 1 ) ) );                                              // !!t
+  }
+  tplAcc = vorrq_u8( vshlq_n_u8( sumNum, 5 ), sumAbs1 );
+  sum1st = sumAbs;
+}
+
 void updateStatesEOS_neon( const ScanInfo& scanInfo, const Decisions& decisions, const StateMem& skip, StateMem& curr,
                            CommonCtx& commonCtx )
 {
@@ -313,23 +364,184 @@ void updateStatesEOS_neon( const ScanInfo& scanInfo, const Decisions& decisions,
   updateAllLvls_neon( scanInfo, absValBuf, commonCtx );
 
   memset( curr.absVal, 0, sizeof( curr.absVal ) );
-  memset( curr.tplAcc, 0, sizeof( curr.tplAcc ) );
-  memset( curr.sum1st, 0, sizeof( curr.sum1st ) );
 
+  // the context each state continues from, or -2 for none (the state is not used); each state's update below writes
+  // only its own refSbbCtxId, so reading all four first gives the same values
+  int refId[regSize];
   for( int i = 0; i < regSize; i++ )
   {
     const int prevId = decisions.prevId[i];
+    refId[i] = prevId <= -2 ? -2 : prevId < 0 ? -1 : prevId < 4 ? curr.refSbbCtxId[i] : prevId - 4;
+  }
 
-    if( prevId > -2 )
+  if( const NbSbbStarts* nbSbb = commonCtx.nbSbbStarts( scanInfo ) )
+  {
+    // 4x4 SBBs: the template sums of the four states in registers; vst4q stores state i into column i of [16][4]
+    uint8x16x4_t tplAcc, sum1st;
+    for( int i = 0; i < regSize; i++ )
     {
-      const int refId = prevId < 0 ? -1 : prevId < 4 ? curr.refSbbCtxId[i] : prevId - 4;
-      commonCtx.update( scanInfo, refId, i, curr );
+      tplAcc.val[i] = vdupq_n_u8( 0 );
+      sum1st.val[i] = vdupq_n_u8( 0 );
+      if( refId[i] > -2 )
+      {
+        if( const uint8_t* absLevels = commonCtx.updateSbbFlags( scanInfo, refId[i], i, curr ) )
+        {
+          templateSums16_neon( absLevels, *nbSbb, commonCtx.nbOutShuffle16(), tplAcc.val[i], sum1st.val[i] );
+        }
+      }
+    }
+    vst4q_u8( &curr.tplAcc[0][0], tplAcc );
+    vst4q_u8( &curr.sum1st[0][0], sum1st );
+  }
+  else
+  {
+    memset( curr.tplAcc, 0, sizeof( curr.tplAcc ) );
+    memset( curr.sum1st, 0, sizeof( curr.sum1st ) );
+
+    for( int i = 0; i < regSize; i++ )
+    {
+      if( refId[i] > -2 )
+      {
+        commonCtx.update( scanInfo, refId[i], i, curr );
+      }
     }
   }
 
   memset( curr.numSig, 0, sizeof( curr.numSig ) );
 
   updateNextCtx_neon( scanInfo, curr );
+}
+
+// DQIntern::dequantCoeffs, the NEON version of DQInternSimd::dequantCoeffs<vext> (DepQuantX86.h) with its fallbacks:
+// one 4x4 sub-block (scan group of 16) at a time in raster order, only the state chain runs in scan order.
+// The chain runs 8 levels per step: entry[ state << 8 | the parities of 8 scan positions (bit k = position k, run from k = 7
+// down to 0) ] = the state after them << 8 | ( the state before position k ) >> 1 in bit k.
+struct DequantStateChain8
+{
+  uint16_t entry[4 << 8];
+
+  DequantStateChain8()
+  {
+    for( int start = 0; start < 4; start++ )
+    {
+      for( int parities = 0; parities < 256; parities++ )
+      {
+        int state = start, stateBits = 0;
+        for( int k = 7; k >= 0; k-- )
+        {
+          stateBits |= ( state >> 1 ) << k;
+          state = ( 32040 >> ( ( state << 2 ) + ( ( ( parities >> k ) & 1 ) << 1 ) ) ) & 3;
+        }
+        entry[( start << 8 ) | parities] = uint16_t( ( state << 8 ) | stateBits );
+      }
+    }
+  }
+};
+
+// built on first use (a function-local static: no static initialisation order to rely on)
+static const uint16_t* dequantStateChain8()
+{
+  static const DequantStateChain8 table;
+  return table.entry;
+}
+
+// the sum of the 8 lanes (here distinct bits, so their OR)
+static inline unsigned addLanes_u16x8( const uint16x8_t v )
+{
+#if REAL_TARGET_AARCH64
+  return vaddvq_u16( v );
+#else
+  const uint64x2_t sums = vpaddlq_u32( vpaddlq_u16( v ) );
+  return unsigned( vgetq_lane_u64( sums, 0 ) + vgetq_lane_u64( sums, 1 ) );
+#endif
+}
+
+static void dequantCoeffs_neon( const TCoeffSig* qCoeff, TCoeff* tCoeff, const ScanElement* scan, int lastScanIdx,
+                                int width, int height, int shift, Intermediate_Int invQScale, const int* piDequantCoef,
+                                TCoeff minTCoeff, TCoeff maxTCoeff )
+{
+  // |qIdx| = | 2 level - sign( level ) ( state >> 1 ) | <= 65536 for 16-bit levels
+  const int     add      = shift < 0 ? 0 : ( 1 << shift ) >> 1;
+  const int64_t maxScale = int64_t( invQScale ) << std::max( -shift, 0 );
+  const int     numCoded = std::min( width, JVET_C0024_ZERO_OUT_TH ) * std::min( height, JVET_C0024_ZERO_OUT_TH );
+  if( piDequantCoef || width < 4 || height < 4 || lastScanIdx >= numCoded
+      || maxScale * 65536 + add > std::numeric_limits<int32_t>::max() )
+  {
+    DQIntern::dequantCoeffs( qCoeff, tCoeff, scan, lastScanIdx, width, height, shift, invQScale, piDequantCoef, minTCoeff,
+                             maxTCoeff );
+    return;
+  }
+
+  // as in the scalar code: a negative shift scales the step once, at the last position, when its level is nonzero
+  const int       scale  = shift < 0 && qCoeff[scan[lastScanIdx].idx] ? invQScale << -shift : invQScale;
+  const int32x4_t vScale = vdupq_n_s32( scale );
+  const int32x4_t vAdd   = vdupq_n_s32( add );
+  const int32x4_t vShift = vdupq_n_s32( -std::max( shift, 0 ) );
+  const int32x4_t vMin   = vdupq_n_s32( minTCoeff );
+  const int32x4_t vMax   = vdupq_n_s32( maxTCoeff );
+  const int16x8_t vOne   = vdupq_n_s16( 1 );
+  const int16x8_t vZero  = vdupq_n_s16( 0 );
+
+  // the diagonal scan inside a 4x4 sub-block, per raster position r = 4 y + x (rows 0-1, rows 2-3): its scan index, and
+  // 1 << that index (its bit in the scan-order masks)
+  static const uint16_t rasterToScan[16] = { 0, 2, 5, 9, 1, 4, 8, 12, 3, 7, 11, 14, 6, 10, 13, 15 };
+  static const uint16_t scanBit[16]      = { 1,  4,   32,   512,  2,    16,   256,   4096,
+                                             8,  128, 2048, 16384, 64, 1024, 8192, 32768 };
+  const uint16x8_t scanIdx01 = vld1q_u16( rasterToScan ), scanIdx23 = vld1q_u16( rasterToScan + 8 );
+  const uint16x8_t bit01     = vld1q_u16( scanBit ), bit23 = vld1q_u16( scanBit + 8 );
+
+  const uint16_t* stateChain8 = dequantStateChain8();
+  int             chain       = 0;   // the state between groups, << 8 (as in stateChain8's entries)
+  for( int group = lastScanIdx >> 4; group >= 0; group-- )
+  {
+    const int      firstIdx = group << 4;
+    const unsigned topLeft  = scan[firstIdx].idx;   // a group's diagonal scan starts at its sub-block's top-left
+    CHECKD( ( scan[firstIdx].x & 3 ) || ( scan[firstIdx].y & 3 ), "a scan group must be an aligned 4x4 sub-block" );
+    const TCoeffSig* src = qCoeff + topLeft;
+    TCoeff*          dst = tCoeff + topLeft;
+
+    // the levels, rows 0-1 and rows 2-3; those after lastScanIdx (in the first group) count as 0, as in the scalar loop
+    int16x8_t lvl01 = vcombine_s16( vld1_s16( src ), vld1_s16( src + width ) );
+    int16x8_t lvl23 = vcombine_s16( vld1_s16( src + 2 * width ), vld1_s16( src + 3 * width ) );
+    if( lastScanIdx - firstIdx < 15 )
+    {
+      const uint16x8_t lastInGroup = vdupq_n_u16( uint16_t( lastScanIdx - firstIdx ) );
+      lvl01 = vbicq_s16( lvl01, vreinterpretq_s16_u16( vcgtq_u16( scanIdx01, lastInGroup ) ) );
+      lvl23 = vbicq_s16( lvl23, vreinterpretq_s16_u16( vcgtq_u16( scanIdx23, lastInGroup ) ) );
+    }
+
+    // the parities as a 16-bit scan-order mask (each raster position adds its own bit), run through the chain 8 at a
+    // time from scan index 15 down; stateBits bit i: the state before scan index i, >> 1
+    const unsigned parities = addLanes_u16x8( vorrq_u16( vandq_u16( vtstq_s16( lvl01, vOne ), bit01 ),
+                                                         vandq_u16( vtstq_s16( lvl23, vOne ), bit23 ) ) );
+    unsigned entry     = stateChain8[chain | ( parities >> 8 )];
+    unsigned stateBits = ( entry & 0xff ) << 8;
+    entry              = stateChain8[( entry & 0x300 ) | ( parities & 0xff )];
+    stateBits         |= entry & 0xff;
+    chain              = entry & 0x300;
+
+    // -sign( level ) * ( state >> 1 ) per raster position: all ones where the state before it is 2 or 3
+    const uint16x8_t states = vdupq_n_u16( uint16_t( stateBits ) );
+    auto correction = [&]( const int16x8_t lvl, const uint16x8_t bit )
+    {
+      const int16x8_t negSign = vreinterpretq_s16_u16( vsubq_u16( vcgtq_s16( lvl, vZero ), vcltq_s16( lvl, vZero ) ) );
+      return vandq_s16( vreinterpretq_s16_u16( vtstq_u16( states, bit ) ), negSign );
+    };
+    const int16x8_t corr01 = correction( lvl01, bit01 );
+    const int16x8_t corr23 = correction( lvl23, bit23 );
+
+    // qIdx = 2 level - sign( level ) ( state >> 1 ) in 32 bits, then ( qIdx scale + add ) >> shift, clipped
+    auto dequantRow = [&]( const int16x4_t lvl, const int16x4_t corr, TCoeff* row )
+    {
+      const int32x4_t qIdx = vaddw_s16( vshll_n_s16( lvl, 1 ), corr );
+      const int32x4_t coef = vshlq_s32( vmlaq_s32( vAdd, qIdx, vScale ), vShift );
+      vst1q_s32( row, vminq_s32( vmaxq_s32( coef, vMin ), vMax ) );
+    };
+    dequantRow( vget_low_s16( lvl01 ), vget_low_s16( corr01 ), dst );
+    dequantRow( vget_high_s16( lvl01 ), vget_high_s16( corr01 ), dst + width );
+    dequantRow( vget_low_s16( lvl23 ), vget_low_s16( corr23 ), dst + 2 * width );
+    dequantRow( vget_high_s16( lvl23 ), vget_high_s16( corr23 ), dst + 3 * width );
+  }
 }
 
 static inline uint64x2_t vvenc_vcgtq_s64( int64x2_t a, int64x2_t b )
@@ -438,14 +650,199 @@ void checkAllRdCostsOdd1_neon( const ScanPosType spt, const int64_t pq_a_dist, c
   store_s8x4( decisions.prevId, prevId );
 }
 
+// The bits of a candidate level in the coefficient context cff of state stateId, as in the scalar checkRdCosts: from 4
+// on, two levels share a gtx entry and the Rice code with the state's parameter tells them apart
+static inline int32_t levelBits_neon( const StateMem& state, const int stateId, const CoeffFracBits& cff, const TCoeff level )
+{
+  if( level < 4 )
+  {
+    return cff.bits[level];
+  }
+  const unsigned value = ( level - 4 ) >> 1;
+  return cff.bits[level - ( value << 1 )] + g_goRiceBits[state.m_goRicePar[stateId]][std::min<unsigned>( value, RICEMAX - 1 )];
+}
+
+// checkAllRdCosts of the four states with the data flow of the x86 DQInternSimd::checkAllRdCosts: the same costs, and per
+// decision the same candidates in the same order, each replacing the best only when strictly smaller. Decisions are
+// written, not read. anyGe4: a candidate level may be 4 or more. Per decision (A: pqData[0] from states 0 and 1,
+// pqData[3] from 2 and 3; B: pqData[2] from 0 and 1, pqData[1] from 2 and 3):
+//   decision 0: Z from 0, A from 0, B from 1    decision 1: Z from 2, A from 2, B from 3
+//   decision 2: B from 0, Z from 1, A from 1    decision 3: B from 2, Z from 3, A from 3
+// Forced inline: xPopulateTrellis calls it for every coefficient
+template<bool anyGe4>
+static ALWAYS_INLINE void checkAllRdCosts_neon( const ScanPosType spt, const PQData* pqData, Decisions& decisions, const StateMem& state )
+{
+  const int64x2_t rdCost01 = vld1q_s64( &state.rdCost[0] );
+  const int64x2_t rdCost23 = vld1q_s64( &state.rdCost[2] );
+
+  int64x2_t rdCostZ01 = rdCost01;
+  int64x2_t rdCostZ23 = rdCost23;
+  int64x2_t rdCostA01 = vaddq_s64( rdCost01, vdupq_n_s64( pqData[0].deltaDist ) );
+  int64x2_t rdCostA23 = vaddq_s64( rdCost23, vdupq_n_s64( pqData[3].deltaDist ) );
+  int64x2_t rdCostB01 = vaddq_s64( rdCost01, vdupq_n_s64( pqData[2].deltaDist ) );
+  int64x2_t rdCostB23 = vaddq_s64( rdCost23, vdupq_n_s64( pqData[1].deltaDist ) );
+
+  // the significance bits of each state's context: intBits[0] for Z, intBits[1] for A and B
+  const uint32x2_t sigBits0  = vld1_u32( state.m_sigFracBitsArray[0][state.ctx.sig[0]].intBits );
+  const uint32x2_t sigBits1  = vld1_u32( state.m_sigFracBitsArray[1][state.ctx.sig[1]].intBits );
+  const uint32x2_t sigBits2  = vld1_u32( state.m_sigFracBitsArray[2][state.ctx.sig[2]].intBits );
+  const uint32x2_t sigBits3  = vld1_u32( state.m_sigFracBitsArray[3][state.ctx.sig[3]].intBits );
+  const uint32x4x2_t sigBits = vtrnq_u32( vcombine_u32( sigBits0, sigBits2 ), vcombine_u32( sigBits1, sigBits3 ) );
+  int32x4_t addZ             = vreinterpretq_s32_u32( sigBits.val[0] );
+  int32x4_t sigBitsNonZero   = vreinterpretq_s32_u32( sigBits.val[1] );
+
+  // the level bits of each state's coefficient context: A of (lvl0, lvl0, lvl3, lvl3), B of (lvl2, lvl2, lvl1, lvl1)
+  const TCoeff lvl0 = pqData[0].absLevel;
+  const TCoeff lvl1 = pqData[1].absLevel;
+  const TCoeff lvl2 = pqData[2].absLevel;
+  const TCoeff lvl3 = pqData[3].absLevel;
+  const CoeffFracBits& cff0 = state.m_gtxFracBitsArray[state.ctx.cff[0]];
+  const CoeffFracBits& cff1 = state.m_gtxFracBitsArray[state.ctx.cff[1]];
+  const CoeffFracBits& cff2 = state.m_gtxFracBitsArray[state.ctx.cff[2]];
+  const CoeffFracBits& cff3 = state.m_gtxFracBitsArray[state.ctx.cff[3]];
+  int32x4_t addA, addB;
+  if( !anyGe4 )
+  {
+    // levels below 4: each lane straight from its table entry
+    int32x2_t addA01 = vld1_dup_s32( &cff0.bits[lvl0] );
+    int32x2_t addA23 = vld1_dup_s32( &cff2.bits[lvl3] );
+    int32x2_t addB01 = vld1_dup_s32( &cff0.bits[lvl2] );
+    int32x2_t addB23 = vld1_dup_s32( &cff2.bits[lvl1] );
+    addA01 = vld1_lane_s32( &cff1.bits[lvl0], addA01, 1 );
+    addA23 = vld1_lane_s32( &cff3.bits[lvl3], addA23, 1 );
+    addB01 = vld1_lane_s32( &cff1.bits[lvl2], addB01, 1 );
+    addB23 = vld1_lane_s32( &cff3.bits[lvl1], addB23, 1 );
+    addA = vcombine_s32( addA01, addA23 );
+    addB = vcombine_s32( addB01, addB23 );
+  }
+  else
+  {
+    const int32_t bitsA0 = levelBits_neon( state, 0, cff0, lvl0 );
+    const int32_t bitsA1 = levelBits_neon( state, 1, cff1, lvl0 );
+    const int32_t bitsA2 = levelBits_neon( state, 2, cff2, lvl3 );
+    const int32_t bitsA3 = levelBits_neon( state, 3, cff3, lvl3 );
+    const int32_t bitsB0 = levelBits_neon( state, 0, cff0, lvl2 );
+    const int32_t bitsB1 = levelBits_neon( state, 1, cff1, lvl2 );
+    const int32_t bitsB2 = levelBits_neon( state, 2, cff2, lvl1 );
+    const int32_t bitsB3 = levelBits_neon( state, 3, cff3, lvl1 );
+    addA = vcombine_s32( vset_lane_s32( bitsA1, vdup_n_s32( bitsA0 ), 1 ), vset_lane_s32( bitsA3, vdup_n_s32( bitsA2 ), 1 ) );
+    addB = vcombine_s32( vset_lane_s32( bitsB1, vdup_n_s32( bitsB0 ), 1 ), vset_lane_s32( bitsB3, vdup_n_s32( bitsB2 ), 1 ) );
+  }
+
+  if( spt == SCAN_SOCSBB )
+  {
+    const int32x4_t sbbBits = vld1q_s32( state.sbbBits1 );
+    addA = vaddq_s32( addA, sbbBits );
+    addB = vaddq_s32( addB, sbbBits );
+    addZ = vaddq_s32( addZ, sbbBits );
+  }
+  else if( spt == SCAN_EOCSBB )
+  {
+    // a state without significant coefficients: Z costs rdCostInit (plus its significance bits, as in the x86
+    // kernel), A and B have no significance bits; noSig is all ones where numSig is 0, widened by sign extension
+    const uint8x8_t numSig     = load_u8x4( state.numSig );
+    const int8x8_t  noSig8     = vreinterpret_s8_u8( vceq_u8( numSig, vdup_n_u8( 0 ) ) );
+    const int32x4_t noSig      = vmovl_s16( vget_low_s16( vmovl_s8( noSig8 ) ) );
+    const uint64x2_t noSig01   = vreinterpretq_u64_s64( vmovl_s32( vget_low_s32( noSig ) ) );
+    const uint64x2_t noSig23   = vreinterpretq_u64_s64( vmovl_s32( vget_high_s32( noSig ) ) );
+    const int64x2_t rdCostInit = vdupq_n_s64( DQIntern::rdCostInit );
+    sigBitsNonZero = vbicq_s32( sigBitsNonZero, noSig );
+    rdCostZ01      = vbslq_s64( noSig01, rdCostInit, rdCostZ01 );
+    rdCostZ23      = vbslq_s64( noSig23, rdCostInit, rdCostZ23 );
+  }
+
+  addA = vaddq_s32( addA, sigBitsNonZero );
+  addB = vaddq_s32( addB, sigBitsNonZero );
+
+  rdCostZ01 = vaddw_s32( rdCostZ01, vget_low_s32( addZ ) );
+  rdCostZ23 = vaddw_s32( rdCostZ23, vget_high_s32( addZ ) );
+  rdCostA01 = vaddw_s32( rdCostA01, vget_low_s32( addA ) );
+  rdCostA23 = vaddw_s32( rdCostA23, vget_high_s32( addA ) );
+  rdCostB01 = vaddw_s32( rdCostB01, vget_low_s32( addB ) );
+  rdCostB23 = vaddw_s32( rdCostB23, vget_high_s32( addB ) );
+
+  const int64x2_t rdCostZ02 = vcombine_s64( vget_low_s64( rdCostZ01 ), vget_low_s64( rdCostZ23 ) );
+  const int64x2_t rdCostZ13 = vcombine_s64( vget_high_s64( rdCostZ01 ), vget_high_s64( rdCostZ23 ) );
+  const int64x2_t rdCostA02 = vcombine_s64( vget_low_s64( rdCostA01 ), vget_low_s64( rdCostA23 ) );
+  const int64x2_t rdCostA13 = vcombine_s64( vget_high_s64( rdCostA01 ), vget_high_s64( rdCostA23 ) );
+  const int64x2_t rdCostB02 = vcombine_s64( vget_low_s64( rdCostB01 ), vget_low_s64( rdCostB23 ) );
+  const int64x2_t rdCostB13 = vcombine_s64( vget_high_s64( rdCostB01 ), vget_high_s64( rdCostB23 ) );
+
+  // per decision the prevId (lanes 0-3) and absLevel (lanes 4-7) of the best candidate: start (0, 2, 0, 2) and
+  // (0, 0, lvl2, lvl1), first candidates (0, 2, 1, 3) and (lvl0, lvl3, 0, 0), second (1, 3, 1, 3) and (lvl2, lvl1, lvl0, lvl3)
+  int16x4_t lvl03 = vdup_n_s16( int16_t( lvl0 ) );
+  lvl03           = vset_lane_s16( int16_t( lvl3 ), lvl03, 1 );
+  lvl03           = vset_lane_s16( int16_t( lvl2 ), lvl03, 2 );
+  lvl03           = vset_lane_s16( int16_t( lvl1 ), lvl03, 3 );
+  static constexpr int16_t candMaskLut[4] = { -1, -1, 0, 0 };
+  static constexpr int16_t prevIdLut[12]  = { 0, 2, 0, 2, 0, 2, 1, 3, 1, 3, 1, 3 };
+  const int16x4_t candMask = vld1_s16( candMaskLut );
+  const int16x4_t prevId0  = vld1_s16( prevIdLut );
+  const int16x4_t prevId1  = vld1_s16( prevIdLut + 4 );
+  const int16x4_t prevId2  = vld1_s16( prevIdLut + 8 );
+  const int16x8_t cand1    = vcombine_s16( prevId1, vand_s16( lvl03, candMask ) );
+  const int16x8_t cand2    = vcombine_s16( prevId2, vext_s16( lvl03, lvl03, 2 ) );
+  int16x8_t       best     = vcombine_s16( prevId0, vbic_s16( lvl03, candMask ) );
+
+  // first candidates
+  uint64x2_t chng01 = vvenc_vcgtq_s64( rdCostZ02, rdCostA02 );
+  uint64x2_t chng23 = vvenc_vcgtq_s64( rdCostB02, rdCostZ13 );
+  int64x2_t  best01 = vbslq_s64( chng01, rdCostA02, rdCostZ02 );
+  int64x2_t  best23 = vbslq_s64( chng23, rdCostZ13, rdCostB02 );
+  uint16x4_t chng   = vmovn_u32( vcombine_u32( vmovn_u64( chng01 ), vmovn_u64( chng23 ) ) );
+  best              = vbslq_s16( vcombine_u16( chng, chng ), cand1, best );
+
+  // second candidates
+  chng01 = vvenc_vcgtq_s64( best01, rdCostB13 );
+  chng23 = vvenc_vcgtq_s64( best23, rdCostA13 );
+  best01 = vbslq_s64( chng01, rdCostB13, best01 );
+  best23 = vbslq_s64( chng23, rdCostA13, best23 );
+  chng   = vmovn_u32( vcombine_u32( vmovn_u64( chng01 ), vmovn_u64( chng23 ) ) );
+  best   = vbslq_s16( vcombine_u16( chng, chng ), cand2, best );
+
+  vst1q_s64( &decisions.rdCost[0], best01 );
+  vst1q_s64( &decisions.rdCost[2], best23 );
+  vst1_s16( decisions.absLevel, vget_high_s16( best ) );
+  store_s8x4( decisions.prevId, vmovn_s16( best ) );
+}
+
+// The per-coefficient kernels of this file, for DepQuant::xPopulateTrellis to inline (as DQInternSimd::KernelsX86)
+struct KernelsNeon
+{
+  static void checkAllRdCosts( const vvenc::DepQuant&, const ScanPosType spt, const PQData* pqData, Decisions& decisions, const StateMem& state )
+  {
+    checkAllRdCosts_neon<false>( spt, pqData, decisions, state );
+  }
+  static void checkAllRdCostsGe4( const vvenc::DepQuant&, const ScanPosType spt, const PQData* pqData, Decisions& decisions, const StateMem& state )
+  {
+    checkAllRdCosts_neon<true>( spt, pqData, decisions, state );
+  }
+  static void checkAllRdCostsOdd1( const vvenc::DepQuant&, const ScanPosType spt, const int64_t pq_a_dist, const int64_t pq_b_dist, Decisions& decisions, const StateMem& state )
+  {
+    checkAllRdCostsOdd1_neon( spt, pq_a_dist, pq_b_dist, decisions, state );
+  }
+  static void updateStates( const vvenc::DepQuant&, const ScanInfo& scanInfo, const Decisions& decisions, StateMem& curr )
+  {
+    updateStates_neon( scanInfo, decisions, curr );
+  }
+  static void updateStatesEOS( const vvenc::DepQuant&, const ScanInfo& scanInfo, const Decisions& decisions, const StateMem& skip, StateMem& curr, CommonCtx& commonCtx )
+  {
+    updateStatesEOS_neon( scanInfo, decisions, skip, curr, commonCtx );
+  }
+};
+
 } // namespace DQInternSimd
 
 template<>
 void DepQuant::_initDepQuantARM<NEON>()
 {
   m_checkAllRdCostsOdd1 = DQInternSimd::checkAllRdCostsOdd1_neon;
+  m_dequantCoeffs = DQInternSimd::dequantCoeffs_neon;
   m_updateStates = DQInternSimd::updateStates_neon;
   m_updateStatesEOS = DQInternSimd::updateStatesEOS_neon;
+  m_checkAllRdCosts = DQInternSimd::checkAllRdCosts_neon<false>;
+  m_checkAllRdCostsGe4 = DQInternSimd::checkAllRdCosts_neon<true>;
+  m_populateTrellis = xPopulateTrellis<DQInternSimd::KernelsNeon>;
 }
 
 } // namespace vvenc

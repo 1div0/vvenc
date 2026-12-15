@@ -74,6 +74,14 @@ typedef std::pair<int, int>  TrCost;
 typedef static_vector<TrMode, NUM_TRAFO_MODES_MTS> TrModeList;
 typedef static_vector<TrCost, NUM_TRAFO_MODES_MTS> TrCostList;
 
+// The primary transform an LFNST candidate works on, for the transforms of one TU with the same residual
+enum LfnstPrimary
+{
+  LFNST_PRIMARY_NEW,    // transform the residual
+  LFNST_PRIMARY_KEEP,   // transform the residual, and keep what an LFNST of this TU will take from it
+  LFNST_PRIMARY_KNOWN   // an earlier call on this TU kept it: the residual isn't read
+};
+
 /// transform and quantization class
 class TrQuant
 {
@@ -88,13 +96,17 @@ public:
              const bool bUseRDOQTS,
              const bool scalingListsEnabled,
              const bool bEnc,
-             const int  thrValue            
+             const int  thrValue,
+             const int  sbbSkipThrVal       // the all-zero sub-block limit of RDOQ2 and DQ, in half quantization steps with 6 fractional bits
            );
 
 public:
   void invTransformNxN    ( TransformUnit& tu, const ComponentID compID, PelBuf& pResi, const QpParam& cQPs);
-  void transformNxN       ( TransformUnit& tu, const ComponentID compID, const QpParam& cQP, TCoeff &uiAbsSum, const Ctx& ctx, const bool loadTr = false);
+  void transformNxN       ( TransformUnit& tu, const ComponentID compID, const QpParam& cQP, TCoeff &uiAbsSum, const Ctx& ctx, const bool loadTr = false, const LfnstPrimary lfnstPrimary = LFNST_PRIMARY_NEW);
   void checktransformsNxN ( TransformUnit& tu, TrModeList *trModes, const int maxCand, const ComponentID compID = COMP_Y);
+  // Called with true before transforming the residuals of one block with several LFNST indices, which leave these residuals as
+  // they are, and with false afterwards. Forgets what was kept.
+  void keepPrimaryCoeffs  ( const bool keep );
 
   void                        invTransformICT     ( const TransformUnit& tu, PelBuf& resCb, PelBuf& resCr );
   std::pair<int64_t,int64_t>  fwdTransformICT     ( const TransformUnit& tu, const PelBuf& resCb, const PelBuf& resCr, PelBuf& resC1, PelBuf& resC2, int jointCbCr = -1 );
@@ -112,6 +124,10 @@ public:
   void                      (**m_invICT)(PelBuf&,PelBuf&);
   std::pair<int64_t,int64_t>(**m_fwdICT)(const PelBuf&,const PelBuf&,PelBuf&,PelBuf&);
 
+  // low frequency non-separable transform kernels (public for the unit test)
+  void (*m_fwdLfnstNxN)( int* src, int* dst, const uint32_t mode, const uint32_t index, const uint32_t size, int zeroOutSize );
+  void (*m_invLfnstNxN)( int* src, int* dst, const uint32_t mode, const uint32_t index, const uint32_t size, int zeroOutSize );
+
 protected:
   TCoeff*   m_plTempCoeff;
   bool      m_bEnc;
@@ -122,23 +138,44 @@ protected:
 private:
   DepQuant* m_quant;          //!< Quantizer
   TCoeff    m_tempInMatrix[48];
+  TCoeff    m_lfnstFwdIn[48];     // what the forward LFNST takes from the primary transform; only xFwdLfnst writes it
+#if DEBUG_EXTRA_CHECKS
+  // the block, component and intra prediction m_lfnstFwdIn was kept for (LFNST_PRIMARY_KEEP)
+  struct LfnstFwdInKey
+  {
+    CompArea area;
+    int      intraDir;
+    bool     mip;
+    bool operator==( const LfnstFwdInKey& o ) const { return area == o.area && area.compID == o.area.compID && intraDir == o.intraDir && mip == o.mip; }
+  };
+  LfnstFwdInKey m_lfnstFwdInKey{};   // a KNOWN before any KEEP fails the check deterministically
+#endif
   TCoeff    m_tempOutMatrix[48];
   TCoeff   *m_mtsCoeffs[NUM_TRAFO_MODES_MTS];
+
+  // The coefficients LFNST reads from a primary transform, and the transform they came from
+  struct KeptPrimaryCoeffs
+  {
+    TCoeff coeffs[8 * 8];
+    int    trTypeHor;
+    int    trTypeVer;
+    bool   valid;
+  };
+  KeptPrimaryCoeffs m_keptPrimary[MAX_NUM_COMP + 3];   // per component, then per joint Cb-Cr mode 1 to 3
+  bool              m_keepPrimary = false;
 
   void                      (*m_invICTMem[1+2*maxAbsIctMode])(PelBuf&,PelBuf&);
   std::pair<int64_t,int64_t>(*m_fwdICTMem[1+2*maxAbsIctMode])(const PelBuf&,const PelBuf&,PelBuf&,PelBuf&);
 
-  void (*m_fwdLfnstNxN)( int* src, int* dst, const uint32_t mode, const uint32_t index, const uint32_t size, int zeroOutSize );
-  void (*m_invLfnstNxN)( int* src, int* dst, const uint32_t mode, const uint32_t index, const uint32_t size, int zeroOutSize );
-
   uint32_t xGetLFNSTIntraMode( const Area& tuArea, const uint32_t dirMode );
   bool     xGetTransposeFlag(uint32_t intraMode);
-  void     xFwdLfnst    ( const TransformUnit &tu, const ComponentID compID, const bool loadTr = false);
+  void     xFwdLfnst    ( const TransformUnit &tu, const ComponentID compID, const bool loadTr, const LfnstPrimary lfnstPrimary );
   void     xInvLfnst    ( const TransformUnit &tu, const ComponentID compID);
   void     xSetTrTypes  ( const TransformUnit& tu, const ComponentID compID, const int width, const int height, int &trTypeHor, int &trTypeVer );
 
   // forward Transform
   void xT               (const TransformUnit& tu, const ComponentID compID, const CPelBuf& resi, CoeffBuf& dstCoeff, const int width, const int height);
+  void xTOrKept         (const TransformUnit& tu, const ComponentID compID, const CPelBuf& resi, CoeffBuf& dstCoeff, const int width, const int height);
 
   // quantization
   void xQuant           (TransformUnit& tu, const ComponentID compID, const CCoeffBuf& pSrc, TCoeff &uiAbsSum, const QpParam& cQP, const Ctx& ctx);
@@ -160,6 +197,11 @@ private:
   template<X86_VEXT vext>
   void _initTrQuantX86();
   void initTrQuantX86();
+#endif
+#if defined( TARGET_SIMD_ARM ) && ENABLE_SIMD_TRAFO
+  template<ARM_VEXT vext>
+  void _initTrQuantARM();
+  void initTrQuantARM();
 #endif
 };// END CLASS DEFINITION TrQuant
 

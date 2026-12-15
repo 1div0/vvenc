@@ -439,16 +439,16 @@ void InterPrediction::xPredInterBi( const CodingUnit& cu, PelUnitBuf& yuvPred, c
     CHECK(CU::isIBC(cu) && cu.refIdx[refList] != MAX_NUM_REF, "Invalid reference index for ibc mode");
     CHECK((CU::isInter(cu) && cu.refIdx[refList] >= cu.cs->slice->numRefIdx[ refPicList ]), "Invalid reference index");
 
-    puBuf[refList] = m_yuvPred[refList].getCompactBuf( cu );
+    if( cu.refIdx[0] < 0 || cu.refIdx[1] < 0 )
+    {
+      // uni-prediction: the filters already write the final samples (clipped, or unclipped high precision for GEO's
+      // later blend), so predict straight into yuvPred instead of into m_yuvPred plus a copy
+      xPredInterUni( cu, refPicList, yuvPred, cu.geo, bdofApplied );
+      return;
+    }
 
-    if( cu.refIdx[0] >= 0 && cu.refIdx[1] >= 0 )
-    {
-      xPredInterUni ( cu, refPicList, puBuf[refList], true, bdofApplied );
-    }
-    else
-    {
-      xPredInterUni( cu, refPicList, puBuf[refList], cu.geo, bdofApplied );
-    }
+    puBuf[refList] = m_yuvPred[refList].getCompactBuf( cu );
+    xPredInterUni ( cu, refPicList, puBuf[refList], true, bdofApplied );
   }
 
   xWeightedAverage( cu, puBuf[0], puBuf[1], yuvPred, bdofApplied, yuvPredTmp );
@@ -597,7 +597,7 @@ void InterPrediction::xSubPuMC(CodingUnit& cu, PelUnitBuf& predBuf, const RefPic
       subCu.UnitArea::operator=(UnitArea(cu.chromaFormat, Area(x, y, dx, dy)));
       subCu = curMi;
       PelUnitBuf subPredBuf = predBuf.subBuf(UnitAreaRelative(cu, subCu));
-      subCu.mcControl = (cu.mcControl >> 1) << 1;
+      subCu.mcControl = cu.mcControl & ~CodingUnit::MCC_NO_BDOF;
       subCu.mvRefine = false;
       motionCompensation(subCu, subPredBuf, eRefPicList);
       secDim = later - secStep;
@@ -984,55 +984,42 @@ void InterPredInterpolation::xApplyBDOF( PelBuf& yuvDst, const ClpRng& clpRng )
                    limit, clpRng, bitDepth );
 }
 
-void InterPredInterpolation::xWeightedAverage( const CodingUnit& cu, const CPelUnitBuf& pcYuvSrc0, const CPelUnitBuf& pcYuvSrc1, PelUnitBuf& pcYuvDst, const bool bdofApplied, PelUnitBuf *yuvPredTmp )
+void InterPredInterpolation::xWeightedAverage( const CodingUnit& cu, const PelUnitBuf& pcYuvSrc0, const PelUnitBuf& pcYuvSrc1, PelUnitBuf& pcYuvDst, const bool bdofApplied, PelUnitBuf *yuvPredTmp )
 {
   const bool lumaOnly     = cu.mccNoChroma();
   const bool chromaOnly   = cu.mccNoLuma  ();
 
   CHECK( chromaOnly && lumaOnly, "should not happen" );
 
+  // uni-prediction is written straight into the destination (xPredInterBi)
+  CHECKD( cu.refIdx[0] < 0 || cu.refIdx[1] < 0, "xWeightedAverage needs bi-prediction" );
+
   const ClpRngs& clpRngs  = cu.slice->clpRngs;
-  const int      iRefIdx0 = cu.refIdx[0];
-  const int      iRefIdx1 = cu.refIdx[1];
 
-  if( iRefIdx0 >= 0 && iRefIdx1 >= 0 )
+  if( cu.BcwIdx != BCW_DEFAULT && ( yuvPredTmp || !cu.ciip ) )
   {
-    if( cu.BcwIdx != BCW_DEFAULT && ( yuvPredTmp || !cu.ciip ) )
-    {
-      CHECK( bdofApplied, "BCW is disallowed with BIO" );
+    CHECK( bdofApplied, "BCW is disallowed with BIO" );
 
-      pcYuvDst.addWeightedAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, cu.BcwIdx, chromaOnly, lumaOnly );
+    pcYuvDst.addWeightedAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, cu.BcwIdx, chromaOnly, lumaOnly );
 
-      if( yuvPredTmp )
-      {
-        yuvPredTmp->addAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, chromaOnly, lumaOnly );
-      }
-      return;
-    }
-    
-    if( bdofApplied && !chromaOnly )
+    if( yuvPredTmp )
     {
-      xApplyBDOF( pcYuvDst.Y(), clpRngs[COMP_Y] );
+      yuvPredTmp->addAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, chromaOnly, lumaOnly );
     }
-    if( !bdofApplied && ( lumaOnly || chromaOnly ) )
-    {
-      pcYuvDst.addAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, chromaOnly, lumaOnly );
-    }
-    else
-    {
-      pcYuvDst.addAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, bdofApplied );
-    }
+    return;
   }
-  else
+
+  if( bdofApplied && !chromaOnly )
   {
-    if( cu.geo )
-    {
-      pcYuvDst.copyFrom( iRefIdx0 >= 0 ? pcYuvSrc0 : pcYuvSrc1 );
-    }
-    else
-    {
-      pcYuvDst.copyClip( iRefIdx0 >= 0 ? pcYuvSrc0 : pcYuvSrc1, clpRngs, lumaOnly, chromaOnly );
-    }
+    xApplyBDOF( pcYuvDst.Y(), clpRngs[COMP_Y] );
+  }
+  if( !bdofApplied && ( lumaOnly || chromaOnly ) )
+  {
+    pcYuvDst.addAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, chromaOnly, lumaOnly );
+  }
+  else if( !lumaOnly )   // with BDOF the luma is done above, and only chroma is left to average
+  {
+    pcYuvDst.addAvg( pcYuvSrc0, pcYuvSrc1, clpRngs, bdofApplied );
   }
 }
 
@@ -1230,6 +1217,11 @@ void DMVR::xFinalPaddedMCForDMVR( const CodingUnit& cu, PelUnitBuf* dstBuf, cons
     const Mv& startMv = mergeMv[refId];
     for (int compID = 0; compID < getNumberValidComponents(cu.chromaFormat); compID++)
     {
+      if( compID == COMP_Y ? cu.mccNoLuma() : cu.mccNoChroma() )
+      {
+        continue;
+      }
+
       int mvshiftTemp = mvShift + getComponentScaleX((ComponentID)compID, cu.chromaFormat);
       int deltaIntMvX = (cMv.hor >> mvshiftTemp) - (startMv.hor >> mvshiftTemp);
       int deltaIntMvY = (cMv.ver >> mvshiftTemp) - (startMv.ver >> mvshiftTemp);
@@ -1288,9 +1280,16 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
 
   const Position& puPos = cu.lumaPos();
 
-  bool bioAppliedType[MAX_NUM_SUBCU_DMVR];
+  bool bioAppliedType[MAX_NUM_SUBCU_DMVR] = { false, };
 
-  // Do refinement search
+  // Do refinement search. A chroma-only call comes after a luma call for this CU, whose refinement the caller restored,
+  // and BDOF only touches luma. The extra checks (DEBUG_EXTRA_CHECKS) search anyway and compare with the one restored.
+#if DEBUG_EXTRA_CHECKS
+  const int numSubCu = ( cu.lumaSize().height / dy ) * ( cu.lumaSize().width / dx );
+  Mv        restoredMvd[MAX_NUM_SUBCU_DMVR];
+  std::copy_n( cu.mvdL0SubPu, numSubCu, restoredMvd );
+#endif
+  if( !cu.mccNoLuma() || DEBUG_EXTRA_CHECKS )
   {
     const int bilinearBufStride = (cu.Y().width + (2 * DMVR_NUM_ITERATION));
     const int padSize = DMVR_NUM_ITERATION << 1;
@@ -1414,6 +1413,10 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
       }
     }
   }
+#if DEBUG_EXTRA_CHECKS
+  CHECK( cu.mccNoLuma() && !std::equal( restoredMvd, restoredMvd + numSubCu, cu.mvdL0SubPu ),
+         "a chroma-only DMVR call needs the refinement of the luma call restored in mvdL0SubPu" );
+#endif
 
   // Final MC
   CodingUnit subCu = cu;
@@ -1457,8 +1460,10 @@ void DMVR::xProcessDMVR( const CodingUnit& cu, PelUnitBuf& pcYuvDst, const ClpRn
       bool padBufL1  = (mv1.hor >> mvShift)  != (mergeMv[1].hor >> mvShift)  || (mv1.ver >> mvShift)  != (mergeMv[1].ver >> mvShift);
       bool padBufL1C = (mv1.hor >> mvShiftC) != (mergeMv[1].hor >> mvShiftC) || (mv1.ver >> mvShiftC) != (mergeMv[1].ver >> mvShiftC);
 
-      padBufL0C &= cu.chromaFormat != CHROMA_400;
-      padBufL1C &= cu.chromaFormat != CHROMA_400;
+      padBufL0  &= !cu.mccNoLuma();
+      padBufL1  &= !cu.mccNoLuma();
+      padBufL0C &= cu.chromaFormat != CHROMA_400 && !cu.mccNoChroma();
+      padBufL1C &= cu.chromaFormat != CHROMA_400 && !cu.mccNoChroma();
 
       if (padBufL0)  xCopyAndPad(subCu, padBuf[L0], L0, true);
       if (padBufL0C) xCopyAndPad(subCu, padBuf[L0], L0, false);
@@ -1765,6 +1770,11 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
     return;
   }
 
+#if DEBUG_EXTRA_CHECKS
+  bool checkCuCall = false;
+  std::vector<Pel> cuPred;
+  std::vector<Mv>  cuStoredMv;
+#endif
   if (compID == COMP_Y && xFpAffineLumaCU[enablePROF][bi])
   {
     // the whole luma loop below in one SIMD call, which saves two calls and their argument set-up per sub-block (the
@@ -1805,7 +1815,19 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       }
     }
 #endif
+#if DEBUG_EXTRA_CHECKS
+    // The CU call does the sub-block loop below: the extra checks run the loop as well and check that both give the same
+    // prediction and stored MVs.
+    cuPred.resize( cxWidth * cxHeight );
+    for (int h = 0; h < cxHeight; h++)
+    {
+      std::copy_n( dstBuf.bufAt(0, h), cxWidth, cuPred.data() + h * cxWidth );
+    }
+    cuStoredMv.assign( m_storedMv, m_storedMv + MVBUFFER_SIZE * MVBUFFER_SIZE );
+    checkCuCall = true;
+#else
     return;
+#endif
   }
 
   for (int h = 0; h < cxHeight; h += blockHeight)
@@ -1950,6 +1972,16 @@ void InterPredInterpolation::xPredAffineBlk(const ComponentID compID, const Codi
       }
     }
   }
+#if DEBUG_EXTRA_CHECKS
+  if( checkCuCall )
+  {
+    for (int h = 0; h < cxHeight; h++)
+    {
+      CHECK( !std::equal( cuPred.data() + h * cxWidth, cuPred.data() + ( h + 1 ) * cxWidth, dstBuf.bufAt(0, h) ), "the affine luma CU call's prediction differs from the sub-block loop's" );
+    }
+    CHECK( !std::equal( cuStoredMv.begin(), cuStoredMv.end(), m_storedMv ), "the affine luma CU call's stored MVs differ from the sub-block loop's" );
+  }
+#endif
 }
 
 bool InterPredInterpolation::xIsAffineMvInRangeFPP( const CodingUnit &cu, const Mv* _mv, const int ifpLines, const int mvPrecShift )

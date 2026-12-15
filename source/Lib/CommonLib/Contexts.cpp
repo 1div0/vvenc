@@ -67,6 +67,9 @@ const uint8_t ProbModelTables::m_RenormTable_32[32] =
   1,  1,  1,  1
 };
 
+const uint16_t ProbModelTables::m_upMove0[16] = { 0x7fe0, 0x3fe0, 0x1fe0, 0x0fe0, 0x07e0, 0x03e0, 0x01e0, 0x00e0, 0x0060, 0x0020, 0, 0, 0, 0, 0, 0 };
+const uint16_t ProbModelTables::m_upMove1[16] = { 0x7ffe, 0x3ffe, 0x1ffe, 0x0ffe, 0x07fe, 0x03fe, 0x01fe, 0x00fe, 0x007e, 0x003e, 0x001e, 0x000e, 0x0006, 0x0002, 0, 0 };
+
 const BinFracBits ProbModelTables::m_binFracBits[256] = {
   { { 0x0005c, 0x48000 } }, { { 0x00116, 0x3b520 } }, { { 0x001d0, 0x356cb } }, { { 0x0028b, 0x318a9 } },
   { { 0x00346, 0x2ea40 } }, { { 0x00403, 0x2c531 } }, { { 0x004c0, 0x2a658 } }, { { 0x0057e, 0x28beb } },
@@ -950,6 +953,19 @@ Ctx::Ctx( const BinProbModel*   dummy ) : m_CtxStore  ( true )  {}
 Ctx::Ctx( const Ctx& ctx )
   : m_CtxStore    ( ctx.m_CtxStore    )
 {
+}
+
+const std::vector<CtxSet>& Ctx::residualCodingSets( const ChannelType chType )
+{
+  // SigFlag and GtxFlag take turns between the channel types (luma at the even indices), the others are [ ChannelType ]
+  static const std::vector<CtxSet> sets[MAX_NUM_CH] =
+  {
+    { SigCoeffGroup[CH_L], LastX[CH_L], LastY[CH_L], SigFlag[CH_L], SigFlag[CH_L + 2], SigFlag[CH_L + 4], ParFlag[CH_L],
+      GtxFlag[CH_L], GtxFlag[CH_L + 2], CtxSet( TransformSkipFlag.Offset + CH_L, 1 ) },
+    { SigCoeffGroup[CH_C], LastX[CH_C], LastY[CH_C], SigFlag[CH_C], SigFlag[CH_C + 2], SigFlag[CH_C + 4], ParFlag[CH_C],
+      GtxFlag[CH_C], GtxFlag[CH_C + 2], CtxSet( TransformSkipFlag.Offset + CH_C, 1 ) },
+  };
+  return sets[chType];
 }
 
 } // namespace vvenc

@@ -323,6 +323,10 @@ int testLibParameterRanges()
   testParamList( "NumPasses",                              vvencParams.m_RCNumPasses,                vvencParams, { 1 } );
   testParamList( "NumPasses",                              vvencParams.m_RCNumPasses,                vvencParams, { 0,2 }, true );
 
+  // MCTF level tilt: -1 (auto), 0 (off) or 1 (on)
+  testParamList( "MCTFLevelTilt",                          vvencParams.m_vvencMCTF.MCTFLevelTilt,    vvencParams, { -1,0,1 } );
+  testParamList( "MCTFLevelTilt",                          vvencParams.m_vvencMCTF.MCTFLevelTilt,    vvencParams, { 2 }, true );
+
   // block importance mapping: 0 (off), 1 (CU-tree) or 2 (from MCTF)
   testParamList( "BIM",                                    vvencParams.m_blockImportanceMapping,     vvencParams, { 0,1,2 } );
   testParamList( "BIM",                                    vvencParams.m_blockImportanceMapping,     vvencParams, { -1,3 }, true );
@@ -372,6 +376,36 @@ int testLibParameterRanges()
   testParamList<bool, bool>( "usePictureTimingSEIEnabled",    vvencParams.m_pictureTimingSEIEnabled,    vvencParams, { true }, true );
 
   return 0;
+}
+
+// The film grain analysis' max temporal depth with the analysis on: 0 (the default) to 6, and with the look-ahead of
+// the one-pass rate control only 0.
+int checkFgaMaxTempDepth()
+{
+  struct Case { int targetBitrate; int maxTempDepth; bool valid; };
+  const Case cases[] = { { 0, 0, true }, { 0, 6, true }, { 0, -1, false }, { 0, 7, false },
+                         { 500000, 0, true }, { 500000, 1, false } };
+  vvencEncoder* enc = vvenc_encoder_create();
+  int result = 0;
+  for( const Case& t : cases )
+  {
+    vvenc_config c;
+    vvenc_config_default( &c );
+    if( c.m_fgaMaxTempDepth != 0 )
+    {
+      result = -1;
+    }
+    fillEncoderParameters( c, false );
+    c.m_fga             = 2;
+    c.m_RCTargetBitrate = t.targetBitrate;   // with one pass (the default) the look-ahead is on
+    c.m_fgaMaxTempDepth = t.maxTempDepth;
+    if( ( 0 == vvenc_check_config( enc, &c ) ) != t.valid )
+    {
+      result = -1;
+    }
+  }
+  vvenc_encoder_close( enc );
+  return result;
 }
 
 int testfunc( const std::string& w, int (*funcCallingOrder)(void), const bool expectedFail = false )
@@ -859,6 +893,61 @@ int checkSDKHdrChromaQpMappingTables()
   return 0;
 }
 
+template<size_t N>
+static void setQpVals( int* dst, const int (&vals)[N] )
+{
+  static_assert( N <= VVENC_MAX_QP_VALS_CHROMA, "too many QP vals" );
+  for( int i = 0; i < VVENC_MAX_QP_VALS_CHROMA; i++ )
+  {
+    dst[ i ] = i < (int)N ? vals[ i ] : 0;
+  }
+}
+
+static bool isIdentityAt( const vvencChromaQpMappingTableParams& t, int qp )
+{
+  return t.m_qpTableStartMinus26[ 0 ] == qp - 26 && t.m_numPtsInCQPTableMinus1[ 0 ] == 0
+      && t.m_deltaQpInValMinus1[ 0 ][ 0 ] == 0   && t.m_deltaQpOutVal[ 0 ][ 0 ] == 1;
+}
+
+int checkSDKChromaQpMappingLastPointOutOfRange()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  setQpVals( c.m_qpInValsCb,  { 17, 64 } );
+  setQpVals( c.m_qpOutValsCb, { 17, 64 } );
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  return 0;
+}
+
+int checkSDKChromaQpMappingSinglePoint()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  setQpVals( c.m_qpInValsCb,  { 30 } );
+  setQpVals( c.m_qpOutValsCb, { 30 } );
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  return isIdentityAt( c.m_chromaQpMappingTableParams, 30 ) ? 0 : -1;
+}
+
+int checkSDKChromaQpMappingLengthMismatch()
+{
+  vvenc_config c;
+  vvenc_init_default( &c, 1920, 1080, 50, VVENC_RC_OFF, VVENC_AUTO_QP, vvencPresetMode::VVENC_MEDIUM );
+  setQpVals( c.m_qpInValsCb,  { 17, 22, 34 } );
+  setQpVals( c.m_qpOutValsCb, { 17, 23 } );
+  if( vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  return 0;
+}
+
 int checkSDKStringApiDefault()
 {
   vvenc_config c;
@@ -871,7 +960,7 @@ int checkSDKStringApiDefault()
   settings.push_back(std::make_tuple( VVENC_OPT_FRAMERATE,    "60") );
   settings.push_back(std::make_tuple( VVENC_OPT_FRAMESCALE,   "1") );
   settings.push_back(std::make_tuple( VVENC_OPT_FPS,          "60/1") );
-  settings.push_back(std::make_tuple( VVENC_OPT_TICKSPERSEC,  "900000") );
+  settings.push_back(std::make_tuple( VVENC_OPT_TICKSPERSEC,  "900000 ") ); // trailing whitespace is fine
   settings.push_back(std::make_tuple( VVENC_OPT_INPUTBITDEPTH,"10") );
   settings.push_back(std::make_tuple( VVENC_OPT_FRAMES,       "2") );
   settings.push_back(std::make_tuple( VVENC_OPT_PRESET,       "medium") );
@@ -952,6 +1041,49 @@ int checkSDKStringApiFractionalQP()
   return 0;
 }
 
+int checkSDKStringApiPreset()
+{
+  // the preset key gives the same configuration as passing that preset to vvenc_init_default
+  vvenc_config c, ref;
+  vvenc_init_default( &c,   176,144,60, 0, 32, vvencPresetMode::VVENC_MEDIUM );
+  vvenc_init_default( &ref, 176,144,60, 0, 32, vvencPresetMode::VVENC_SLOWER );
+
+  if( vvenc_set_param( &c, VVENC_OPT_PRESET, "slower" ) != 0 )
+  {
+    return -1;
+  }
+  if( vvenc_set_param( &c, VVENC_OPT_PRESET, "nopreset" ) != VVENC_PARAM_BAD_VALUE )
+  {
+    return -1;
+  }
+  if( vvenc_set_param( &c, VVENC_OPT_PRESET, "none" ) != VVENC_PARAM_BAD_VALUE )
+  {
+    return -1;
+  }
+  if( vvenc_init_config_parameter( &c ) || vvenc_init_config_parameter( &ref ) )
+  {
+    return -1;
+  }
+
+  // vvenc_get_config_as_string returns a shared buffer: copy each result before the next call
+  std::string cfgString    = vvenc_get_config_as_string( &c,   VVENC_DETAILS );
+  const std::string refCfgString = vvenc_get_config_as_string( &ref, VVENC_DETAILS );
+  if( cfgString != refCfgString )
+  {
+    return -1;
+  }
+
+  // the same through vvenc_set_param_list, which applies the preset in place of its option
+  vvenc_init_default( &c, 176,144,60, 0, 32, vvencPresetMode::VVENC_MEDIUM );
+  const char* argv[] = { "--preset", "slower" };
+  if( vvenc_set_param_list( &c, 2, (char**)argv ) != 0 || vvenc_init_config_parameter( &c ) )
+  {
+    return -1;
+  }
+  cfgString = vvenc_get_config_as_string( &c, VVENC_DETAILS );
+  return cfgString == refCfgString ? 0 : -1;
+}
+
 int checkSDKStringApiInvalid()
 {
   vvenc_config c;
@@ -964,6 +1096,12 @@ int checkSDKStringApiInvalid()
   settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1;5M") );
   settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1m") );
   settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1K") );
+  // characters after a valid value: an error, not the leading value
+  settings.push_back(std::make_tuple( VVENC_OPT_BITRATE,      "1M5") );
+  settings.push_back(std::make_tuple( VVENC_OPT_INTRAPERIOD,  "32x") );
+  settings.push_back(std::make_tuple( VVENC_OPT_SIZE,         "176x144y") );
+  settings.push_back(std::make_tuple( VVENC_OPT_FPS,          "23.976") );
+  settings.push_back(std::make_tuple( "BIM",                  "1,CuTreePicStrength 2") ); // what --additional BIM=1,CuTreePicStrength=2 passes
 
   int ret=0;
 
@@ -1014,7 +1152,9 @@ int checkSDKStringApiNoValue()
   return 0;
 }
 
-static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMissingFrames = false ) 
+// fillFrame, when given, fills each input picture by its frame number; otherwise every picture is flat.
+static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMissingFrames = false,
+                       void ( *fillFrame )( vvencYUVBuffer& yuv, uint64_t frame ) = nullptr )
 {
   int64_t ctsDiff   = (c.m_TicksPerSecond > 0) ? (int64_t)c.m_TicksPerSecond * (int64_t)c.m_FrameScale / (int64_t)c.m_FrameRate : 1;  // expected cts diff between frames
   int64_t ctsOffset = (c.m_TicksPerSecond > 0) ? (int64_t)c.m_TicksPerSecond : (int64_t)c.m_FrameRate  / (int64_t)c.m_FrameScale;     // start with offset 1sec, to generate  cts/dts > 0
@@ -1053,7 +1193,11 @@ static int runEncoder( vvenc_config& c, uint64_t framesToEncode, bool emulateMis
     if ( ! eof )
     {
       inputPtr             = yuvPicture;
-      yuvPicture->cts      = (c.m_TicksPerSecond > 0) ? (ctsOffset + (framesRcvd * c.m_TicksPerSecond * c.m_FrameScale / c.m_FrameRate)) : (ctsOffset + framesRcvd);
+      if( fillFrame )
+      {
+        fillFrame( *yuvPicture, framesRcvd );
+      }
+      yuvPicture->cts     = (c.m_TicksPerSecond > 0) ? (ctsOffset + (framesRcvd * c.m_TicksPerSecond * c.m_FrameScale / c.m_FrameRate)) : (ctsOffset + framesRcvd);
       yuvPicture->ctsValid = true;
 #if VVENC_USE_UNSTABLE_API
       yuvPicture->userData = new uint64_t(framesRcvd);
@@ -1279,7 +1423,11 @@ int testLibCallingOrder()
 int testSDKDefaultBehaviour()
 {
   testfunc( "checkSDKDefaultBehaviourRC", &checkSDKDefaultBehaviourRC, false );
+  testfunc( "checkFgaMaxTempDepth", &checkFgaMaxTempDepth, false );
   testfunc( "checkSDKHdrChromaQpMappingTables", &checkSDKHdrChromaQpMappingTables, false );
+  testfunc( "checkSDKChromaQpMappingLastPointOutOfRange", &checkSDKChromaQpMappingLastPointOutOfRange, true  );
+  testfunc( "checkSDKChromaQpMappingSinglePoint",         &checkSDKChromaQpMappingSinglePoint,         false );
+  testfunc( "checkSDKChromaQpMappingLengthMismatch",      &checkSDKChromaQpMappingLengthMismatch,      true  );
   return 0;
 }
 
@@ -1288,6 +1436,7 @@ int testStringApiInterface()
 {
   testfunc( "checkSDKStringApiDefault", &checkSDKStringApiDefault, false );
   testfunc( "checkSDKStringApiFractionalQP", &checkSDKStringApiFractionalQP, false );
+  testfunc( "checkSDKStringApiPreset", &checkSDKStringApiPreset, false );
   testfunc( "checkSDKStringApiInvalid", &checkSDKStringApiInvalid, true );
   testfunc( "checkSDKStringApiNoValue", &checkSDKStringApiNoValue, false );
 
@@ -1321,12 +1470,54 @@ int checkCuTreeAccessUnits()
   return 0;
 }
 
+// A new shot every 4 pictures, alternating between a luma ramp and a high-contrast checkerboard (8-bit samples), so
+// that every switch is a scene cut.
+static void fillCutEvery4Frames( vvencYUVBuffer& yuv, uint64_t frame )
+{
+  const bool checkerboard = ( frame / 4 ) % 2 == 1;
+  for( int n = 0; n < VVENC_MAX_NUM_COMP; n++ )
+  {
+    const vvencYUVPlane& plane = yuv.planes[ n ];
+    for( int y = 0; y < plane.height; y++ )
+    {
+      for( int x = 0; x < plane.width; x++ )
+      {
+        const int luma = checkerboard ? ( ( ( ( x >> 3 ) + ( y >> 3 ) ) & 1 ) ? 200 : 40 ) : 16 + x * 219 / plane.width;
+        plane.ptr[ y * plane.stride + x ] = static_cast<int16_t>( n == 0 ? luma : 128 );
+      }
+    }
+  }
+}
+
+// The film grain analysis looks at every shot start, and one access unit carries the analyses of all of a GOP's cuts:
+// every parameter set must be kept until the pictures it applies to are written (EncGOP::xFilmGrainParametersAt checks).
+int checkFgaSceneCuts()
+{
+  struct Case { int fga; int numThreads; };
+  for( const Case& t : { Case{ 1, 0 }, Case{ 2, 8 } } )
+  {
+    vvenc_config c;
+    vvenc_config_default( &c );
+    fillEncoderParameters( c, false );
+    c.m_GOPSize    = 32;
+    c.m_fga        = t.fga;
+    c.m_numThreads = t.numThreads;
+    vvenc_init_config_parameter( &c );
+    if( 0 != runEncoder( c, 48, false, &fillCutEvery4Frames ) )
+    {
+      return -1;
+    }
+  }
+  return 0;
+}
+
 int testTimestamps()
 {
   testfunc( "checkTimestampsDefault", &checkTimestampsDefault, false );
   testfunc( "checkTimestampsDefaultInvalid", &checkTimestampsInvalid, true );
   testfunc( "checkDtsDefault", &checkDtsDefault, false );
   testfunc( "checkCuTreeAccessUnits", &checkCuTreeAccessUnits, false );
+  testfunc( "checkFgaSceneCuts", &checkFgaSceneCuts, false );
 
   return 0;
 }

@@ -274,13 +274,14 @@ void subsCore( const T* src0, int src0Stride, const T* src1, int src1Stride, T* 
 #undef SUBS_INC
 }
 
-void removeHighFreq(int16_t* dst, int dstStride, const int16_t* src, int srcStride, int width, int height)
+void removeHighFreq(int16_t* dst, int dstStride, const int16_t* org, int orgStride, const int16_t* src, int srcStride, int width, int height)
 {
 #define REM_HF_INC  \
  src += srcStride; \
+ org += orgStride; \
  dst += dstStride; \
 
-#define REM_HF_OP( ADDR )      dst[ADDR] =             2 * dst[ADDR] - src[ADDR]
+#define REM_HF_OP( ADDR )      dst[ADDR] =             2 * org[ADDR] - src[ADDR]
 
  SIZE_AWARE_PER_EL_OP(REM_HF_OP, REM_HF_INC);
 
@@ -556,6 +557,17 @@ uint64_t sumSquaredErrorCore( const Pel* src0, const ptrdiff_t stride0, const Pe
   return sum;
 }
 
+static void sumSquaredErrorPartsCore( const Pel* src0, const ptrdiff_t stride0, const Pel* src1, const ptrdiff_t stride1, const int lengthX, const int lengthY, const int numX, const int numY, uint32_t sums[][4] )
+{
+  for( int j = 0; j < numY; j++, src0 += lengthY * stride0, src1 += lengthY * stride1 )
+  {
+    for( int i = 0; i < numX; i++ )
+    {
+      sums[j][i] = uint32_t( sumSquaredErrorCore( src0 + i * lengthX, stride0, src1 + i * lengthX, stride1, lengthX, lengthY ) );
+    }
+  }
+}
+
 static uint32_t pictureChecksumCore( const Pel* plane, const ptrdiff_t stride, const int width, const int height, const bool twoBytes )
 {
   uint32_t checksum = 0;
@@ -705,12 +717,57 @@ static uint32_t sumAbsDeviationCore( const Pel* src, const ptrdiff_t stride, con
   return sum;
 }
 
+// One candidate after the other: the prefix sums of lane l start at prefix + l * ( width + 1 ) * height.
+static void geoPrefixSumsCore( const Pel* org, int orgStride, const Pel* const* pred, int predStride, int width, int height, const bool* laneUsed, uint32_t* prefix )
+{
+  for( int lane = 0; lane < GEO_PREFIX_LANES; lane++ )
+  {
+    if( !laneUsed[lane] )
+    {
+      continue;
+    }
+    uint32_t* out = prefix + lane * ( width + 1 ) * height;
+    for( int y = 0; y < height; y++ )
+    {
+      const Pel* o = org + y * orgStride;
+      const Pel* p = pred[lane] + y * predStride;
+      uint32_t sum = 0;
+      *out++ = 0;
+      for( int x = 0; x < width; x++ )
+      {
+        sum += abs( o[x] - p[x] );
+        *out++ = sum;
+      }
+    }
+  }
+}
+
+static void geoRunSadsCore( const uint32_t* prefix, const uint8_t* runStart, const uint8_t* runEnd, int width, int height, const bool* laneUsed, uint32_t* sad )
+{
+  for( int lane = 0; lane < GEO_PREFIX_LANES; lane++, prefix += ( width + 1 ) * height )
+  {
+    if( !laneUsed[lane] )
+    {
+      continue;
+    }
+    const uint32_t* row = prefix;
+    uint32_t sum = 0;
+    for( int y = 0; y < height; y++, row += width + 1 )
+    {
+      sum += row[runEnd[y]] - row[runStart[y]];
+    }
+    sad[lane] = sum;
+  }
+}
+
 PelBufferOps::PelBufferOps()
 {
   addAvg            = addAvgCore<Pel>;
   reco              = recoCore<Pel>;
   copyClip          = copyClipCore<Pel>;
   roundGeo          = roundGeoCore<Pel>;
+  geoPrefixSums     = geoPrefixSumsCore;
+  geoRunSads        = geoRunSadsCore;
 
   addAvg4           = addAvgCore<Pel>;
   addAvg8           = addAvgCore<Pel>;
@@ -757,6 +814,7 @@ PelBufferOps::PelBufferOps()
   HDHighPass = HDHighPassCore;
   HDHighPass2 = HDHighPass2Core;
   sumSquaredError  = sumSquaredErrorCore;
+  sumSquaredErrorParts = sumSquaredErrorPartsCore;
   sum              = sumCore;
   sumAndSumSquares = sumAndSumSquaresCore;
   pictureChecksum  = pictureChecksumCore;
@@ -787,6 +845,10 @@ void PelBufferOps::initPelBufOps( bool enableOpt )
 #  endif
 #endif   // ENABLE_SIMD_OPT_BUFFER
   }
+#if DEBUG_EXTRA_CHECKS
+  // geoRunSads reads the prefix sums in the layout of its own geoPrefixSums
+  CHECK( ( geoPrefixSums == geoPrefixSumsCore ) != ( geoRunSads == geoRunSadsCore ), "geoPrefixSums and geoRunSads of different implementations" );
+#endif
 }
 
 PelBufferOps g_pelBufOP = PelBufferOps();
@@ -1221,17 +1283,23 @@ void AreaBuf<Pel>::weightCiip( const AreaBuf<const Pel>& intra, const int numInt
 template<>
 void AreaBuf<MotionInfo>::fill( const MotionInfo& val )
 {
-  if( width == stride )
-  {
-    std::fill_n( buf, width * height, val );
-  }
-  else
-  {
-    MotionInfo* dst = buf;
+  // Field by field, with the values read once: assigning the whole struct (std::fill_n) makes GCC build the two refIdx
+  // bytes on the stack for every element and read them back as 16 bits, a failed store forward per element.
+  const Mv     mv0  = val.mv[0];
+  const Mv     mv1  = val.mv[1];
+  const int8_t ref0 = val.miRefIdx[0];
+  const int8_t ref1 = val.miRefIdx[1];
 
-    for( int y = 0; y < height; y++, dst += stride )
+  MotionInfo* dst = buf;
+
+  for( int y = 0; y < height; y++, dst += stride )
+  {
+    for( int x = 0; x < width; x++ )
     {
-      std::fill_n( dst, width, val );
+      dst[x].mv[0]       = mv0;
+      dst[x].mv[1]       = mv1;
+      dst[x].miRefIdx[0] = ref0;
+      dst[x].miRefIdx[1] = ref1;
     }
   }
 }

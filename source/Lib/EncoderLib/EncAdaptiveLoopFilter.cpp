@@ -124,6 +124,22 @@ void AlfCovariance::reduceClipCost(const AlfFilterShape& alfShape, int *clip) co
   }
 }
 
+// A clip trial changes one row and column of a matrix whose factor is known. The factor's rows above that row change only in that column, and the forward
+// substitution's values above it not at all, so a trial computes the same numbers as a whole solve, from that row on.
+struct AlfClipSolver
+{
+  explicit AlfClipSolver( const int _size ) : size( _size ) {}
+  bool setBase ( AlfCovariance::TE kE, AlfCovariance::Ty ky );
+  bool trial   ( AlfCovariance::TE kE, AlfCovariance::Ty ky, const int k, alf_float_t* f );
+  void useTrial( const int k );
+  void baseCoeffs( alf_float_t* f );
+
+  const int         size;
+  bool              valid = false;
+  AlfCovariance::TE U, baseU;
+  AlfCovariance::Ty aux, baseAux, baseInv;
+};
+
 alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* clip, alf_float_t *f, bool optimize_clip) const
 {
   const int size = alfShape.numCoeff;
@@ -147,10 +163,26 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
 
   setEyFromClip( clip, kE, ky, size );
 
-  m_gnsSolveByChol( kE, ky, f, size );
+  AlfClipSolver solver( size );
+  // a singular matrix gets a regularised diagonal that stays in kE: from then on each solve is whole
+  // the trials repeat the C solver's arithmetic, so a platform with its own solver keeps whole solves
+  solver.valid = optimize_clip && m_gnsSolveByChol == static_cast<decltype( m_gnsSolveByChol )>( &AlfCovariance::gnsSolveByChol ) && solver.setBase( kE, ky );
+  if( solver.valid )
+  {
+    solver.baseCoeffs( f );
+  }
+  else
+  {
+    m_gnsSolveByChol( kE, ky, f, size );
+  }
   err_best = calculateError( clip, f, size );
 
   int step = optimize_clip ? (numBins+1)/2 : 0;
+
+  // After a win, the trial of that coefficient back by the same step is the factorisation already solved, with the
+  // error the win beat, so it can't win. With a regularised matrix (solver not valid) kE may differ, so it runs.
+  int solvedK   = -1;
+  int solvedInc = 0;
 
   while( step > 0 )
   {
@@ -160,7 +192,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
 
     for( int k = 0; k < size-1; ++k )
     {
-      if( clip[k] - step >= clip_max[k] )
+      if( clip[k] - step >= clip_max[k] && !( solver.valid && k == solvedK && solvedInc == -step ) )
       {
         clip[k] -= step;
         ky[k] = y[clip[k]][k];
@@ -170,7 +202,11 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
           kE[l][k] = E[clip[l]][clip[k]][l][k];
         }
 
-        m_gnsSolveByChol( kE, ky, f, size );
+        if( !solver.valid || !solver.trial( kE, ky, k, f ) )
+        {
+          solver.valid = false;
+          m_gnsSolveByChol( kE, ky, f, size );
+        }
         err_last = calculateError( clip, f, size );
 
         if( err_last < err_min )
@@ -181,7 +217,7 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
         }
         clip[k] += step;
       }
-      if( clip[k] + step < numBins )
+      if( clip[k] + step < numBins && !( solver.valid && k == solvedK && solvedInc == step ) )
       {
         clip[k] += step;
         ky[k] = y[clip[k]][k];
@@ -191,7 +227,11 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
           kE[l][k] = E[clip[l]][clip[k]][l][k];
         }
 
-        m_gnsSolveByChol( kE, ky, f, size );
+        if( !solver.valid || !solver.trial( kE, ky, k, f ) )
+        {
+          solver.valid = false;
+          m_gnsSolveByChol( kE, ky, f, size );
+        }
         err_last = calculateError( clip, f, size );
 
         if( err_last < err_min )
@@ -213,6 +253,8 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
 
     if( idx_min >= 0 )
     {
+      solvedK   = idx_min;
+      solvedInc = -inc_min;
       err_best = err_min;
       clip[idx_min] += inc_min;
       ky[idx_min] = y[clip[idx_min]][idx_min];
@@ -220,6 +262,14 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
       {
         kE[idx_min][l] = E[clip[idx_min]][clip[l]][idx_min][l];
         kE[l][idx_min] = E[clip[l]][clip[idx_min]][l][idx_min];
+      }
+      if( solver.valid )
+      {
+        solver.valid = solver.trial( kE, ky, idx_min, nullptr );
+        if( solver.valid )
+        {
+          solver.useTrial( idx_min );
+        }
       }
     }
     else
@@ -254,7 +304,14 @@ alf_float_t AlfCovariance::optimizeFilter(const AlfFilterShape& alfShape, int* c
       reduceClipCost(alfShape, clip);
 
       // update f with best solution
-      m_gnsSolveByChol( kE, ky, f, size );
+      if( solver.valid )
+      {
+        solver.baseCoeffs( f );
+      }
+      else
+      {
+        m_gnsSolveByChol( kE, ky, f, size );
+      }
     }
   }
 
@@ -882,82 +939,111 @@ alf_float_t AlfCovariance::calculateError( const int *clip ) const
 #define REG              alf_float_t( 0.0001    )
 #define REG_SQR          alf_float_t( 0.0000001 )
 
-//Find filter coeff related
+// A clip trial (AlfClipSolver) must give the same numbers as a whole solve, bit for bit. Both use the same functions,
+// but a compiler that fuses multiply-adds (FP contraction: Apple clang and GCC by default on Arm) may fuse them
+// differently where they are inlined, so the solver functions below are compiled without contraction. clang marks each
+// operation, which survives inlining; GCC decides in the function the code ends up in, so these stay out of line there.
+// MSVC does not contract by default. Only the functions with multiply-adds need it.
+#if defined( __clang__ )
+#define ALF_SOLVER_FUNC
+#define ALF_SOLVER_NO_CONTRACT _Pragma( "clang fp contract(off)" )
+#elif defined( __GNUC__ ) && defined( __FP_FAST_FMAF )   // without hardware FMA nothing is fused: keep the code as is
+#define ALF_SOLVER_FUNC        __attribute__( ( noinline, optimize( "fp-contract=off" ) ) )
+#define ALF_SOLVER_NO_CONTRACT
+#else
+#define ALF_SOLVER_FUNC
+#define ALF_SOLVER_NO_CONTRACT
+#endif
+
+// The Cholesky factor U ( U' * U = inp ) from row k on, for a matrix of which only row and column k changed since rows
+// 0..k-1 of U were computed (k = 0: the whole factor). Those rows then change only in column k, computed from inv[i] =
+// 1 / U[i][i]. Returns false for a singular matrix (a diagonal <= REG_SQR), with the rows from the failing one on
+// unfinished. The lower triangle isn't written: the substitutions read only the upper one.
+// A row's columns don't depend on each other. Updating all of them for each m does the same operations in the same
+// order for every column as one column at a time (so gives the same values), but in one loop over contiguous U[m][j]
+// that the compiler can vectorize.
 template<int NumEq>
-static int gnsCholeskyDec( AlfCovariance::TE inpMatr, AlfCovariance::TE outMatr )
+ALF_SOLVER_FUNC static bool gnsCholeskyRows( AlfCovariance::TE inp, AlfCovariance::TE U, const int k, const alf_float_t* inv )
 {
+  ALF_SOLVER_NO_CONTRACT
   static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
 
-  for( int i = 0; i < NumEq; i++ )
+  for( int i = 0; i < k; i++ )
   {
-    alf_float_t invDiag = 0.0f;
-
-    for( int j = i; j < NumEq; j++ )
+    alf_float_t scale = inp[i][k];
+    for( int m = i - 1; m >= 0; m-- )
     {
-      /* Compute the scaling factor */
-      alf_float_t scale = inpMatr[i][j];
-      if( i > 0 )
-      {
-        for( int k = i - 1; k >= 0; k-- )
-        {
-          scale -= outMatr[k][j] * outMatr[k][i];
-        }
-      }
+      scale -= U[m][k] * U[m][i];
+    }
+    U[i][k] = scale * inv[i];
+  }
+  for( int i = k; i < NumEq; i++ )
+  {
+    // the diagonal first, so a singular matrix stops before the row's other columns are computed
+    alf_float_t diag = inp[i][i];
+    for( int m = i - 1; m >= 0; m-- )
+    {
+      diag -= U[m][i] * U[m][i];
+    }
+    if( diag <= REG_SQR )
+    {
+      return false;
+    }
+    const alf_float_t invDiag = alf_float_t( 1.0 ) / ( U[i][i] = sqrt( diag ) );
 
-      /* Compute i'th row of outMatr */
-      if( i == j )
+    alf_float_t scale[NumEq];
+    for( int j = i + 1; j < NumEq; j++ )
+    {
+      scale[j] = inp[i][j];
+    }
+    for( int m = i - 1; m >= 0; m-- )
+    {
+      const alf_float_t uMi = U[m][i];
+      for( int j = i + 1; j < NumEq; j++ )
       {
-        if( scale <= REG_SQR ) // if(scale <= 0 )  /* If inpMatr is singular */
-        {
-          return 0;
-        }
-        else
-        {
-          /* Normal operation */
-          invDiag = alf_float_t( 1.0 ) / ( outMatr[i][i] = sqrt( scale ) );
-        }
-      }
-      else
-      {
-        outMatr[i][j] = scale * invDiag; /* Upper triangular part          */
-        outMatr[j][i] = alf_float_t( 0.0 );             /* Lower triangular part set to 0 */
+        scale[j] -= U[m][j] * uMi;
       }
     }
+    for( int j = i + 1; j < NumEq; j++ )
+    {
+      U[i][j] = scale[j] * invDiag;
+    }
   }
-  return 1; /* Signal that Cholesky factorization is successfully performed */
+  return true;
 }
 
+// Solves U' * aux = rhs from row k on (aux[0..k-1] are known). aux[i] needs the sum of aux[j] * U[j][i] over j < i, added
+// from 0 in ascending j; adding each known aux[j]'s terms to all later sums at once keeps that order for every i (the
+// same values) with independent chains.
 template<int NumEq>
-static void gnsTransposeBacksubstitution( AlfCovariance::TE U, alf_float_t* rhs, alf_float_t* x )
+ALF_SOLVER_FUNC static void gnsTransposeBacksubstitution( AlfCovariance::TE U, alf_float_t* rhs, alf_float_t* aux, const int k )
 {
+  ALF_SOLVER_NO_CONTRACT
   static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
 
-#if __GNUC__ == 7
-  _Pragma( "GCC diagnostic push" );
-  _Pragma( "GCC diagnostic ignored \"-Wmaybe-uninitialized\"" );
-#endif
-  /* Backsubstitution starts */
-  x[0] = rhs[0] / U[0][0];               /* First row of U'                   */
-  for( int i = 1; i < NumEq; i++ )
-  {         /* For the rows 1..order-1           */
-
-    alf_float_t sum = 0; //Holds backsubstitution from already handled rows
-
-    for( int j = 0; j < i; j++ ) /* Backsubst already solved unknowns */
-    {
-      sum += x[j] * U[j][i];
-    }
-
-    x[i] = ( rhs[i] - sum ) / U[i][i];       /* i'th component of solution vect.  */
+  alf_float_t sum[NumEq];
+  for( int i = k; i < NumEq; i++ )
+  {
+    sum[i] = 0;
   }
-#if __GNUC__ == 7
-  _Pragma( "GCC diagnostic pop" );
-#endif
+  for( int j = 0; j < NumEq; j++ )
+  {
+    if( j >= k )
+    {
+      aux[j] = ( rhs[j] - sum[j] ) / U[j][j];
+    }
+    const alf_float_t auxJ = aux[j];
+    for( int i = std::max( j + 1, k ); i < NumEq; i++ )
+    {
+      sum[i] += auxJ * U[j][i];
+    }
+  }
 }
 
 template<int NumEq>
-static void gnsBacksubstitution( AlfCovariance::TE R, alf_float_t* z, alf_float_t* A )
+ALF_SOLVER_FUNC static void gnsBacksubstitution( AlfCovariance::TE R, alf_float_t* z, alf_float_t* A )
 {
+  ALF_SOLVER_NO_CONTRACT
   static_assert( NumEq == 7 || NumEq == 13, "Unsupported ALF Cholesky order" );
 
   const int size = NumEq - 1;
@@ -973,6 +1059,86 @@ static void gnsBacksubstitution( AlfCovariance::TE R, alf_float_t* z, alf_float_
     }
 
     A[i] = ( z[i] - sum ) / R[i][i];
+  }
+}
+
+template<int NumEq>
+static bool clipTrial( AlfClipSolver& s, AlfCovariance::TE inp, alf_float_t* rhs, const int k, alf_float_t* f )
+{
+  std::memcpy( s.U, s.baseU, k * sizeof( s.U[0] ) );
+  if( !gnsCholeskyRows<NumEq>( inp, s.U, k, s.baseInv ) )
+  {
+    return false;
+  }
+  std::memcpy( s.aux, s.baseAux, k * sizeof( alf_float_t ) );
+  gnsTransposeBacksubstitution<NumEq>( s.U, rhs, s.aux, k );
+  if( f )
+  {
+    gnsBacksubstitution<NumEq>( s.U, s.aux, f );
+  }
+  return true;
+}
+
+bool AlfClipSolver::setBase( AlfCovariance::TE kE, AlfCovariance::Ty ky )
+{
+  const int ok = size == 13 ? gnsCholeskyRows<13>( kE, baseU, 0, nullptr ) : gnsCholeskyRows<7>( kE, baseU, 0, nullptr );
+  if( !ok )
+  {
+    return false;
+  }
+  if( size == 13 )
+  {
+    gnsTransposeBacksubstitution<13>( baseU, ky, baseAux, 0 );
+  }
+  else
+  {
+    gnsTransposeBacksubstitution<7>( baseU, ky, baseAux, 0 );
+  }
+  for( int i = 0; i < size; i++ )
+  {
+    baseInv[i] = alf_float_t( 1.0 ) / baseU[i][i];
+  }
+  return true;
+}
+
+bool AlfClipSolver::trial( AlfCovariance::TE kE, AlfCovariance::Ty ky, const int k, alf_float_t* f )
+{
+  const bool ok = size == 13 ? clipTrial<13>( *this, kE, ky, k, f ) : clipTrial<7>( *this, kE, ky, k, f );
+#if DEBUG_EXTRA_CHECKS
+  if( ok && f )
+  {
+    // optimizeFilter takes the trial's coefficients for those of a whole solve
+    AlfCovariance::TE e;
+    AlfCovariance::Ty y;
+    alf_float_t       g[MAX_NUM_ALF_LUMA_COEFF];
+    std::memcpy( e, kE, sizeof( e ) );
+    std::memcpy( y, ky, sizeof( y ) );
+    AlfCovariance::gnsSolveByChol( e, y, g, size );
+    CHECK( std::memcmp( f, g, size * sizeof( alf_float_t ) ), "an ALF clip trial differs from the whole solve" );
+  }
+#endif
+  return ok;
+}
+
+void AlfClipSolver::useTrial( const int k )
+{
+  std::memcpy( baseU, U, sizeof( U ) );
+  std::memcpy( baseAux, aux, size * sizeof( alf_float_t ) );
+  for( int i = k; i < size; i++ )
+  {
+    baseInv[i] = alf_float_t( 1.0 ) / baseU[i][i];
+  }
+}
+
+void AlfClipSolver::baseCoeffs( alf_float_t* f )
+{
+  if( size == 13 )
+  {
+    gnsBacksubstitution<13>( baseU, baseAux, f );
+  }
+  else
+  {
+    gnsBacksubstitution<7>( baseU, baseAux, f );
   }
 }
 
@@ -998,12 +1164,12 @@ static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
                 /* The equation to be solved is LHSx = rhs */
 
                 /* Compute upper triangular U such that U'*U = LHS */
-  if( gnsCholeskyDec<NumEq>( LHS, U ) ) /* If Cholesky decomposition has been successful */
+  if( gnsCholeskyRows<NumEq>( LHS, U, 0, nullptr ) ) /* If Cholesky decomposition has been successful */
   {
     /* Now, the equation is  U'*U*x = rhs, where U is upper triangular
     * Solve U'*aux = rhs for aux
     */
-    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux );
+    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux, 0 );
 
     /* The equation is now U*x = aux, solve it for x (new motion coefficients) */
     gnsBacksubstitution<NumEq>( U, aux, x );
@@ -1020,7 +1186,7 @@ static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
     }
 
     /* Compute upper triangular U such that U'*U = regularized LHS */
-    res = gnsCholeskyDec<NumEq>( LHS, U );
+    res = gnsCholeskyRows<NumEq>( LHS, U, 0, nullptr );
 
     if( !res )
     {
@@ -1029,7 +1195,7 @@ static int solveByChol( AlfCovariance::TE LHS, alf_float_t* rhs, alf_float_t*x )
     }
 
     /* Solve  U'*aux = rhs for aux */
-    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux );
+    gnsTransposeBacksubstitution<NumEq>( U, rhs, aux, 0 );
 
     /* Solve U*x = aux for x */
     gnsBacksubstitution<NumEq>( U, aux, x );
@@ -1100,7 +1266,9 @@ EncAdaptiveLoopFilter::EncAdaptiveLoopFilter( bool enableOpt )
 
   m_getPreBlkStatsAccum = getPreBlkStatsAccum;
   m_getPreBlkStatsWeightedAccum = getPreBlkStatsWeightedAccum;
+  m_getLinBlkInputs = getLinBlkInputs<false>;
   m_getPreBlkStatsAccumEqualBins = getPreBlkStatsAccumEqualBins;
+  m_getBlkCovarianceCcAlf = nullptr;
 
   if( enableOpt )
   {
@@ -3260,7 +3428,12 @@ void EncAdaptiveLoopFilter::getFrameStat( AlfCovariance* frameCov, AlfCovariance
       {
         for( int classIdx = 0; classIdx < numClasses; classIdx++ )
         {
-          frameCov[classIdx] += ctbCov[ctuIdx][classIdx];
+          // a class without samples in this ASU holds only zeros (all0), so adding it changes nothing: skip its up to
+          // 4x4 bin pairs of 13x13 sums. Often most luma classes of an ASU are empty.
+          if( !ctbCov[ctuIdx][classIdx].all0 )
+          {
+            frameCov[classIdx] += ctbCov[ctuIdx][classIdx];
+          }
         }
       }
     }
@@ -3498,7 +3671,8 @@ static void getPreBlkStatsWeightedAccum( AlfCovariance& alfCovariance, const Alf
 
 void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const AlfFilterShape& shape, AlfClassifier* classifier, Pel* org, const int orgStride, Pel* rec, const int recStride, const CompArea& areaDst, const ChannelType channel, int vbCTUHeight, int vbPos)
 {
-  const int numBins = ( isLuma( channel ) ? m_encCfg->m_useNonLinearAlfLuma : m_encCfg->m_useNonLinearAlfChroma ) ? AlfNumClippingValues : 1;
+  const bool linear  = isLuma( channel ) ? !m_encCfg->m_useNonLinearAlfLuma : !m_encCfg->m_useNonLinearAlfChroma;
+  const int  numBins = linear ? 1 : AlfNumClippingValues;
 
   int transposeIdx = 0;
   int classIdx = 0;
@@ -3532,6 +3706,8 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
         clipBotRow[ii] = -clipTopRow[ii]; // symmetric
       }
     }
+    // no row of the group clipped at a virtual boundary (clipTopRow is -clipBotRow): each block's inputs in one call
+    const bool unclipped = std::all_of( clipBotRow, clipBotRow + 4, [&]( int clip ) { return clip == maxFilterSamples; } );
 
     for( int j = 0; j < areaDst.width; j += 4 )
     {
@@ -3548,57 +3724,63 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
       }
 
       Pel yLocal[4][4];
-      for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
-      {
-        yLocal[ii][jj] = org[j + jj + ii * orgStride] - rec[j + jj + ii * recStride];
-      }
-
-
       Pel ELocal[MaxAlfNumClippingValues * ( MAX_NUM_ALF_LUMA_COEFF << 4 )];
 
-      if( isLuma( channel ) ? !m_encCfg->m_useNonLinearAlfLuma : !m_encCfg->m_useNonLinearAlfChroma )
+      if( linear && unclipped )
       {
-        if( useSimd )
-        {
-          for( int ii = 0; ii < 4; ii++ )
-          {
-            if( clipBotRow[ii] == 4 )
-              calcLinCovariance4<false, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
-            else
-              calcLinCovariance4<true, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
-          }
-        }
-        else
-        {
-          for( int ii = 0; ii < 4; ii++ )
-          {
-            if( clipBotRow[ii] == 4 )
-              calcLinCovariance4<false, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
-            else
-              calcLinCovariance4<true, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
-          }
-        }
+        m_getLinBlkInputs( ELocal, yLocal, org + j, orgStride, rec + j, recStride, halfFilterLength, transposeIdx );
       }
       else
       {
-        if( useSimd )
+        for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
         {
-          for( int ii = 0; ii < 4; ii++ )
+          yLocal[ii][jj] = org[j + jj + ii * orgStride] - rec[j + jj + ii * recStride];
+        }
+
+        if( linear )
+        {
+          if( useSimd )
           {
-            if( clipBotRow[ii] == 4 )
-              calcCovariance4<false, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
-            else
-              calcCovariance4<true, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
+            for( int ii = 0; ii < 4; ii++ )
+            {
+              if( clipBotRow[ii] == 4 )
+                calcLinCovariance4<false, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
+              else
+                calcLinCovariance4<true, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
+            }
+          }
+          else
+          {
+            for( int ii = 0; ii < 4; ii++ )
+            {
+              if( clipBotRow[ii] == 4 )
+                calcLinCovariance4<false, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
+              else
+                calcLinCovariance4<true, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, clipTopRow[ii], clipBotRow[ii] );
+            }
           }
         }
         else
         {
-          for( int ii = 0; ii < 4; ii++ )
+          if( useSimd )
           {
-            if( clipBotRow[ii] == 4 )
-              calcCovariance4<false, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
-            else
-              calcCovariance4<true, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
+            for( int ii = 0; ii < 4; ii++ )
+            {
+              if( clipBotRow[ii] == 4 )
+                calcCovariance4<false, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
+              else
+                calcCovariance4<true, true>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
+            }
+          }
+          else
+          {
+            for( int ii = 0; ii < 4; ii++ )
+            {
+              if( clipBotRow[ii] == 4 )
+                calcCovariance4<false, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
+              else
+                calcCovariance4<true, false>( ELocal + ( ii << 2 ), rec + j + ii * recStride, recStride, halfFilterLength, transposeIdx, channel, clipTopRow[ii], clipBotRow[ii] );
+            }
           }
         }
       }
@@ -3608,13 +3790,40 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
       // bins are left (two or three equal neighbours); with three distinct bins the run bookkeeping costs more than the
       // dot products it saves, so those blocks keep the full kernel.
       static_assert( AlfNumClippingValues == 4, "equalBinsMask has one bit per neighbouring pair of 4 bins" );
-      const bool checkEqualBins  = numBins == AlfNumClippingValues && m_getPreBlkStatsAccumEqualBins;
+      const bool checkEqualBins  = numBins == AlfNumClippingValues;
       const int  equalBinsMask   = checkEqualBins ? getEqualBinsMask( ELocal, shape.numCoeff ) : 0;
       const int  numEqualPairs   = ( equalBinsMask & 1 ) + ( ( equalBinsMask >> 1 ) & 1 ) + ( ( equalBinsMask >> 2 ) & 1 );
       const int  numDistinctBins = AlfNumClippingValues - numEqualPairs;
       if( numDistinctBins <= 2 )
       {
         m_getPreBlkStatsAccumEqualBins( alfCovariance[classIdx], shape, ELocal, yLocal, equalBinsMask );
+#if DEBUG_EXTRA_CHECKS
+        // the equal-bin kernel adds what getPreBlkStatsAccum does; checked on every 64th block of a thread (a check
+        // accumulates two whole covariances)
+        static thread_local unsigned numBlocks = 0;
+        if( ( numBlocks++ & 63 ) == 0 )
+        {
+          AlfCovariance runs, full;
+          runs.create( shape.numCoeff, numBins );
+          full.create( shape.numCoeff, numBins );
+          runs.reset();
+          full.reset();
+          m_getPreBlkStatsAccumEqualBins( runs, shape, ELocal, yLocal, equalBinsMask );
+          m_getPreBlkStatsAccum( full, shape, ELocal, yLocal, numBins );
+          bool same = runs.pixAcc == full.pixAcc;
+          for( int b0 = 0; b0 < numBins; b0++ )
+          {
+            same = same && !std::memcmp( runs.y[b0], full.y[b0], sizeof( AlfCovariance::Ty ) );
+            for( int b1 = 0; b1 < numBins; b1++ )
+            {
+              same = same && !std::memcmp( runs.E[b0][b1], full.E[b0][b1], sizeof( AlfCovariance::TE ) );
+            }
+          }
+          runs.destroy();
+          full.destroy();
+          CHECK( !same, "the equal-bin ALF statistics differ from getPreBlkStatsAccum's" );
+        }
+#endif
       }
       else
       {
@@ -3630,7 +3839,7 @@ void EncAdaptiveLoopFilter::getPreBlkStats(AlfCovariance* alfCovariance, const A
 
   int numClasses = classifier ? MAX_NUM_ALF_CLASSES : 1;
 
-  if( ( isLuma( channel ) ? !m_encCfg->m_useNonLinearAlfLuma : !m_encCfg->m_useNonLinearAlfChroma ) )
+  if( linear )
   {
     for( classIdx = 0; classIdx < numClasses; classIdx++ )
     {
@@ -4063,6 +4272,23 @@ template void EncAdaptiveLoopFilter::calcLinCovariance4<true,  false>( Pel* ELoc
 template void EncAdaptiveLoopFilter::calcLinCovariance4<false, false>( Pel* ELocal, const Pel* rec, const int stride, const int halfFilterLength, const int transposeIdx, int clipTopRow, int clipBotRow );
 template void EncAdaptiveLoopFilter::calcLinCovariance4<true,  true> ( Pel* ELocal, const Pel* rec, const int stride, const int halfFilterLength, const int transposeIdx, int clipTopRow, int clipBotRow );
 template void EncAdaptiveLoopFilter::calcLinCovariance4<false, true> ( Pel* ELocal, const Pel* rec, const int stride, const int halfFilterLength, const int transposeIdx, int clipTopRow, int clipBotRow );
+
+template<bool simd>
+void EncAdaptiveLoopFilter::getLinBlkInputs( Pel* ELocal, Pel yLocal[4][4], const Pel* org, const int orgStride, const Pel* rec, const int recStride,
+                                             const int halfFilterLength, const int transposeIdx )
+{
+  for( int ii = 0; ii < 4; ii++ )
+  {
+    for( int jj = 0; jj < 4; jj++ )
+    {
+      yLocal[ii][jj] = org[jj + ii * orgStride] - rec[jj + ii * recStride];
+    }
+    calcLinCovariance4<false, simd>( ELocal + ( ii << 2 ), rec + ii * recStride, recStride, halfFilterLength, transposeIdx, -4, 4 );
+  }
+}
+
+template void EncAdaptiveLoopFilter::getLinBlkInputs<false>( Pel* ELocal, Pel yLocal[4][4], const Pel* org, const int orgStride, const Pel* rec, const int recStride, const int halfFilterLength, const int transposeIdx );
+template void EncAdaptiveLoopFilter::getLinBlkInputs<true> ( Pel* ELocal, Pel yLocal[4][4], const Pel* org, const int orgStride, const Pel* rec, const int recStride, const int halfFilterLength, const int transposeIdx );
 
 template<bool clipToBdry, bool simd>
 void EncAdaptiveLoopFilter::calcCovariance4( Pel* ELocal, const Pel *rec_, const int stride, const int halfFilterLength, const int transposeIdx, ChannelType channel, int clipTopRow, int clipBotRow )
@@ -4723,6 +4949,78 @@ void  EncAdaptiveLoopFilter::selectFilterForCTU( CodingStructure& cs, CABACWrite
   }
 }
 
+// Luma distortion of ASU asuIdx when filtered with filter set filterSetIdx: its unfiltered distortion plus each class's
+// change, classes in order. A fixed set (filterSetIdx < NUM_FIXED_FILTER_SETS) takes its filters from the fixed table,
+// any other set from setCoeff / setClipp (MAX_NUM_ALF_CLASSES x MAX_NUM_ALF_LUMA_COEFF).
+double EncAdaptiveLoopFilter::getCtbLumaSetDistortion( const int asuIdx, const int filterSetIdx, const short* setCoeff, const short* setClipp, const bool doClip, const double invFactor ) const
+{
+  double dist = m_ctbDistortionUnfilter[COMP_Y][asuIdx];
+  int    filterCoeff[MAX_NUM_ALF_LUMA_COEFF];
+  int    filterClipp[MAX_NUM_ALF_LUMA_COEFF];
+
+  for( int classIdx = 0; classIdx < MAX_NUM_ALF_CLASSES; classIdx++ )
+  {
+    const AlfCovariance& cov = m_alfCovariance[COMP_Y][asuIdx][classIdx];
+    if( cov.all0 )
+    {
+      continue;
+    }
+    const int* coeff = filterCoeff;
+    const int* clipp = filterClipp;
+    if( filterSetIdx < NUM_FIXED_FILTER_SETS )
+    {
+      coeff = m_fixedFilterSetCoeff[m_classToFilterMapping[filterSetIdx][classIdx]];
+      clipp = m_clipDefaultEnc;
+    }
+    else
+    {
+      for( int i = 0; i < MAX_NUM_ALF_LUMA_COEFF; i++ )
+      {
+        filterCoeff[i] = setCoeff[classIdx * MAX_NUM_ALF_LUMA_COEFF + i];
+        filterClipp[i] = setClipp[classIdx * MAX_NUM_ALF_LUMA_COEFF + i];
+      }
+    }
+    dist += doClip ? cov.calcErrorForCoeffs<true >( clipp, coeff, MAX_NUM_ALF_LUMA_COEFF, invFactor )
+                   : cov.calcErrorForCoeffs<false>( clipp, coeff, MAX_NUM_ALF_LUMA_COEFF, invFactor );
+  }
+  return dist;
+}
+
+// alfEncoderCtb tries every filter set on every ASU in each of its decision passes (with or without a new filter, each
+// number of APS sets, a re-derived new filter), but the fixed and APS sets stay the same in all passes. Their
+// distortions go into m_ctbSetDist once, and the passes look them up.
+void EncAdaptiveLoopFilter::deriveCtbSetDistortions( const int numAsus, const int numApsSets, const bool doClip, const double invFactor )
+{
+  if( m_ctbSetDist.size() < size_t( numAsus * CTB_SET_DIST_STRIDE ) )
+  {
+    m_ctbSetDist.resize( numAsus * CTB_SET_DIST_STRIDE );   // once per picture encoder: the ASU count is fixed
+  }
+  for( int asuIdx = 0; asuIdx < numAsus; asuIdx++ )
+  {
+    double* setDist = &m_ctbSetDist[asuIdx * CTB_SET_DIST_STRIDE];
+    for( int filterSetIdx = 0; filterSetIdx < NUM_FIXED_FILTER_SETS; filterSetIdx++ )
+    {
+      setDist[filterSetIdx] = getCtbLumaSetDistortion( asuIdx, filterSetIdx, nullptr, nullptr, doClip, invFactor );
+    }
+    for( int apsIdx = 0; apsIdx < numApsSets; apsIdx++ )
+    {
+      setDist[NUM_FIXED_FILTER_SETS + apsIdx] = getCtbLumaSetDistortion( asuIdx, NUM_FIXED_FILTER_SETS + apsIdx, m_coeffApsLuma[apsIdx],
+                                                                         m_clippApsLuma[apsIdx], doClip, invFactor );
+    }
+  }
+}
+
+// The new filter set (m_coeffFinal / m_clippFinal) changes only when alfEncoderCtb reconstructs it, so its distortions
+// are computed again only then.
+void EncAdaptiveLoopFilter::deriveCtbNewFilterDistortions( const int numAsus, const bool doClip, const double invFactor )
+{
+  for( int asuIdx = 0; asuIdx < numAsus; asuIdx++ )
+  {
+    m_ctbSetDist[asuIdx * CTB_SET_DIST_STRIDE + CTB_NEW_FILTER_DIST_COL] =
+      getCtbLumaSetDistortion( asuIdx, NUM_FIXED_FILTER_SETS, m_coeffFinal, m_clippFinal, doClip, invFactor );
+  }
+}
+
 void  EncAdaptiveLoopFilter::alfEncoderCtb( CodingStructure& cs, AlfParam& alfParamNewFilters, const double lambdaChromaWeight, const int numAsus, const int numCtus )
 {
   PROFILER_SCOPE_AND_STAGE( 0, _TPROF, P_ALF_ENC_CTB );
@@ -4755,6 +5053,8 @@ void  EncAdaptiveLoopFilter::alfEncoderCtb( CodingStructure& cs, AlfParam& alfPa
   std::vector<int> bestApsIds;
   double costMin = MAX_DOUBLE;
   reconstructCoeffAPSs(cs, true, false, true);
+  deriveCtbSetDistortions( numAsus, std::min<int>( (int)apsIds.size(), ALF_CTB_MAX_NUM_APS - 1 ), doClip, invFactor );
+  bool newFilterDistStale = true;   // m_coeffFinal changed since its distortions were computed
 
   DTRACE( g_trace_ctx, D_MISC, "POC=%d\n", cs.slice->poc );
 
@@ -4773,6 +5073,7 @@ void  EncAdaptiveLoopFilter::alfEncoderCtb( CodingStructure& cs, AlfParam& alfPa
       {
         bitsNewFilter = m_bitsNewFilter[CH_L];
         reconstructCoeff(alfParamNewFilters, CH_L, true, true);
+        newFilterDistStale = true;
       }
     }
     int numIter = useNewFilter ? 2 : 1;
@@ -4871,6 +5172,7 @@ void  EncAdaptiveLoopFilter::alfEncoderCtb( CodingStructure& cs, AlfParam& alfPa
             DTRACE( g_trace_ctx, D_MISC, ", use it\n" );
 
             reconstructCoeff(m_alfParamTemp, CH_L, true, true);
+            newFilterDistStale = true;
             bitsNewFilter = bitsNewFilterTempLuma;
           }
           else //no blocks using new filter, skip
@@ -4878,6 +5180,12 @@ void  EncAdaptiveLoopFilter::alfEncoderCtb( CodingStructure& cs, AlfParam& alfPa
             continue;
           }
         }// if iter > 0
+
+        if( useNewFilter && newFilterDistStale )
+        {
+          deriveCtbNewFilterDistortions( numAsus, doClip, invFactor );
+          newFilterDistStale = false;
+        }
 
         m_CABACEstimator->getCtx() = ctxStart;
         for( int asuIdx = 0; asuIdx < numAsus; asuIdx++ )
@@ -4903,53 +5211,17 @@ void  EncAdaptiveLoopFilter::alfEncoderCtb( CodingStructure& cs, AlfParam& alfPa
             double rateOn = xCodeAlfAsuEnabledFlag( cs, ctbIdx, COMP_Y, m_CABACEstimator, ctuLambda );
             alfCtbFilterSetIndex[ctbIdx] = filterSetIdx;
             rateOn += xCodeAlfAsuLumaFilterIdx( cs, asuIdx, ctbIdx, m_CABACEstimator, ctuLambda );
-            //distortion
-            double dist = distUnfilterCtb;
-
-            for (int classIdx = 0; classIdx < MAX_NUM_ALF_CLASSES; classIdx++)
+            //distortion, from the table: with a new filter, set 16 is the new filter and APS set k moves to 17 + k
+            int distCol = filterSetIdx;
+            if( useNewFilter && filterSetIdx == NUM_FIXED_FILTER_SETS )
             {
-              if (filterSetIdx < NUM_FIXED_FILTER_SETS)
-              {
-                // fixed filter set
-                int filterIdx = m_classToFilterMapping[filterSetIdx][classIdx];
-
-                if( !m_alfCovariance[COMP_Y][asuIdx][classIdx].all0 )
-                  dist += doClip ? m_alfCovariance[COMP_Y][asuIdx][classIdx].calcErrorForCoeffs<true >(m_clipDefaultEnc, m_fixedFilterSetCoeff[filterIdx], MAX_NUM_ALF_LUMA_COEFF, invFactor)
-                                 : m_alfCovariance[COMP_Y][asuIdx][classIdx].calcErrorForCoeffs<false>(m_clipDefaultEnc, m_fixedFilterSetCoeff[filterIdx], MAX_NUM_ALF_LUMA_COEFF, invFactor);
-              }
-              else
-              {
-                short *pCoeff;
-                short *pClipp;
-                if (useNewFilter && filterSetIdx == NUM_FIXED_FILTER_SETS)
-                {
-                  // New filter, no APS
-                  pCoeff = m_coeffFinal;
-                  pClipp = m_clippFinal;
-                }
-                else if (useNewFilter)
-                {
-                  // New filter after APS
-                  pCoeff = m_coeffApsLuma[filterSetIdx - 1 - NUM_FIXED_FILTER_SETS];
-                  pClipp = m_clippApsLuma[filterSetIdx - 1 - NUM_FIXED_FILTER_SETS];
-                }
-                else
-                {
-                  // filter from APS
-                  pCoeff = m_coeffApsLuma[filterSetIdx - NUM_FIXED_FILTER_SETS];
-                  pClipp = m_clippApsLuma[filterSetIdx - NUM_FIXED_FILTER_SETS];
-                }
-                for (int i = 0; i < MAX_NUM_ALF_LUMA_COEFF; i++)
-                {
-                  m_filterTmp[i] = pCoeff[classIdx * MAX_NUM_ALF_LUMA_COEFF + i];
-                  m_clipTmp[i]   = pClipp[classIdx * MAX_NUM_ALF_LUMA_COEFF + i];
-                }
-
-                if( !m_alfCovariance[COMP_Y][asuIdx][classIdx].all0 )
-                  dist += doClip ? m_alfCovariance[COMP_Y][asuIdx][classIdx].calcErrorForCoeffs<true >(m_clipTmp, m_filterTmp, MAX_NUM_ALF_LUMA_COEFF, invFactor)
-                                 : m_alfCovariance[COMP_Y][asuIdx][classIdx].calcErrorForCoeffs<false>(m_clipTmp, m_filterTmp, MAX_NUM_ALF_LUMA_COEFF, invFactor);
-              }
-            } //for(classIdx)
+              distCol = CTB_NEW_FILTER_DIST_COL;
+            }
+            else if( useNewFilter && filterSetIdx > NUM_FIXED_FILTER_SETS )
+            {
+              distCol = filterSetIdx - 1;
+            }
+            const double dist = m_ctbSetDist[asuIdx * CTB_SET_DIST_STRIDE + distCol];
             //cost
             const double costOnTmp = dist + rateOn;
 #if ENABLE_TRACING
@@ -6115,12 +6387,15 @@ void EncAdaptiveLoopFilter::deriveCcAlfFilter( CodingStructure& cs, ComponentID 
   }
 }
 
-void EncAdaptiveLoopFilter::deriveStatsForCcAlfFilteringCTU( CodingStructure& cs, const int compIdx, const int ctuRsAddr, PelStorage& alfTempCtuBuf )
+void EncAdaptiveLoopFilter::deriveStatsForCcAlfFilteringCTU( CodingStructure& cs, const int ctuRsAddr, PelStorage& alfTempCtuBuf )
 {
   const int filterIdx = 0;
- 
+  AlfCovariance& covarianceCb = m_alfCovarianceCcAlf[COMP_Cb - 1][filterIdx][ctuRsAddr];
+  AlfCovariance& covarianceCr = m_alfCovarianceCcAlf[COMP_Cr - 1][filterIdx][ctuRsAddr];
+
   // init CTU stats buffers
-  m_alfCovarianceCcAlf[compIdx - 1][filterIdx][ctuRsAddr].reset();
+  covarianceCb.reset();
+  covarianceCr.reset();
 
   const PreCalcValues& pcv = *cs.pcv;
   bool                 clipTop = false, clipBottom = false, clipLeft = false, clipRight = false;
@@ -6157,30 +6432,37 @@ void EncAdaptiveLoopFilter::deriveStatsForCcAlfFilteringCTU( CodingStructure& cs
         const bool clipR = ( j == numVerVirBndry && clipRight ) || ( j < numVerVirBndry ) || ( xEnd == pcv.lumaWidth );
         const int  wBuf = w + ( clipL ? 0 : MAX_ALF_PADDING_SIZE ) + ( clipR ? 0 : MAX_ALF_PADDING_SIZE );
         const int  hBuf = h + ( clipT ? 0 : MAX_ALF_PADDING_SIZE ) + ( clipB ? 0 : MAX_ALF_PADDING_SIZE );
-        PelUnitBuf recBuf = alfTempCtuBuf.subBuf( UnitArea( cs.area.chromaFormat, Area( 0, 0, wBuf, hBuf ) ) );
-        recBuf.copyFrom( recYuv.subBuf( UnitArea( cs.area.chromaFormat, Area( xStart - ( clipL ? 0 : MAX_ALF_PADDING_SIZE ), 
-                                                                              yStart - ( clipT ? 0 : MAX_ALF_PADDING_SIZE ), wBuf, hBuf ) ) ) );
+        const int  padL = clipL ? 0 : MAX_ALF_PADDING_SIZE;
+        const int  padT = clipT ? 0 : MAX_ALF_PADDING_SIZE;
+        PelUnitBuf recBuf  = alfTempCtuBuf.subBuf( UnitArea( cs.area.chromaFormat, Area( 0, 0, wBuf, hBuf ) ) );
+        PelBuf     recLuma = recBuf.get( COMP_Y );
+        // Only luma is copied with the padding the filter taps reach into. Chroma is read at the block's own samples only
+        // (getBlkStatsCcAlf, as in the in-place branch below), so only the block is copied: the CTU lines above and below
+        // may be in their CC-ALF reconstruction meanwhile, and the statistics do not wait for them.
+        recLuma.copyFrom( recYuv.get( COMP_Y ).subBuf( Position( xStart - padL, yStart - padT ), Size( wBuf, hBuf ) ) );
         // pad top-left unavailable samples for raster slice
         if( xStart == xPos && yStart == yPos && ( rasterSliceAlfPad & 1 ) )
         {
-          recBuf.padBorderPel( MAX_ALF_PADDING_SIZE, 1 );
+          recLuma.padBorderPel( MAX_ALF_PADDING_SIZE, MAX_ALF_PADDING_SIZE, 1 );
         }
 
         // pad bottom-right unavailable samples for raster slice
         if( xEnd == xPos + width && yEnd == yPos + height && ( rasterSliceAlfPad & 2 ) )
         {
-          recBuf.padBorderPel( MAX_ALF_PADDING_SIZE, 2 );
+          recLuma.padBorderPel( MAX_ALF_PADDING_SIZE, MAX_ALF_PADDING_SIZE, 2 );
         }
-        recBuf.extendBorderPel( MAX_ALF_PADDING_SIZE );
-        recBuf = recBuf.subBuf( UnitArea(
-          cs.area.chromaFormat, Area( clipL ? 0 : MAX_ALF_PADDING_SIZE, clipT ? 0 : MAX_ALF_PADDING_SIZE, w, h ) ) );
+        recLuma.extendBorderPel( MAX_ALF_PADDING_SIZE, MAX_ALF_PADDING_SIZE );
+        recBuf = recBuf.subBuf( UnitArea( cs.area.chromaFormat, Area( padL, padT, w, h ) ) );
 
         const UnitArea area( m_chromaFormat, Area( 0, 0, w, h ) );
         const UnitArea areaDst( m_chromaFormat, Area( xStart, yStart, w, h ) );
+        for( int comp = COMP_Cb; comp < getNumberValidComponents( m_chromaFormat ); comp++ )
+        {
+          const CompArea& blk = areaDst.blocks[comp];
+          recBuf.bufs[comp].copyFrom( recYuv.bufs[comp].subBuf( blk.pos(), blk.size() ) );
+        }
 
-        const ComponentID compID = ComponentID( compIdx );
-
-        getBlkStatsCcAlf( m_alfCovarianceCcAlf[compIdx - 1][filterIdx][ctuRsAddr], m_filterShapesCcAlf[compIdx - 1], orgYuv, recBuf, areaDst, area, compID, yPos );
+        getBlkStatsCcAlf( covarianceCb, covarianceCr, m_filterShapesCcAlf[COMP_Cb - 1], orgYuv, recBuf, areaDst, area, yPos );
 
         xStart = xEnd;
       }
@@ -6192,26 +6474,29 @@ void EncAdaptiveLoopFilter::deriveStatsForCcAlfFilteringCTU( CodingStructure& cs
   {
     const UnitArea area( m_chromaFormat, Area( xPos, yPos, width, height ) );
 
-    const ComponentID compID = ComponentID( compIdx );
-    getBlkStatsCcAlf( m_alfCovarianceCcAlf[compIdx - 1][filterIdx][ctuRsAddr], m_filterShapesCcAlf[compIdx - 1], orgYuv, recYuv, area, area, compID, yPos );
+    getBlkStatsCcAlf( covarianceCb, covarianceCr, m_filterShapesCcAlf[COMP_Cb - 1], orgYuv, recYuv, area, area, yPos );
   }
 }
 
-void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const AlfFilterShape &shape,
+// Both chroma components filter the same luma differences, so they get one covariance matrix, summed once per block.
+// Only the correlation with the chroma error and its energy are per component.
+void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &covarianceCb, AlfCovariance &covarianceCr, const AlfFilterShape &shape,
                                              const PelUnitBuf &orgYuv, const PelUnitBuf &recYuv,
-                                             const UnitArea &areaDst, const UnitArea &area, const ComponentID compID,
+                                             const UnitArea &areaDst, const UnitArea &area,
                                              const int yPos)
 {
+  const ComponentID compID = COMP_Cb;   // the sizes and scales are the same for Cr
   const CompArea &compArea = areaDst.block(compID);
+  AlfCovariance* const chromaCovariance[2] = { &covarianceCb, &covarianceCr };
 
   int        recStride = recYuv.get(COMP_Y).stride;
   const Pel* rec       = recYuv.get(COMP_Y).bufAt(area.lumaPos());
-  
-  int        slfStride = recYuv.get(compID).stride;
-  const Pel* slf       = recYuv.get(compID).bufAt(area.chromaPos());
 
-  int        orgStride = orgYuv.get(compID).stride;
-  const Pel *org       = orgYuv.get(compID).bufAt(compArea);
+  const int  slfStride[2] = { recYuv.get(COMP_Cb).stride, recYuv.get(COMP_Cr).stride };
+  const Pel* slf[2]       = { recYuv.get(COMP_Cb).bufAt(area.chromaPos()), recYuv.get(COMP_Cr).bufAt(area.chromaPos()) };
+
+  const int  orgStride[2] = { orgYuv.get(COMP_Cb).stride, orgYuv.get(COMP_Cr).stride };
+  const Pel* org[2]       = { orgYuv.get(COMP_Cb).bufAt(areaDst.block(COMP_Cb)), orgYuv.get(COMP_Cr).bufAt(areaDst.block(COMP_Cr)) };
 
   int vbCTUHeight = m_alfVBLumaCTUHeight;
   int vbPos       = m_alfVBLumaPos;
@@ -6223,7 +6508,6 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
 
   CHECK( ( compArea.width  & 3 ) != 0, "Area width has to be a multiple of 4!" );
   CHECK( ( compArea.height & 3 ) != 0, "Area width has to be a multiple of 4!" );
-  CHECK( isLuma( compID ), "Only chroma can be analysed in CCALF!" );
 
   int effStride = recStride << getComponentScaleY(compID, m_chromaFormat);
 
@@ -6232,7 +6516,7 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
 #endif
 
   Pel ELocal[MAX_NUM_CC_ALF_CHROMA_COEFF][16];
-  Pel yLocal[4][4];
+  Pel yLocal[2][4][4];
 
   for (int i = 0; i < compArea.height; i += 4)
   {
@@ -6242,8 +6526,15 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
     int vbDistance3 = (((i+3) << getComponentScaleY(compID, m_chromaFormat)) % vbCTUHeight) - vbPos;
 
     const Pel* recLine[4] = { &rec[0], &rec[effStride], &rec[2 * effStride], &rec[3 * effStride] };
-    const Pel* orgLine[4] = { &org[0], &org[orgStride], &org[2 * orgStride], &org[3 * orgStride] };
-    const Pel* slfLine[4] = { &slf[0], &slf[slfStride], &slf[2 * slfStride], &slf[3 * slfStride] };
+    const Pel* orgLine[2][4], *slfLine[2][4];
+    for( int c = 0; c < 2; c++ )
+    {
+      for( int ii = 0; ii < 4; ii++ )
+      {
+        orgLine[c][ii] = org[c] + ii * orgStride[c];
+        slfLine[c][ii] = slf[c] + ii * slfStride[c];
+      }
+    }
 
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
     const bool hasVb = vbDistance1 == -2 || vbDistance3 == -2 || vbDistance0 == 0 || vbDistance2 == 0;
@@ -6254,12 +6545,15 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
       if( useSimd && getChannelTypeScaleX( CH_C, m_chromaFormat ) && getChannelTypeScaleY( CH_C, m_chromaFormat ) && !hasVb )
       {
-        for( int ii = 0; ii < 4; ii++ )
+        for( int c = 0; c < 2; c++ )
         {
-          __m128i vorg = _vv_loadl_epi64( ( const __m128i* ) &orgLine[ii][j] );
-          __m128i vslf = _vv_loadl_epi64( ( const __m128i* ) &slfLine[ii][j] );
-          __m128i vylc = _mm_sub_epi16( vorg, vslf );
-          _vv_storel_epi64( ( __m128i* ) &yLocal[ii][0], vylc );
+          for( int ii = 0; ii < 4; ii++ )
+          {
+            __m128i vorg = _vv_loadl_epi64( ( const __m128i* ) &orgLine[c][ii][j] );
+            __m128i vslf = _vv_loadl_epi64( ( const __m128i* ) &slfLine[c][ii][j] );
+            __m128i vylc = _mm_sub_epi16( vorg, vslf );
+            _vv_storel_epi64( ( __m128i* ) &yLocal[c][ii][0], vylc );
+          }
         }
         
         const Pel* rec = recLine[0] + ( j << getChannelTypeScaleX( CH_C, m_chromaFormat ) );
@@ -6385,9 +6679,9 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
       else
 #endif
       {
-        for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
+        for( int c = 0; c < 2; c++ ) for( int ii = 0; ii < 4; ii++ ) for( int jj = 0; jj < 4; jj++ )
         {
-          yLocal[ii][jj] = orgLine[ii][j + jj] - slfLine[ii][j + jj];
+          yLocal[c][ii][jj] = orgLine[c][ii][j + jj] - slfLine[c][ii][j + jj];
         }
 
         calcCovariance4CcAlf( ELocal,  0, recLine[0] + ( j << getChannelTypeScaleX( CH_C, m_chromaFormat ) ), recStride, shape, vbDistance0 );
@@ -6396,22 +6690,25 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
         calcCovariance4CcAlf( ELocal, 12, recLine[3] + ( j << getChannelTypeScaleX( CH_C, m_chromaFormat ) ), recStride, shape, vbDistance3 );
       }
 
+      if( m_getBlkCovarianceCcAlf )
+      {
+        m_getBlkCovarianceCcAlf( covarianceCb, covarianceCr, shape.numCoeff, ELocal, yLocal );
+      }
+      else
       {
 #if defined( TARGET_SIMD_X86 ) && ENABLE_SIMD_OPT_ALF
         if( useSimd )
         {
-          const __m128i mylocal0 = _mm_loadu_si128((const __m128i*) & yLocal[0][0]);
-          const __m128i mylocal8 = _mm_loadu_si128((const __m128i*) & yLocal[2][0]);
-
-          for (int k = 0; k < shape.numCoeff; k++)
+          // ELocal holds numCoeff - 1 rows, the ones the C branch below reads too
+          for (int k = 0; k < shape.numCoeff - 1; k++)
           {
             const Pel* Elocalk = &ELocal[k][0];
-            alf_float_t* cov = &alfCovariance.E[0][0][k][k];
+            alf_float_t* cov = &covarianceCb.E[0][0][k][k];
 
             const __m128i melocalk0 = _mm_loadu_si128((const __m128i*) & Elocalk[0]);
             const __m128i melocalk8 = _mm_loadu_si128((const __m128i*) & Elocalk[8]);
 
-            for (int l = k; l < shape.numCoeff; l++)
+            for (int l = k; l < shape.numCoeff - 1; l++)
             {
               const Pel* Elocall = &ELocal[l][0];
 
@@ -6428,24 +6725,32 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
               *cov++ += _mm_cvtsi128_si32(mmacc);
             }
 
-            const __m128i mmacc0 = _mm_madd_epi16(melocalk0, mylocal0);
-            const __m128i mmacc8 = _mm_madd_epi16(melocalk8, mylocal8);
+            for( int c = 0; c < 2; c++ )
+            {
+              const __m128i mmacc0 = _mm_madd_epi16(melocalk0, _mm_loadu_si128((const __m128i*) & yLocal[c][0][0]));
+              const __m128i mmacc8 = _mm_madd_epi16(melocalk8, _mm_loadu_si128((const __m128i*) & yLocal[c][2][0]));
+
+              __m128i mmacc = _mm_add_epi32(mmacc0, mmacc8);
+              mmacc = _mm_hadd_epi32(mmacc, mmacc);
+              mmacc = _mm_hadd_epi32(mmacc, mmacc);
+
+              chromaCovariance[c]->y[0][k] += _mm_cvtsi128_si32(mmacc);
+            }
+          }
+
+          for( int c = 0; c < 2; c++ )
+          {
+            const __m128i mylocal0 = _mm_loadu_si128((const __m128i*) & yLocal[c][0][0]);
+            const __m128i mylocal8 = _mm_loadu_si128((const __m128i*) & yLocal[c][2][0]);
+            const __m128i mmacc0 = _mm_madd_epi16(mylocal0, mylocal0);
+            const __m128i mmacc8 = _mm_madd_epi16(mylocal8, mylocal8);
 
             __m128i mmacc = _mm_add_epi32(mmacc0, mmacc8);
             mmacc = _mm_hadd_epi32(mmacc, mmacc);
             mmacc = _mm_hadd_epi32(mmacc, mmacc);
 
-            alfCovariance.y[0][k] += _mm_cvtsi128_si32(mmacc);
+            chromaCovariance[c]->pixAcc += _mm_cvtsi128_si32(mmacc);
           }
-
-          const __m128i mmacc0 = _mm_madd_epi16(mylocal0, mylocal0);
-          const __m128i mmacc8 = _mm_madd_epi16(mylocal8, mylocal8);
-
-          __m128i mmacc = _mm_add_epi32(mmacc0, mmacc8);
-          mmacc = _mm_hadd_epi32(mmacc, mmacc);
-          mmacc = _mm_hadd_epi32(mmacc, mmacc);
-
-          alfCovariance.pixAcc += _mm_cvtsi128_si32(mmacc);
         }
         else
 #endif
@@ -6459,30 +6764,38 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
               {
                 sum += int( ELocal[k][(ii << 2) + jj] ) * ELocal[l][(ii << 2) + jj];
               }
-              alfCovariance.E[0][0][k][l] += sum;
+              covarianceCb.E[0][0][k][l] += sum;
             }
 
+            for( int c = 0; c < 2; c++ )
+            {
+              int sum = 0;
+              for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
+              {
+                sum += int( ELocal[k][(ii << 2) + jj] ) * yLocal[c][ii][jj];
+              }
+              chromaCovariance[c]->y[0][k] += sum;
+            }
+          }
+
+          for( int c = 0; c < 2; c++ )
+          {
             int sum = 0;
             for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
             {
-              sum += int( ELocal[k][(ii << 2) + jj] ) * yLocal[ii][jj];
+              sum += int( yLocal[c][ii][jj] ) * yLocal[c][ii][jj];
             }
-            alfCovariance.y[0][k] += sum;
-          } 
-
-
-          int sum = 0;
-          for (int ii = 0; ii < 4; ii++) for (int jj = 0; jj < 4; jj++)
-          {
-            sum += int( yLocal[ii][jj] ) * yLocal[ii][jj];
+            chromaCovariance[c]->pixAcc += sum;
           }
-          alfCovariance.pixAcc += sum;
         }
       }
     }
     
-    slf += (slfStride << 2);
-    org += (orgStride << 2);
+    for( int c = 0; c < 2; c++ )
+    {
+      slf[c] += (slfStride[c] << 2);
+      org[c] += (orgStride[c] << 2);
+    }
     rec += (effStride << 2);
   }
 
@@ -6490,7 +6803,15 @@ void EncAdaptiveLoopFilter::getBlkStatsCcAlf(AlfCovariance &alfCovariance, const
   {
     for (int l = 0; l < k; l++)
     {
-      alfCovariance.E[0][0][k][l] = alfCovariance.E[0][0][l][k];
+      covarianceCb.E[0][0][k][l] = covarianceCb.E[0][0][l][k];
+    }
+  }
+
+  for( int k = 0; k < MAX_NUM_CC_ALF_CHROMA_COEFF - 1; k++ )
+  {
+    for( int l = 0; l < MAX_NUM_CC_ALF_CHROMA_COEFF - 1; l++ )
+    {
+      covarianceCr.E[0][0][k][l] = covarianceCb.E[0][0][k][l];
     }
   }
 }

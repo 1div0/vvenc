@@ -337,6 +337,7 @@ VVENC_DECL void vvenc_vvencMCTF_default(vvencMCTF *vvencMCTF )
   vvencMCTF->numFrames = 0;
   vvencMCTF->numStrength = 0;
   vvencMCTF->MCTFUnitSize = -1;
+  vvencMCTF->MCTFLevelTilt = -1;
   memset( vvencMCTF->MCTFFrames, 0, sizeof( vvencMCTF->MCTFFrames ) );
   memset( vvencMCTF->MCTFStrengths, 0, sizeof( vvencMCTF->MCTFStrengths ) );
 }
@@ -649,6 +650,7 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_qtbttSpeedUp                            = 1;
   c->m_qtbttSpeedUpMode                        = 0;
   c->m_fastTTSplit                             = 0;
+  c->m_fastAMVR                                = 0;
 
   c->m_fastLocalDualTreeMode                   = 0;
 
@@ -697,10 +699,14 @@ VVENC_DECL void vvenc_config_default(vvenc_config *c )
   c->m_GOPQPA                                  = -1;
 
   c->m_fga                                     = 0;
+  c->m_fgaMaxTempDepth                         = 0;
   c->m_fgaStrengthVal                          = VVENC_SET_FGA_STRENGTH(1.0);
 
-  memset( c->m_reservedInt8_2, 0, sizeof(c->m_reservedInt8_2) );
-  c->m_reservedInt32 = 0;
+  c->m_sbbSkipThrVal                           = VVENC_SET_SBB_SKIP_THR(1.0);
+  c->m_reservedInt8_1                          = 0;
+  memset( c->m_reservedInt8_3, 0, sizeof(c->m_reservedInt8_3) );
+  memset( c->m_reservedInt8_4, 0, sizeof(c->m_reservedInt8_4) );
+  memset( c->m_reservedInt8_7, 0, sizeof(c->m_reservedInt8_7) );
   memset( c->m_reservedDouble, 0, sizeof(c->m_reservedDouble) );
 
   // init default preset
@@ -748,28 +754,37 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   vvenc_confirmParameter( c, c->m_FrameScale <= 0,                                                       "Frame scale must be greater than 0" );
   vvenc_confirmParameter( c, c->m_TicksPerSecond < -1 || c->m_TicksPerSecond == 0 || c->m_TicksPerSecond > 27000000, "TicksPerSecond must be in range from 1 to 27000000, or -1 for ticks per frame=1" );
 
-  std::stringstream css;
-  if ( c->m_FrameScale != 1  && c->m_FrameScale != 1001 && c->m_TicksPerSecond == VVENC_TICKS_PER_SEC_DEF )
+  // Every frame must last a whole number of ticks: TicksPerSecond * FrameScale / FrameRate is an integer exactly when
+  // TicksPerSecond is a multiple of FrameRate / gcd( FrameRate, FrameScale ). The message suggests the largest such value
+  // in range, which keeps the timing as fine as the default.
+  if( c->m_TicksPerSecond > 0 && c->m_FrameRate > 0 && c->m_FrameScale > 0
+      && ( (int64_t)c->m_TicksPerSecond * c->m_FrameScale ) % c->m_FrameRate )
   {
-    double dFrameRate = c->m_FrameRate/(double)c->m_FrameScale;
-    css << "Detected non-standard Frame Rate " << c->m_FrameRate << "/" << c->m_FrameScale;
-    css << " (" << std::fixed << std:: setprecision(2) << dFrameRate <<  std::setprecision(-1) << " Hz).";
-    css << " Default TicksPerSecond (" << VVENC_TICKS_PER_SEC_DEF << ") can not be used.";
+    int a = c->m_FrameRate, b = c->m_FrameScale;
+    while( b ) { const int r = a % b; a = b; b = r; }   // a = gcd( FrameRate, FrameScale )
+    const int ticksStep = c->m_FrameRate / a;
 
-    if ( c->m_FrameRate * c->m_FrameScale <= VVENC_TICKS_PER_SEC_DEF )
+    std::stringstream css;
+    if( c->m_TicksPerSecond == VVENC_TICKS_PER_SEC_DEF )
     {
-      css << " possible TicksPerSecond: " << (c->m_FrameRate * c->m_FrameScale) << std::endl;
+      css << "Detected non-standard Frame Rate " << c->m_FrameRate << "/" << c->m_FrameScale;
+      css << " (" << std::fixed << std::setprecision(2) << c->m_FrameRate / (double)c->m_FrameScale << std::setprecision(-1) << " Hz).";
+      css << " Default TicksPerSecond (" << VVENC_TICKS_PER_SEC_DEF << ") can not be used.";
     }
     else
     {
-      css << " cannot find a proper value for TicksPerSecond in the range (1-" << VVENC_TICKS_PER_SEC_DEF << ")" << std::endl;
+      css << "TicksPerSecond (" << c->m_TicksPerSecond << ") does not fit Frame Rate " << c->m_FrameRate << "/" << c->m_FrameScale << ".";
     }
+    if( ticksStep <= VVENC_TICKS_PER_SEC_DEF )
+    {
+      css << " TicksPerSecond must be a multiple of " << ticksStep << ", e.g. " << VVENC_TICKS_PER_SEC_DEF / ticksStep * ticksStep;
+    }
+    else
+    {
+      css << " No TicksPerSecond in the range (1-" << VVENC_TICKS_PER_SEC_DEF << ") fits, use -1 (ticks per frame=1)";
+    }
+    vvenc_confirmParameter( c, true, css.str().c_str() );
   }
-  else
-  {
-    css << "TicksPerSecond must be a multiple of FrameRate/Framescale (" << c->m_FrameRate << "/" << c->m_FrameScale << "). Use 27000000 for NTSC content"  << std::endl;
-  }
-  vvenc_confirmParameter( c, ( c->m_TicksPerSecond > 0 && c->m_FrameRate > 0) && ((int64_t)c->m_TicksPerSecond*(int64_t)c->m_FrameScale)%c->m_FrameRate, css.str().c_str() );
 
 
   vvenc_confirmParameter( c, c->m_numThreads < -1 || c->m_numThreads > 256,                              "Number of threads out of range (-1 <= t <= 256)");
@@ -968,12 +983,17 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   if( c->m_ensureWppBitEqual < 0 )       c->m_ensureWppBitEqual     = c->m_numThreads ?      1   : 0   ;
   if( c->m_useAMaxBT < 0 )               c->m_useAMaxBT             = c->m_numThreads ?      0   : 1   ;
   if( c->m_cabacInitPresent < 0 )        c->m_cabacInitPresent      = c->m_numThreads ?      0   : 1   ;
-  if( c->m_alfTempPred < 0 )             c->m_alfTempPred           = c->m_ifp        ?      0   : 1   ;
+  if( c->m_alfTempPred < 0 )             c->m_alfTempPred           = 1;
   if( c->m_saoEncodingRate < 0.0 )       c->m_saoEncodingRate       = c->m_numThreads ?      0.0 : 0.75;
   if( c->m_saoEncodingRateChroma < 0.0 ) c->m_saoEncodingRateChroma = c->m_numThreads ?      0.0 : 0.5 ;
   if( c->m_maxParallelFrames < 0 )
   {
-    c->m_maxParallelFrames = std::min( c->m_numThreads, 4 );
+    const bool rateCapped     = c->m_RCMaxBitrate > 0 && c->m_RCMaxBitrate < INT32_MAX;
+    const bool noTiles        = !c->m_picPartitionFlag && c->m_numTileCols <= 1 && c->m_numTileRows <= 1 && c->m_tileColumnWidth[0] == 0 && c->m_tileRowHeight[0] == 0;
+    const bool manyFramesHelp = c->m_ifp == 0 && c->m_entropyCodingSyncEnabled == 0 && noTiles
+                                && c->m_numThreads >= 5 * getNumThreadsDefault( c ) / 2 && c->m_CTUSize == 128
+                                && c->m_RCTargetBitrate == 0 && !rateCapped && c->m_GOPSize >= 8 && c->m_IntraPeriod != 1;
+    c->m_maxParallelFrames    = std::min( c->m_numThreads, manyFramesHelp ? 8 : 4 );
   }
 
   if( c->m_ifpLines > 0 && !c->m_ifp )
@@ -1304,26 +1324,31 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   std::vector<int> qpOutValsCr= vvenc_getQpValsAsVec( c->m_qpOutValsCr );
   std::vector<int> qpOutValsCbCr= vvenc_getQpValsAsVec( c->m_qpOutValsCbCr );
 
+  // a single point means identity: expand it to (qp, qp), (qp + 1, qp + 1)
+  if( qpInValsCb.size() == 1 )   { qpInValsCb.push_back( qpInValsCb[0] + 1 );     qpOutValsCb.push_back( qpOutValsCb[0] + 1 ); }
+  if( qpInValsCr.size() == 1 )   { qpInValsCr.push_back( qpInValsCr[0] + 1 );     qpOutValsCr.push_back( qpOutValsCr[0] + 1 ); }
+  if( qpInValsCbCr.size() == 1 ) { qpInValsCbCr.push_back( qpInValsCbCr[0] + 1 ); qpOutValsCbCr.push_back( qpOutValsCbCr[0] + 1 ); }
+
   c->m_chromaQpMappingTableParams.m_numQpTables = c->m_chromaQpMappingTableParams.m_sameCQPTableForAllChromaFlag? 1 : (c->m_JointCbCrMode ? 3 : 2);
-  c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[0] = (qpOutValsCb.size() > 1) ? (int)qpOutValsCb.size() - 2 : 0;
-  c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] = (qpOutValsCb.size() > 1) ? -26 + qpInValsCb[0] : 0;
-  for ( size_t i = 0; i < qpInValsCb.size() - 1; i++)
+  c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[0] = (int)qpOutValsCb.size() - 2;
+  c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] = -26 + qpInValsCb[0];
+  for ( size_t i = 0; i < std::min( qpInValsCb.size(), qpOutValsCb.size() ) - 1; i++)
   {
     c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[0][i] = qpInValsCb[i + 1] - qpInValsCb[i] - 1;
     c->m_chromaQpMappingTableParams.m_deltaQpOutVal[0][i] = qpOutValsCb[i + 1] - qpOutValsCb[i];
   }
   if (!c->m_chromaQpMappingTableParams.m_sameCQPTableForAllChromaFlag)
   {
-    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[1] = (qpOutValsCr.size() > 1) ? (int)qpOutValsCr.size() - 2 : 0;
-    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] = (qpOutValsCr.size() > 1) ? -26 + qpInValsCr[0] : 0;
-    for (size_t i = 0; i < qpInValsCr.size() - 1; i++)
+    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[1] = (int)qpOutValsCr.size() - 2;
+    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] = -26 + qpInValsCr[0];
+    for (size_t i = 0; i < std::min( qpInValsCr.size(), qpOutValsCr.size() ) - 1; i++)
     {
       c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[1][i] = qpInValsCr[i + 1] - qpInValsCr[i] - 1;
       c->m_chromaQpMappingTableParams.m_deltaQpOutVal[1][i] = qpOutValsCr[i + 1] - qpOutValsCr[i];
     }
-    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[2] = (qpOutValsCbCr.size() > 1) ? (int)qpOutValsCbCr.size() - 2 : 0;
-    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] = (qpOutValsCbCr.size() > 1) ? -26 + qpInValsCbCr[0] : 0;
-    for (size_t i = 0; i < qpInValsCbCr.size() - 1; i++)
+    c->m_chromaQpMappingTableParams.m_numPtsInCQPTableMinus1[2] = (int)qpOutValsCbCr.size() - 2;
+    c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] = -26 + qpInValsCbCr[0];
+    for (size_t i = 0; i < std::min( qpInValsCbCr.size(), qpOutValsCbCr.size() ) - 1; i++)
     {
       c->m_chromaQpMappingTableParams.m_deltaQpInValMinus1[2][i] = qpInValsCbCr[i + 1] - qpInValsCbCr[i] - 1;
       c->m_chromaQpMappingTableParams.m_deltaQpOutVal[2][i] = qpOutValsCbCr[i + 1] - qpOutValsCbCr[i];
@@ -1593,6 +1618,11 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   {
     c->m_GOPQPA = c->m_usePerceptQPA ? 0 : 1;
   }
+  if ( c->m_vvencMCTF.MCTFLevelTilt < 0 )
+  {
+    // auto: on with the film grain analysis, whose synthesized grain makes up for the stronger filtering; random access only
+    c->m_vvencMCTF.MCTFLevelTilt = c->m_fga && c->m_GOPSize > 1 && c->m_picReordering ? 1 : 0;
+  }
 
   vvenc_confirmParameter(c, c->m_maxDeltaQP < -2 || c->m_maxDeltaQP > vvenc::MAX_QP, "MaxDeltaQP must be in range of -2 - 63" );
   if( c->m_usePerceptQPA || c->m_blockImportanceMapping || c->m_lumaLevelToDeltaQPEnabled == 1 )
@@ -1802,10 +1832,14 @@ VVENC_DECL bool vvenc_init_config_parameter( vvenc_config *c )
   }
 
   vvenc_confirmParameter( c, c->m_fga < 0 || c->m_fga > 3, "Film grain analysis (fga) must be 0, 1, 2 or 3!");
+  vvenc_confirmParameter( c, c->m_fgaMaxTempDepth < 0 || c->m_fgaMaxTempDepth >= VVENC_MAX_TLAYER, "Film grain analysis max temporal depth (FgaMaxTempDepth) must be 0 to 6!");
   if (c->m_fga)
   {
     vvenc_confirmParameter( c, !c->m_vvencMCTF.MCTF, "Film grain analysis cannot be enabled when MCTF is disabled!");
     vvenc_confirmParameter( c, c->m_IntraPeriod <=1, "Film grain analysis cannot be enabled when intra period is less than two!");
+    // With the look-ahead of the one-pass rate control the pictures reach the final stage in coding order, so they
+    // cannot be analysed in POC order before their access units: only the key pictures then.
+    vvenc_confirmParameter( c, c->m_LookAhead && c->m_fgaMaxTempDepth > 0, "Film grain analysis max temporal depth (FgaMaxTempDepth) must be 0 with the look-ahead!");
   }
 
   vvenc_confirmParameter( c, !autoGop && c->m_numRefPics    != 0,                         "NumRefPics cannot be used if explicit GOP configuration is used!" );
@@ -1941,7 +1975,7 @@ static bool checkCfgParameter( vvenc_config *c )
 
   vvenc_confirmParameter( c,c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] < -26 - qpBdOffsetC || c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[0] > 36, "qpTableStartMinus26[0] is out of valid range of -26 -qpBdOffsetC to 36, inclusive.");
   vvenc_confirmParameter( c,c->m_qpInValsCb[0] != c->m_qpOutValsCb[0], "First qpInValCb value should be equal to first qpOutValCb value");
-  for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCb) - 1; i++)
+  for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCb); i++)
   {
     vvenc_confirmParameter( c,c->m_qpInValsCb[i]  < -qpBdOffsetC || c->m_qpInValsCb[i] > vvenc::MAX_QP, "Some entries cfg_qpInValCb are out of valid range of -qpBdOffsetC to 63, inclusive.");
     vvenc_confirmParameter( c,c->m_qpOutValsCb[i] < -qpBdOffsetC || c->m_qpOutValsCb[i] > vvenc::MAX_QP, "Some entries cfg_qpOutValCb are out of valid range of -qpBdOffsetC to 63, inclusive.");
@@ -1950,14 +1984,14 @@ static bool checkCfgParameter( vvenc_config *c )
   {
     vvenc_confirmParameter( c,c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] < -26 - qpBdOffsetC || c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[1] > 36, "qpTableStartMinus26[1] is out of valid range of -26 -qpBdOffsetC to 36, inclusive.");
     vvenc_confirmParameter( c,c->m_qpInValsCr[0] != c->m_qpOutValsCr[0], "First qpInValCr value should be equal to first qpOutValCr value");
-    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCr) - 1; i++)
+    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCr); i++)
     {
       vvenc_confirmParameter( c,c->m_qpInValsCr[i] < -qpBdOffsetC || c->m_qpInValsCr[i] > vvenc::MAX_QP, "Some entries cfg_qpInValCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
       vvenc_confirmParameter( c,c->m_qpOutValsCr[i] < -qpBdOffsetC || c->m_qpOutValsCr[i] > vvenc::MAX_QP, "Some entries cfg_qpOutValCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
     }
     vvenc_confirmParameter( c,c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] < -26 - qpBdOffsetC || c->m_chromaQpMappingTableParams.m_qpTableStartMinus26[2] > 36, "qpTableStartMinus26[2] is out of valid range of -26 -qpBdOffsetC to 36, inclusive.");
     vvenc_confirmParameter( c,c->m_qpInValsCbCr[0] != c->m_qpOutValsCbCr[0], "First qpInValCbCr value should be equal to first qpOutValCbCr value");
-    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCbCr) - 1; i++)
+    for (int i = 0; i < vvenc_getQpValsSize(c->m_qpInValsCbCr); i++)
     {
       vvenc_confirmParameter( c,c->m_qpInValsCbCr[i]  < -qpBdOffsetC || c->m_qpInValsCbCr[i] > vvenc::MAX_QP, "Some entries cfg_qpInValCbCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
       vvenc_confirmParameter( c,c->m_qpOutValsCbCr[i] < -qpBdOffsetC || c->m_qpOutValsCbCr[i] > vvenc::MAX_QP, "Some entries cfg_qpOutValCbCr are out of valid range of -qpBdOffsetC to 63, inclusive.");
@@ -2034,6 +2068,9 @@ static bool checkCfgParameter( vvenc_config *c )
   vvenc_confirmParameter( c, c->m_vvencMCTF.MCTF > 2 || c->m_vvencMCTF.MCTF < 0,                    "MCTF out of range" );
   vvenc_confirmParameter( c, c->m_vvencMCTF.numFrames != c->m_vvencMCTF.numStrength,                "MCTF parameter list sizes differ" );
   vvenc_confirmParameter( c, c->m_vvencMCTF.MCTFSpeed < 0 || c->m_vvencMCTF.MCTFSpeed > 4,          "MCTFSpeed exceeds supported range (0..4)" );
+  vvenc_confirmParameter( c, c->m_vvencMCTF.MCTFLevelTilt < 0 || c->m_vvencMCTF.MCTFLevelTilt > 1,  "MCTFLevelTilt must be -1 (auto), 0 (off) or 1 (on)" );
+  vvenc_confirmParameter( c, c->m_vvencMCTF.MCTF && c->m_vvencMCTF.MCTFLevelTilt > 0 && ( c->m_GOPSize == 1 || !c->m_picReordering ),
+                                                                                                    "MCTFLevelTilt requires random access (GOPSize > 1 and PicReordering)" );
   vvenc_confirmParameter( c, c->m_vvencMCTF.MCTFUnitSize < 8,                                       "MCTFUnitSize is smaller than 8" );
   vvenc_confirmParameter( c, c->m_vvencMCTF.MCTFUnitSize > 32,                                      "MCTFUnitSize is larger than 32" );
   vvenc_confirmParameter( c, c->m_vvencMCTF.MCTFUnitSize & ( c->m_vvencMCTF.MCTFUnitSize - 1 ),     "MCTFUnitSize is not a power of 2" );
@@ -2069,6 +2106,7 @@ static bool checkCfgParameter( vvenc_config *c )
   vvenc_confirmParameter( c, c->m_FIMMode < 0 || c->m_FIMMode > 4,             "FastInferMerge out of range [0..4]");
   vvenc_confirmParameter( c, c->m_qtbttSpeedUp < 0 || c->m_qtbttSpeedUp > 7,   "QtbttExtraFast out of range [0..7]");
   vvenc_confirmParameter( c, c->m_fastTTSplit < 0 || c->m_fastTTSplit > 7,     "FastTTSplit out of range [0..7]");
+  vvenc_confirmParameter( c, c->m_fastAMVR < 0 || c->m_fastAMVR > 1,           "FastAMVR out of range [0..1]");
   vvenc_confirmParameter( c, c->m_MTSIntraMaxCand < 0 || c->m_MTSIntraMaxCand > 4, "MTSIntraMaxCand out of range [0..4]");
 
   const int fimModeMap[] = { 0, 3, 19, 27, 29 };
@@ -2214,7 +2252,6 @@ static bool checkCfgParameter( vvenc_config *c )
     vvenc_confirmParameter(c, c->m_traceFile[0] != '\0' && c->m_maxParallelFrames > 1 && c->m_numThreads > 1, "Tracing and frame parallel encoding not supported" );
 #endif
     vvenc_confirmParameter(c, c->m_maxParallelFrames > c->m_GOPSize && c->m_GOPSize != 1, "Max parallel frames should be less then GOP size" );
-    vvenc_confirmParameter(c, c->m_ifpLines && c->m_alfTempPred != 0, "IFP: ALFTempPred is not supported (must be disabled)" );
     vvenc_confirmParameter(c, c->m_ifpLines && c->m_numTileRows > 1,  "IFP: Only single tile row is supported" );
     vvenc_confirmParameter(c, c->m_ifpLines < 0, "IFPLines must be >= 0" );
     vvenc_confirmParameter(c, c->m_ifp && c->m_ifpLines == 0, "IFP requires IFPLines=[-1 or >0]" );
@@ -2640,6 +2677,7 @@ VVENC_DECL int vvenc_init_preset( vvenc_config *c, vvencPresetMode preset )
   c->m_ccalf                           = 0;
   c->m_CIIP                            = 0;
   c->m_DepQuantEnabled                 = 0;
+  c->m_sbbSkipThrVal                   = VVENC_SET_SBB_SKIP_THR(1.0);
   c->m_DMVR                            = 0;
   c->m_EDO                             = 0;
   c->m_Geo                             = 0;
@@ -3307,7 +3345,12 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
       css << loglvl << "log2_sao_offset_scale_chroma           : " << c->m_log2SaoOffsetScale[ 1 ] << "\n";
     }
     css << loglvl << "Cost function                          : " << getCostFunctionStr( c->m_costMode ) << "\n";
-    css << loglvl << "Film grain analysis                    : " << (int)c->m_fga << " (strength: " << c->m_fgaStrengthVal / 64.0 << ")\n";
+    css << loglvl << "Film grain analysis                    : " << (int)c->m_fga << " (strength: " << c->m_fgaStrengthVal / 64.0;
+    if( c->m_fga )
+    {
+      css << ", max temporal depth: " << (int)c->m_fgaMaxTempDepth;
+    }
+    css << ")\n";
   }
 
   if( eMsgLevel >= VVENC_VERBOSE )
@@ -3335,6 +3378,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << "TMVP:" << c->m_TMVPModeId << " ";
 
     css << "DQ:" << c->m_DepQuantEnabled << " ";
+    css << "SbbSkipThr:" << c->m_sbbSkipThrVal / 64.0 << " ";
     css << "SDH:" << c->m_SignDataHidingEnabled << " ";
     css << "CST:" << c->m_dualITree << " ";
     css << "BDOF:" << c->m_BDOF << " ";
@@ -3387,6 +3431,7 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << "MinSearchWindow:" << c->m_minSearchWindow << " ";
     css << "EDO:" << c->m_EDO << " ";
     css << "MCTF:" << c->m_vvencMCTF.MCTF << " ";
+    if( c->m_vvencMCTF.MCTF && c->m_vvencMCTF.MCTFLevelTilt > 0 ) css << "(level tilt) ";
     css << "BIM:" << (int)c->m_blockImportanceMapping << " ";
     if( c->m_blockImportanceMapping == 1 ) css << "(CU-tree, strength " << c->m_cuTreeStrength / 32.0 << ", blocks " << (int)c->m_cuTreeBlockSize << ") ";
 
@@ -3422,6 +3467,10 @@ VVENC_DECL const char* vvenc_get_config_as_string( vvenc_config *c, vvencMsgLeve
     css << "ReduceFilterME:" << c->m_meReduceTap << " ";
     css << "QtbttExtraFast:" << c->m_qtbttSpeedUp << " ";
     css << "FastTTSplit:" << c->m_fastTTSplit << " ";
+    if( c->m_AMVRspeed )
+    {
+      css << "FastAMVR:" << (int)c->m_fastAMVR << " ";
+    }
     if( c->m_IBCMode )
     {
       css << "IBCFastMethod:" << c->m_IBCFastMethod << " ";
@@ -3504,21 +3553,11 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     return VVENC_PARAM_BAD_NAME;
   }
 
-  bool bError = false;
-
-  std::string n(name);
   std::string v;
-  std::transform( n.begin(), n.end(), n.begin(), ::tolower );
 
-  if ( name[0] == '-'  || name[1] == '-' ) // name prefix given - not supported
+  if ( name[0] == '\0' || name[0] == '-' || name[1] == '-' ) // empty name or name prefix given - not supported
   {
     return VVENC_PARAM_BAD_NAME;
-  }
-  else
-  {
-    std::string namePrefix="--";  // add long option name prefix
-    n = namePrefix;
-    n.append(name);
   }
 
   // without a value, v stays empty: the option parser switches boolean options on for an empty value
@@ -3528,49 +3567,12 @@ VVENC_DECL int vvenc_set_param(vvenc_config *c, const char *name, const char *va
     v = ( value[0] == '=' ) ? value + 1 : value;
   }
 
-  if( n == "preset" )
-  {
-    using PresetToIntMap = std::map<std::string, vvencPresetMode>;
-    static const PresetToIntMap mapPresets = {
-                                      { "none",      vvencPresetMode::VVENC_NONE },
-                                      { "faster",    vvencPresetMode::VVENC_FASTER },
-                                      { "fast",      vvencPresetMode::VVENC_FAST },
-                                      { "medium",    vvencPresetMode::VVENC_MEDIUM },
-                                      { "slow",      vvencPresetMode::VVENC_SLOW },
-                                      { "slower",    vvencPresetMode::VVENC_SLOWER },
-                                      { "0",         vvencPresetMode::VVENC_FASTER },
-                                      { "1",         vvencPresetMode::VVENC_FAST },
-                                      { "2",         vvencPresetMode::VVENC_MEDIUM },
-                                      { "3",         vvencPresetMode::VVENC_SLOW },
-                                      { "4",         vvencPresetMode::VVENC_SLOWER },
-                                      { "medium_lowDecEnergy", vvencPresetMode::VVENC_MEDIUM_LOWDECNRG },
-                                      { "medium_lowdecenergy", vvencPresetMode::VVENC_MEDIUM_LOWDECNRG },
-                                      { "firstpass", vvencPresetMode::VVENC_FIRSTPASS },
-                                      { "tooltest",  vvencPresetMode::VVENC_TOOLTEST },
-                                      };
-
-    vvencPresetMode preset = vvencPresetMode::VVENC_NONE;
-    const PresetToIntMap::const_iterator iter = mapPresets.find(v);
-    iter != mapPresets.end()? preset = iter->second : vvencPresetMode::VVENC_NONE;
-    if ( preset == vvencPresetMode::VVENC_NONE )
-    {
-      return VVENC_PARAM_BAD_VALUE;
-    }
-    vvenc_init_preset( c, preset );
-    return 0;
-  }
-
+  const std::string longName = std::string( "--" ) + name;  // the option parser takes long option names
   char *argv[2];
-  argv[0]=(char*)n.c_str();
+  argv[0]=(char*)longName.c_str();
   argv[1]=(char*)v.c_str();
 
-  int ret = vvenc_set_param_list ( c, 2, argv);
-  if( ret != 0 )
-  {
-    return ret;
-  }
-
-  return bError ? VVENC_PARAM_BAD_VALUE : 0;
+  return vvenc_set_param_list ( c, 2, argv);
 }
 
 VVENC_DECL int vvenc_set_param_list( vvenc_config *c, int argc, char* argv[] )
@@ -3581,8 +3583,19 @@ VVENC_DECL int vvenc_set_param_list( vvenc_config *c, int argc, char* argv[] )
   }
 
   apputils::VVEncAppCfg cVVEncAppCfg;
+  // as in the applications, a preset option applies the preset to the configuration at its position in the list;
+  // "none" is rejected without changing the configuration (vvenc_init_preset would reset the basic settings and fail)
+  bool badPreset = false;
+  cVVEncAppCfg.setPresetChangeCallback( [&badPreset]( vvenc_config* cfg, vvencPresetMode preset )
+  {
+    badPreset |= preset == vvencPresetMode::VVENC_NONE || vvenc_init_preset( cfg, preset ) != 0;
+  } );
   std::stringstream cssO;
   int ret =  cVVEncAppCfg.parse( argc, argv, c, cssO );
+  if( ret == 0 && badPreset )
+  {
+    ret = VVENC_PARAM_BAD_VALUE;
+  }
 
   if( !cssO.str().empty() )
   {    

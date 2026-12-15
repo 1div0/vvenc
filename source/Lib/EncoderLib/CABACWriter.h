@@ -69,9 +69,23 @@ public:
 
   const Ctx&  getCtx                    ()                                            const   { return m_BinEncoder.getCtx();  }
   Ctx&        getCtx                    ()                                                    { return m_BinEncoder.getCtx();  }
+#if DEBUG_EXTRA_CHECKS
+  void        setCtxResetPending        ( bool pending )                                      { m_BinEncoder.setCtxResetPending( pending ); }
+#endif
 
   void        start                     ()                                                    { m_BinEncoder.start(); }
   void        resetBits                 ()                                                    { m_BinEncoder.resetBits(); }
+  // an entry of setTuResiBits' array whose residual transform_unit codes as usual
+  static constexpr uint64_t TU_RESI_BITS_UNKNOWN = std::numeric_limits<uint64_t>::max();
+  // from now on transform_unit counts these bits for the residuals (per component), without coding them. When luma's
+  // entry is known, it also adds lumaResiFlags to its CUCtx: the flags luma's residual_coding set when its bits were
+  // counted (needed where MTS or LFNST follow). nullptr ends it.
+  void        setTuResiBits             ( const uint64_t* tuResiBits, const CUCtx* lumaResiFlags = nullptr )
+  {
+    m_tuResiBits      = tuResiBits;
+    m_tuLumaResiFlags = lumaResiFlags;
+  }
+  void        addEstFracBits            ( uint64_t fracBits )                                 { static_cast<BitEstimatorBase&>( m_BinEncoder ).addEstFracBits( fracBits ); }
   uint64_t    getEstFracBits            ()                                            const   { return m_BinEncoder.getEstFracBits(); }
   uint32_t    getNumBins                ()                                                    { return m_BinEncoder.getNumBins(); }
   bool        isEncoding                ()                                                    { return m_BinEncoder.isEncoding(); }
@@ -175,13 +189,15 @@ private:
 
   void        xWriteTruncBinCode         ( uint32_t uiSymbol, uint32_t uiMaxSymbol);
 private:
+  const uint64_t*    m_tuResiBits = nullptr;
+  const CUCtx*       m_tuLumaResiFlags = nullptr;
   BinEncIf&          m_BinEncoder;
   OutputBitstream*   m_Bitstream;
   Ctx                m_TestCtx;
   const ScanElement* m_scanOrder;
 
   Partitioner        m_partitioner[2];
-  CtxTpl             m_tplBuf[MAX_TB_SIZEY * MAX_TB_SIZEY];
+  CtxTpl             m_tplBuf[CTX_TPL_BUF_SIZE];
  };
 
 
